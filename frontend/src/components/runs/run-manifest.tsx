@@ -1,5 +1,7 @@
 "use client";
 
+import { NativeDisclosure } from "@/components/ui/native-disclosure";
+
 import { useTranslations } from "next-intl";
 import { FileWarning } from "lucide-react";
 
@@ -30,6 +32,9 @@ import { RunModelInput } from "./run-model-input";
  * a different sentence from a request that failed. Drawing both as an empty
  * panel would claim the agent was given no prompt and no tools.
  */
+/** Statuses of a script call an isolated run answered without running it. */
+const ISOLATED = new Set<string>(["held", "replayed", "divergent"]);
+
 export function RunManifest({ runId }: { runId: string }) {
   const t = useTranslations("pages.runs");
   const ts = useTranslations("states");
@@ -57,6 +62,8 @@ export function RunManifest({ runId }: { runId: string }) {
       <ErrorState title={t("manifestCouldNotBeRead")} />
     );
   }
+
+  if (manifest.configuration_redacted) return <RunModelInput manifest={manifest} />;
 
   return (
     <div className="space-y-5">
@@ -117,6 +124,14 @@ export function RunManifest({ runId }: { runId: string }) {
                           {t("toolState", { status: "awaiting_approval" })}
                         </Badge>
                       )}
+                      {ISOLATED.has(call.status) && (
+                        <Badge variant="outline" className="shrink-0 font-sans">
+                          {t("codeCallState", {
+                            status: call.status,
+                            reason: call.reason ?? "unknown",
+                          })}
+                        </Badge>
+                      )}
                     </li>
                   ))}
                 </ol>
@@ -136,14 +151,14 @@ export function RunManifest({ runId }: { runId: string }) {
           title={t("lastRequestContext")}
           copyText={JSON.stringify(manifest.messages, null, 2)}
         >
-          <details className="rounded-md border">
+          <NativeDisclosure className="rounded-md border">
             <summary className="text-muted-foreground cursor-pointer px-3 py-1.5 text-xs select-none">
               {t("messagesCount", { count: manifest.messages.length })}
             </summary>
             <pre className="max-h-96 overflow-auto border-t p-3 text-xs">
               {JSON.stringify(manifest.messages, null, 2)}
             </pre>
-          </details>
+          </NativeDisclosure>
         </Section>
       )}
     </div>

@@ -20,12 +20,14 @@ import { useDatasetFiles } from "./use-dataset-files";
 export function CasesToolbar({
   datasetId,
   disabled = false,
+  importMaxBytes,
   onAdd,
   onImport,
   onGenerate,
 }: {
   datasetId: string;
   disabled?: boolean;
+  importMaxBytes: number;
   onAdd: () => void;
   onImport: (file: File) => Promise<unknown>;
   onGenerate: () => void;
@@ -36,9 +38,15 @@ export function CasesToolbar({
   const { upload } = useDatasetFiles(datasetId, null);
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2" data-tour="datasets-case-tools">
-      <Button data-tour="datasets-add-case" size="sm" disabled={disabled} onClick={onAdd}>
+      <Button
+        data-phone-create
+        data-tour="datasets-add-case"
+        size="sm"
+        disabled={disabled}
+        onClick={onAdd}
+      >
         <Plus className="size-4" />
-        {t("addCase")}
+        <span className="max-md:sr-only">{t("addCase")}</span>
       </Button>
       <Button
         size="sm"
@@ -50,10 +58,6 @@ export function CasesToolbar({
         <Sparkles className="size-4" aria-hidden />
         {t("generateCases")}
       </Button>
-      <Button size="sm" variant="outline" disabled={disabled} onClick={() => setImporting(true)}>
-        <Upload className="size-4" aria-hidden />
-        {t("import")}
-      </Button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild disabled={disabled}>
           <Button size="icon" variant="ghost" disabled={disabled} aria-label={t("moreSources")}>
@@ -61,6 +65,10 @@ export function CasesToolbar({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
+          <DropdownMenuItem onSelect={() => setImporting(true)}>
+            <Upload className="size-4" aria-hidden />
+            {t("import")}
+          </DropdownMenuItem>
           <DropdownMenuItem asChild>
             <Link href={`${ROUTES.RUNS}?${new URLSearchParams({ dataset: datasetId })}`}>
               <History className="size-4" />
@@ -81,6 +89,7 @@ export function CasesToolbar({
         open={importing}
         onOpenChange={setImporting}
         onChoose={() => picker.current?.click()}
+        maxBytes={importMaxBytes}
       />
     </div>
   );

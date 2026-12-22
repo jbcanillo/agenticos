@@ -1,10 +1,23 @@
 "use client";
 
-import { useState } from "react";
+import { isChatGPTSignInKind } from "@/types/secrets";
+
+import { useEffect, useRef, useState } from "react";
 import { KeyRound } from "lucide-react";
 import { toast } from "sonner";
 
 import { ChatGPTSignInSteps } from "@/components/vault/chatgpt-sign-in";
+import {
+  ENDPOINT_FIELDS,
+  EndpointsField,
+  endpointsError,
+  endpointsOf,
+} from "@/components/vault/endpoints-field";
+import { DropboxAuthorize } from "@/components/vault/dropbox-authorize";
+import { DropboxAuthorized } from "@/components/vault/dropbox-authorized";
+import type { DropboxHoldControl } from "@/hooks/use-dropbox-hold";
+import { clearDropboxDraft } from "@/lib/dropbox-draft";
+import type { DropboxOutcome } from "@/lib/dropbox-outcome";
 import { ProviderIcon } from "@/components/vault/provider-icon";
 import { ProviderRow } from "@/components/vault/provider-row";
 import { useChatGPTSignIn, useSecretPurposes } from "@/hooks";
@@ -36,7 +49,7 @@ import {
   Textarea,
 } from "@/components/ui";
 import { kindInfo } from "@/hooks";
-import { submitFailure } from "@/lib/api-error";
+import { ApiError, submitFailure } from "@/lib/api-error";
 import type {
   NewSecret,
   Secret,
@@ -52,6 +65,50 @@ import { DIALOG_BODY, DIALOG_COLUMN, DIALOG_CONFIRM, DIALOG_FORM } from "@/lib/d
 /** What the backend accepts, so an over-long value is refused before it is sent. */
 const MAX_NAME = 128;
 const MAX_DESCRIPTION = 1000;
+
+/** The sentence for a failed authorization, in the dialog it reopens. */
+function failureKey(outcome: DropboxOutcome) {
+  switch (outcome) {
+    case "refused":
+      return "dropboxRefusedRetype";
+    case "declined":
+      return "dropboxDeclined";
+    case "expired":
+      return "dropboxExpired";
+    case "unreachable":
+      return "dropboxUnreachable";
+    case "no_refresh_token":
+      return "dropboxNoRefreshToken";
+    default:
+      return "dropboxFailed";
+  }
+}
+
+/** What Dropbox's form hides behind "paste a refresh token instead". */
+const DROPBOX_PASTED = ["refresh_token"];
+
+function omit(value: Record<string, unknown>, names: readonly string[]) {
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !names.includes(key)));
+}
+
+function narrowed(info: SecretKindInfo, keep: (name: string) => boolean): SecretKindInfo {
+  const schema = info.json_schema;
+  return {
+    ...info,
+    json_schema: {
+      ...schema,
+      properties: Object.fromEntries(
+        Object.entries(schema.properties ?? {}).filter(([name]) => keep(name)),
+      ),
+      required: (schema.required ?? []).filter(keep),
+    },
+  };
+}
+
+const withoutProperties = (info: SecretKindInfo, names: readonly string[]) =>
+  narrowed(info, (name) => !names.includes(name));
+const onlyProperties = (info: SecretKindInfo, names: readonly string[]) =>
+  narrowed(info, (name) => names.includes(name));
 
 interface AddSecretDialogProps {
   open: boolean;
@@ -81,7 +138,25 @@ interface AddSecretDialogProps {
    * its way to the vault instead of the graph. Read once, when the dialog is
    * made, and cleared with everything else once stored.
    */
-  initial?: { name?: string; value?: Record<string, unknown> };
+  initial?: {
+    name?: string;
+    description?: string | null;
+    visibility?: SecretVisibility;
+    value?: Record<string, unknown>;
+  };
+  /** Constrain credentials used by an organization-owned background integration. */
+  fixedVisibility?: SecretVisibility;
+  /**
+   * Authorizing a Dropbox app at Dropbox, and the grant that waits to be saved after
+   * it. Only the page that receives Dropbox's return passes it - the Vault - so
+   * anywhere else a Dropbox credential is added by pasting a refresh token.
+   */
+  dropboxHold?: DropboxHoldControl;
+  /**
+   * How the Dropbox authorization this dialog was reopened after ended, when it failed.
+   * Shown beside the Authorize button until the person edits a field or tries again.
+   */
+  dropboxFailure?: DropboxOutcome;
 }
 
 /**
@@ -122,6 +197,9 @@ export function AddSecretDialog({
   purposeId,
   kind: fixedKind,
   initial,
+  fixedVisibility,
+  dropboxHold,
+  dropboxFailure,
 }: AddSecretDialogProps) {
   const tErrors = useTranslations("errors");
   const t = useTranslations("vault");
@@ -136,17 +214,29 @@ export function AddSecretDialog({
   const opened = purposes.find((entry) => entry.id === purposeId) ?? null;
   const category = chosenCategory ?? (opened?.category as PurposeCategory) ?? "model_provider";
   const purpose = chosenPurpose ?? opened?.id ?? "";
-  const [chosenVisibility, setVisibility] = useState<SecretVisibility | null>(null);
+  const [chosenVisibility, setVisibility] = useState<SecretVisibility | null>(
+    initial?.visibility ?? null,
+  );
   // `null` is "nobody has typed a name", which is not the same as an empty one:
   // it is what lets the field follow the chosen service until somebody makes it
   // theirs. Once typed, it stays typed - including when typed back to blank.
   const [name, setName] = useState<string | null>(initial?.name ?? null);
-  const [description, setDescription] = useState("");
+  const [description, setDescription] = useState(initial?.description ?? "");
   const [kind, setKind] = useState<StorableSecretKind>("api_key");
   const [value, setValue] = useState<Record<string, unknown>>(initial?.value ?? {});
   const [callbackUrl, setCallbackUrl] = useState("");
+  const [deviceState, setDeviceState] = useState<string | null>(null);
   const [errors, setErrors] = useState<Readonly<Record<string, string>>>({});
-  const chatgpt = useChatGPTSignIn();
+  const [endpoints, setEndpoints] = useState("");
+  const [authFailure, setAuthFailure] = useState<DropboxOutcome | null>(dropboxFailure ?? null);
+  // Whether the Dropbox form offers pasting a token; closed, authorizing is the way.
+  const [pasting, setPasting] = useState(false);
+
+  // Any edit, or a new attempt, answers the failure the dialog came back with.
+  const editValue = (next: Record<string, unknown>) => {
+    setAuthFailure(null);
+    setValue(next);
+  };
 
   const inCategory = purposes.filter((entry) => entry.category === category);
   // Falls back to the first in the category so the select is never blank: an
@@ -159,11 +249,20 @@ export function AddSecretDialog({
   const isCustom = chosen === null || chosen.id === "custom";
   const asksKind = fixedKind === undefined && isCustom;
   const info = kindInfo(kinds, effectiveKind);
+  const dropbox = effectiveKind === "dropbox_app";
+  // Authorizing at Dropbox is offered where its return can be received; elsewhere the
+  // form is the paste form alone, with the refresh token a plain field.
+  const authorizes = dropbox && dropboxHold !== undefined;
+  const held = authorizes ? (dropboxHold.held ?? null) : null;
   // The one shape nobody types: it is stored by signing in, and it is somebody's
   // own subscription - so it starts private, where every other key starts shared.
-  const signsIn = effectiveKind === "openai_codex";
-  const visibility = chosenVisibility ?? (signsIn ? "private" : "org");
-  const pending = isPending || chatgpt.create.isPending;
+  const signsIn = isChatGPTSignInKind(effectiveKind);
+  const chatgpt = useChatGPTSignIn(signsIn ? effectiveKind : "openai_codex");
+  const visibility =
+    effectiveKind === "openai_chatgpt"
+      ? "private"
+      : (fixedVisibility ?? chosenVisibility ?? (signsIn ? "private" : "org"));
+  const pending = isPending || chatgpt.create.isPending || (dropboxHold?.save.isPending ?? false);
   // What the field shows: what was typed, or the service's own name. Switching
   // from OpenAI to Anthropic with the field still reading "OpenAI" leaves a key
   // named after the wrong provider, in a list people scan by name.
@@ -173,9 +272,46 @@ export function AddSecretDialog({
   const complete =
     shownName.trim().length > 0 &&
     info !== null &&
-    (signsIn ? callbackUrl.trim() !== "" : isSecretComplete(info.json_schema, value));
+    (held !== null
+      ? true
+      : signsIn
+        ? callbackUrl.trim() !== "" || deviceState !== null
+        : (!authorizes || pasting) && isSecretComplete(info.json_schema, value));
+
+  // A refused secret is not restored, so it is the field to look at first - once it
+  // exists. Asked for when the dialog opens and again when the Dropbox form appears:
+  // on a cold return the catalog arrives after the dialog, and until then the dialog
+  // keeps the focus Radix gave it. Moved once, so it does not chase the person.
+  const secretFocused = useRef(false);
+  function focusSecret(): boolean {
+    if (dropboxFailure === undefined || secretFocused.current) return false;
+    const field = document.getElementById("secret-app_secret");
+    if (field === null) return false;
+    secretFocused.current = true;
+    field.focus();
+    return true;
+  }
+  useEffect(() => {
+    if (open && dropbox) focusSecret();
+    // Only the form appearing asks again; `focusSecret` reads the rest when it runs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, dropbox]);
+
+  /** Closing the fold forgets what was pasted: a hidden token must not be saved. */
+  function changePasting(next: boolean) {
+    setPasting(next);
+    if (!next) setValue((current) => omit(current, DROPBOX_PASTED));
+  }
+
+  /** A grant on hold goes with whatever the person is leaving. */
+  function discardHeld() {
+    if (held !== null) dropboxHold?.discard();
+  }
 
   function reset() {
+    void clearDropboxDraft();
+    setAuthFailure(null);
+    setPasting(false);
     setCategory(null);
     setPurpose(null);
     setVisibility(null);
@@ -184,11 +320,17 @@ export function AddSecretDialog({
     setKind("api_key");
     setValue({});
     setCallbackUrl("");
+    setDeviceState(null);
     setErrors({});
+    setEndpoints("");
   }
 
   /** A different family means a different list, and nothing chosen from it yet. */
   function chooseCategory(next: PurposeCategory) {
+    // Choosing what is already chosen changes nothing, and must not drop a grant.
+    if (next === category) return;
+    discardHeld();
+    setPasting(false);
     setCategory(next);
     // A different family means a different list, and nothing chosen from it - but
     // `null` here would fall back to the caller's service, which is in the family
@@ -197,19 +339,27 @@ export function AddSecretDialog({
     setPurpose("");
     setValue({});
     setCallbackUrl("");
+    setDeviceState(null);
     setErrors({});
   }
 
   /** A different service asks for a different shape, and suggests its own name. */
   function choosePurpose(next: string) {
+    if (next === chosen?.id) return;
+    discardHeld();
+    setPasting(false);
     setPurpose(next);
     setValue({});
     setCallbackUrl("");
+    setDeviceState(null);
     setErrors({});
   }
 
   /** Another shape asks other questions, so the answers to the old ones go. */
   function chooseKind(next: string) {
+    if (next === kind) return;
+    discardHeld();
+    setPasting(false);
     setKind(next as StorableSecretKind);
     setValue({});
     setErrors({});
@@ -217,19 +367,30 @@ export function AddSecretDialog({
 
   function changeOpen(next: boolean) {
     if (pending) return;
-    if (!next) reset();
+    if (!next) {
+      discardHeld();
+      reset();
+    }
     onOpenChange(next);
   }
 
   async function submit() {
     if (pending || info === null) return;
     try {
-      if (signsIn) {
+      if (held !== null && dropboxHold !== undefined) {
+        await dropboxHold.save.mutateAsync({
+          name: shownName.trim(),
+          description: description.trim() || null,
+          visibility,
+        });
+      } else if (signsIn) {
         await chatgpt.create.mutateAsync({
           name: shownName.trim(),
           description: description.trim() || null,
           visibility,
-          callback_url: callbackUrl.trim(),
+          ...(deviceState !== null
+            ? { device_state: deviceState }
+            : { callback_url: callbackUrl.trim() }),
         });
       } else {
         await onSubmit({
@@ -238,11 +399,20 @@ export function AddSecretDialog({
           value: toSecretPayload(effectiveKind, value),
           purpose: fixedKind === undefined ? (chosen?.id ?? "custom") : "custom",
           visibility,
+          ...(effectiveKind === "api_key" && endpointsOf(endpoints).length > 0
+            ? { endpoints: endpointsOf(endpoints) }
+            : {}),
         });
       }
       onOpenChange(false);
       reset();
     } catch (error) {
+      if (held !== null && error instanceof ApiError && error.details?.code === "expired") {
+        // The server no longer has the grant: authorize again, nothing typed is lost.
+        dropboxHold?.drop();
+        toast.error(t("dropboxExpired"));
+        return;
+      }
       const failure = submitFailure(
         error,
         {
@@ -250,6 +420,7 @@ export function AddSecretDialog({
             "name",
             "description",
             ...(signsIn ? ["callback_url"] : secretFieldNames(info.json_schema)),
+            ...ENDPOINT_FIELDS,
           ],
           identifiedBy: "name",
         },
@@ -267,7 +438,13 @@ export function AddSecretDialog({
           who may use it - the note folded away. The cards with a subtitle each,
           the paired selects and a scroll box inside the dialog read as a form
           about the form. */}
-      <DialogContent className={cn(DIALOG_FORM, DIALOG_COLUMN)} dismissible={!pending}>
+      <DialogContent
+        className={cn(DIALOG_FORM, DIALOG_COLUMN)}
+        dismissible={!pending}
+        onOpenAutoFocus={(event) => {
+          if (focusSecret()) event.preventDefault();
+        }}
+      >
         <DialogHeader>
           <div className="flex items-center gap-1.5">
             <DialogTitle>
@@ -383,6 +560,10 @@ export function AddSecretDialog({
 
             {info && signsIn && (
               <ChatGPTSignInSteps
+                key={effectiveKind}
+                kind={isChatGPTSignInKind(effectiveKind) ? effectiveKind : "openai_codex"}
+                deviceEndpoint="/secrets/openai-codex/device"
+                onDeviceAuthorized={setDeviceState}
                 callbackUrl={callbackUrl}
                 onCallbackUrlChange={setCallbackUrl}
                 error={errors.callback_url}
@@ -390,14 +571,24 @@ export function AddSecretDialog({
                 idPrefix="secret"
               />
             )}
-            {info && !signsIn && (
+            {info && held !== null && <DropboxAuthorized held={held} />}
+            {info && !signsIn && held === null && (
               <SecretFields
-                info={info}
+                info={authorizes ? withoutProperties(info, DROPBOX_PASTED) : info}
                 value={value}
-                onChange={setValue}
+                onChange={editValue}
                 disabled={pending}
                 idPrefix="secret"
                 errors={errors}
+              />
+            )}
+            {info && effectiveKind === "api_key" && (
+              <EndpointsField
+                value={endpoints}
+                onChange={setEndpoints}
+                error={endpointsError(errors, t)}
+                disabled={pending}
+                idPrefix="secret"
               />
             )}
 
@@ -413,7 +604,10 @@ export function AddSecretDialog({
               >
                 <Input
                   value={shownName}
-                  onChange={(event) => setName(event.target.value)}
+                  onChange={(event) => {
+                    setAuthFailure(null);
+                    setName(event.target.value);
+                  }}
                   placeholder={t("zendeskApiToken")}
                   maxLength={MAX_NAME}
                 />
@@ -433,10 +627,12 @@ export function AddSecretDialog({
                       {/* Not a shape a custom secret can take: a ChatGPT
                         sign-in is stored by signing in, under its provider. */}
                       {kinds
-                        .filter((entry) => entry.kind !== "openai_codex")
+                        .filter((entry) => !isChatGPTSignInKind(entry.kind))
                         .map((entry) => (
                           <SelectItem key={entry.kind} value={entry.kind}>
-                            {entry.name}
+                            {entry.kind === "webhook_credentials"
+                              ? t("webhookCredentials")
+                              : entry.name}
                           </SelectItem>
                         ))}
                     </SelectContent>
@@ -449,7 +645,11 @@ export function AddSecretDialog({
               <Label htmlFor="secret-visibility">{t("whoCanUse")}</Label>
               <Select
                 value={visibility}
-                onValueChange={(next) => setVisibility(next as SecretVisibility)}
+                disabled={effectiveKind === "openai_chatgpt" || fixedVisibility !== undefined}
+                onValueChange={(next) => {
+                  setAuthFailure(null);
+                  setVisibility(next as SecretVisibility);
+                }}
               >
                 <SelectTrigger id="secret-visibility">
                   <SelectValue />
@@ -460,8 +660,14 @@ export function AddSecretDialog({
                 </SelectContent>
               </Select>
               <p className="text-muted-foreground text-xs">
-                {visibility === "org" ? t("sharedAccountAnyoneHere") : t("yoursAloneYouCan")}{" "}
-                {t("eitherWayAgentRunsWithIt")}
+                {effectiveKind === "openai_chatgpt" ? (
+                  t("chatgptOwnerOnly")
+                ) : (
+                  <>
+                    {visibility === "org" ? t("sharedAccountAnyoneHere") : t("yoursAloneYouCan")}{" "}
+                    {t("eitherWayAgentRunsWithIt")}
+                  </>
+                )}
               </p>
             </div>
 
@@ -474,12 +680,46 @@ export function AddSecretDialog({
               >
                 <Textarea
                   value={description}
-                  onChange={(event) => setDescription(event.target.value)}
+                  onChange={(event) => {
+                    setAuthFailure(null);
+                    setDescription(event.target.value);
+                  }}
                   rows={2}
                   maxLength={MAX_DESCRIPTION}
                 />
               </FormField>
             </MoreOptions>
+            {info && authorizes && held === null && (
+              <>
+                <DropboxAuthorize
+                  disabled={pending}
+                  error={authFailure === null ? null : t(failureKey(authFailure))}
+                  onStart={() => setAuthFailure(null)}
+                  fields={{
+                    app_key: typeof value.app_key === "string" ? value.app_key : "",
+                    app_secret: typeof value.app_secret === "string" ? value.app_secret : "",
+                    name: shownName.trim(),
+                    description: description.trim() || null,
+                    visibility,
+                  }}
+                />
+                {/* The token an operator already holds: a way in, not the way. */}
+                <MoreOptions
+                  label={t("dropboxPasteInstead")}
+                  open={pasting}
+                  onOpenChange={changePasting}
+                >
+                  <SecretFields
+                    info={onlyProperties(info, DROPBOX_PASTED)}
+                    value={value}
+                    onChange={setValue}
+                    disabled={pending}
+                    idPrefix="secret"
+                    errors={errors}
+                  />
+                </MoreOptions>
+              </>
+            )}
           </fieldset>
         </div>
 
@@ -528,22 +768,32 @@ export function RotateSecretDialog({
   const t = useTranslations("vault");
   const [value, setValue] = useState<Record<string, unknown>>({});
   const [callbackUrl, setCallbackUrl] = useState("");
+  const [deviceState, setDeviceState] = useState<string | null>(null);
   const [errors, setErrors] = useState<Readonly<Record<string, string>>>({});
-  const chatgpt = useChatGPTSignIn();
+  // Unset until edited, so the field opens on what the key is stored for now.
+  const [endpoints, setEndpoints] = useState<string | null>(null);
+  const shownEndpoints = endpoints ?? (secret?.endpoints ?? []).join("\n");
+  const chatgpt = useChatGPTSignIn(
+    isChatGPTSignInKind(secret?.kind) ? secret.kind : "openai_codex",
+  );
 
   const info = secret === null ? null : kindInfo(kinds, secret.kind);
   // A ChatGPT sign-in is rotated by signing in again: there is no value to type,
   // and the grant a refused refresh left behind is the thing being replaced.
-  const reconnects = secret?.kind === "openai_codex";
+  const reconnects = isChatGPTSignInKind(secret?.kind);
   const pending = isPending || chatgpt.reconnect.isPending;
   const complete =
     info !== null &&
-    (reconnects ? callbackUrl.trim() !== "" : isSecretComplete(info.json_schema, value));
+    (reconnects
+      ? callbackUrl.trim() !== "" || deviceState !== null
+      : isSecretComplete(info.json_schema, value));
 
   function clear() {
     setValue({});
     setCallbackUrl("");
+    setDeviceState(null);
     setErrors({});
+    setEndpoints(null);
   }
 
   function changeOpen(next: boolean) {
@@ -556,14 +806,26 @@ export function RotateSecretDialog({
     if (pending || secret === null || info === null) return;
     try {
       if (reconnects) {
-        await chatgpt.reconnect.mutateAsync({ id: secret.id, callback_url: callbackUrl.trim() });
+        await chatgpt.reconnect.mutateAsync(
+          deviceState !== null
+            ? { id: secret.id, device_state: deviceState }
+            : { id: secret.id, callback_url: callbackUrl.trim() },
+        );
       } else {
-        await onSubmit({ id: secret.id, value: toSecretPayload(secret.kind, value) });
+        await onSubmit({
+          id: secret.id,
+          value: toSecretPayload(secret.kind, value),
+          ...(secret.kind === "api_key" && endpoints !== null
+            ? { endpoints: endpointsOf(endpoints) }
+            : {}),
+        });
       }
       onOpenChange(false);
       clear();
     } catch (error) {
-      const fields = reconnects ? ["callback_url"] : secretFieldNames(info.json_schema);
+      const fields = reconnects
+        ? ["callback_url"]
+        : [...secretFieldNames(info.json_schema), ...ENDPOINT_FIELDS];
       const failure = submitFailure(error, { fields }, tErrors);
       setErrors(failure.fields);
       if (failure.toast) toast.error(failure.toast);
@@ -592,6 +854,10 @@ export function RotateSecretDialog({
               </p>
               {reconnects ? (
                 <ChatGPTSignInSteps
+                  key={secret?.id}
+                  kind={isChatGPTSignInKind(secret?.kind) ? secret.kind : "openai_codex"}
+                  deviceEndpoint="/secrets/openai-codex/device"
+                  onDeviceAuthorized={setDeviceState}
                   callbackUrl={callbackUrl}
                   onCallbackUrlChange={setCallbackUrl}
                   error={errors.callback_url}
@@ -599,14 +865,25 @@ export function RotateSecretDialog({
                   idPrefix="rotate"
                 />
               ) : (
-                <SecretFields
-                  info={info}
-                  value={value}
-                  onChange={setValue}
-                  disabled={pending}
-                  idPrefix="rotate"
-                  errors={errors}
-                />
+                <>
+                  <SecretFields
+                    info={info}
+                    value={value}
+                    onChange={setValue}
+                    disabled={pending}
+                    idPrefix="rotate"
+                    errors={errors}
+                  />
+                  {secret.kind === "api_key" && (
+                    <EndpointsField
+                      value={shownEndpoints}
+                      onChange={setEndpoints}
+                      error={endpointsError(errors, t)}
+                      disabled={pending}
+                      idPrefix="rotate"
+                    />
+                  )}
+                </>
               )}
             </fieldset>
           </div>

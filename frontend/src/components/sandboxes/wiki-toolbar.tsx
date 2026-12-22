@@ -2,7 +2,6 @@
 import { ArrowLeft, FolderTree, Layers, Network, RefreshCw, Search } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { Button, Input } from "@/components/ui";
-import { WorkspaceFullscreenButton } from "@/components/ui/workspace-fullscreen-button";
 
 export function WikiToolbar({
   search,
@@ -15,8 +14,6 @@ export function WikiToolbar({
   groupsOpen,
   onGroups,
   onRefresh,
-  expanded,
-  onExpand,
   onClose,
 }: {
   search: string;
@@ -29,8 +26,6 @@ export function WikiToolbar({
   groupsOpen: boolean;
   onGroups: () => void;
   onRefresh: () => void;
-  expanded: boolean;
-  onExpand: () => void;
   onClose: () => void;
 }) {
   const t = useTranslations("wikiGraph");
@@ -39,17 +34,17 @@ export function WikiToolbar({
       <Button
         size="icon"
         variant="ghost"
-        className="rounded-xl"
+        className="rounded-xl max-md:size-11"
         aria-label={t("files")}
         onClick={onClose}
       >
         <ArrowLeft className="size-4" />
       </Button>
-      <div className="flex items-center gap-2 sm:mr-2">
+      <div className="flex min-w-0 items-center gap-2 max-sm:me-auto max-sm:flex-1 sm:mr-2">
         <Network className="hidden size-4 text-violet-500 sm:block" aria-hidden />
-        <div>
-          <h2 className="text-xs font-semibold">{t("title")}</h2>
-          <p className="text-muted-foreground text-[10px]">
+        <div className="min-w-0">
+          <h2 className="truncate text-xs font-semibold">{t("title")}</h2>
+          <p className="text-muted-foreground truncate text-[10px]">
             {t("counts", { pages: count, links })}
           </p>
         </div>
@@ -67,7 +62,7 @@ export function WikiToolbar({
       <Button
         size="icon"
         variant={notesOpen ? "secondary" : "ghost"}
-        className="rounded-xl"
+        className="rounded-xl max-md:size-11"
         aria-label={t("notes")}
         aria-pressed={notesOpen}
         onClick={onNotes}
@@ -77,7 +72,7 @@ export function WikiToolbar({
       <Button
         size="icon"
         variant="ghost"
-        className="rounded-xl"
+        className="rounded-xl max-md:size-11"
         disabled={busy}
         aria-label={t("refresh")}
         title={t("automatic")}
@@ -88,14 +83,13 @@ export function WikiToolbar({
       <Button
         size="icon"
         variant={groupsOpen ? "secondary" : "ghost"}
-        className="rounded-xl"
+        className="rounded-xl max-md:size-11"
         aria-label={t("groups")}
         aria-pressed={groupsOpen}
         onClick={onGroups}
       >
         <Layers className="size-4" />
       </Button>
-      <WorkspaceFullscreenButton expanded={expanded} onToggle={onExpand} />
     </div>
   );
 }

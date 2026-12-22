@@ -11,6 +11,7 @@ refusals worth more than the feature itself:
 """
 
 import errno
+import json
 import logging
 import os
 import threading
@@ -28,7 +29,7 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import FunctionToolset, WrapperToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -65,9 +66,11 @@ from app.core.exceptions import (
     NotFoundError,
 )
 from app.core.permissions import AuthContext, OrgRoleName
+from app.db.models.sandbox_connection import SandboxConnection
 from app.repositories import agent_workspace as workspace_repo
 from app.services import sandbox_workspace
 from app.services.sandbox_connection import ResolvedConnection, SandboxConnectionService
+from app.services.sandbox_runtimes import CATALOG
 from app.services.sandbox_workspace import (
     RETRY_CAP,
     SandboxWorkspaceService,
@@ -102,6 +105,8 @@ def no_project_recovery_copies(monkeypatch):
 @pytest.fixture
 def mock_db_session() -> AsyncMock:
     session = AsyncMock()
+    # These conversation fixtures do not belong to a project workspace.
+    session.scalar = AsyncMock(return_value=None)
     session.info = {}
     session.begin_nested = MagicMock(return_value=MagicMock())
     return session
@@ -147,13 +152,23 @@ def _resolved(
     and the resolution half in `tests/test_sandbox_connections.py`; here the
     question is only what the workspace service does with the answer.
     """
-    row = MagicMock()
-    row.id = uuid4()
-    row.kind = kind
-    row.base_url = base_url
-    row.default_runtime = default_runtime
-    row.name = "Local Docker"
+    row = SandboxConnection(
+        id=uuid4(),
+        kind=kind,
+        base_url=base_url,
+        default_runtime=default_runtime,
+        name="Local Docker",
+        secure_access=False,
+    )
     return ResolvedConnection(row=row, token=token)
+
+
+@pytest.fixture(autouse=True)
+def legacy_filesystem_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Workspace unit fakes represent legacy hosts; mount admission has its own tests."""
+    monkeypatch.setattr(
+        SandboxConnectionService, "supports_project_filesystem", AsyncMock(return_value=False)
+    )
 
 
 def _serve(monkeypatch, resolved: ResolvedConnection | Exception) -> None:
@@ -162,6 +177,7 @@ def _serve(monkeypatch, resolved: ResolvedConnection | Exception) -> None:
             raise resolved
         return resolved
 
+    monkeypatch.setattr(SandboxConnectionService, "assert_workspace_kind", AsyncMock())
     monkeypatch.setattr(SandboxConnectionService, "resolve", _resolve)
     # Teardown resolves the same connection without the switched-off check.
     monkeypatch.setattr(SandboxConnectionService, "resolve_for_teardown", _resolve)
@@ -612,8 +628,9 @@ def _console_tools(built: list[AbstractCapability[Any]]) -> dict[str, ToolsetToo
     assert isinstance(combined, CombinedCapability)
     (console,) = [c for c in combined.capabilities if isinstance(c, ConsoleCapability)]
     toolset = console.get_toolset()
-    assert isinstance(toolset, FunctionToolset)
-    return toolset.tools
+    assert isinstance(toolset, WrapperToolset)
+    assert isinstance(toolset.wrapped, FunctionToolset)
+    return toolset.wrapped.tools
 
 
 class TestBuildingTheCapability:
@@ -1599,6 +1616,279 @@ class TestServingAFileAsBytes:
         )
 
         assert data.startswith(b"all:")
+
+
+def _hosted(
+    monkeypatch: pytest.MonkeyPatch,
+    listed: list[str],
+    *,
+    truncated: bool = False,
+    holds: dict[str, bytes] | None = None,
+) -> list[str]:
+    """A container host listing `listed`, holding `holds`, and the paths it was read at."""
+    from pydantic_ai_backends import remote as remote_module
+
+    reads: list[str] = []
+    files = holds or {}
+
+    class _Archive(_ClosesItsClient):
+        def __init__(self, url, token="", timeout=None):
+            pass
+
+        def tree(self, session_id, path=".", *, max_depth, max_entries):
+            entries = [
+                cast(FileInfo, {"path": name, "size": 1, "is_dir": False}) for name in listed
+            ]
+            return WorkspaceTree(entries=entries, truncated=truncated)
+
+        def read_bytes(self, session_id, path):
+            reads.append(path)
+            if path not in files:
+                raise WorkspaceArchiveError('{"detail":"No such file"}', 404)
+            return files[path]
+
+    monkeypatch.setattr(remote_module, "WorkspaceArchive", _Archive, raising=False)
+    _serve(monkeypatch, _resolved())
+    return reads
+
+
+class TestReadingAFileUnderAnotherSpelling:
+    """A card names its file as the agent's workspace resolved it, the host lists it
+    relative to its root, and the two must reach the same file.
+
+    `present_file` answers `/workspace/report.pdf` where the host lists
+    `report.pdf`. Compared exactly, Download was refused "No such file" until the
+    console happened to hold a listing that had the file and sent the listing's
+    spelling instead - which is why a page reload fixed it.
+    """
+
+    async def test_a_presented_path_is_read_under_the_listings_spelling(
+        self, monkeypatch, mock_db_session
+    ):
+        reads = _hosted(monkeypatch, ["report.pdf"], holds={"report.pdf": b"%PDF"})
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        data = await SandboxWorkspaceService(mock_db_session).read_bytes_of(
+            _ctx(), row.id, path="/workspace/report.pdf"
+        )
+
+        assert data == b"%PDF"
+        assert reads == ["report.pdf"]
+
+    async def test_a_leading_dot_slash_reaches_the_same_file(self, monkeypatch, mock_db_session):
+        reads = _hosted(monkeypatch, ["out/q3.xlsx"], holds={"out/q3.xlsx": b"PK"})
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        data = await SandboxWorkspaceService(mock_db_session).read_bytes_of(
+            _ctx(), row.id, path="./out/q3.xlsx"
+        )
+
+        assert data == b"PK"
+        assert reads == ["out/q3.xlsx"]
+
+    async def test_an_exact_match_wins_over_one_below_the_mount(self, monkeypatch, mock_db_session):
+        """A folder the agent itself named `workspace` is a different file."""
+        reads = _hosted(
+            monkeypatch,
+            ["q3.xlsx", "workspace/q3.xlsx"],
+            holds={"q3.xlsx": b"root", "workspace/q3.xlsx": b"nested"},
+        )
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        data = await SandboxWorkspaceService(mock_db_session).read_bytes_of(
+            _ctx(), row.id, path="workspace/q3.xlsx"
+        )
+
+        assert data == b"nested"
+        assert reads == ["workspace/q3.xlsx"]
+
+    async def test_a_projects_files_have_no_mount_to_strip(self, monkeypatch, mock_db_session):
+        """A project's paths are relative to the project, as the console matches them:
+        `workspace/q3.xlsx` there is a folder somebody made."""
+        reads = _hosted(monkeypatch, ["q3.xlsx"], holds={"q3.xlsx": b"PK"})
+        row = _row(
+            backend="service",
+            session_id="dc-1",
+            connection_id=uuid4(),
+            scope="project",
+            project_id=uuid4(),
+        )
+        monkeypatch.setattr(workspace_repo, "get_for_project", AsyncMock(return_value=row))
+
+        with pytest.raises(NotFoundError):
+            await SandboxWorkspaceService(mock_db_session).project_bytes(
+                _ctx(), SimpleNamespace(id=row.project_id), path="workspace/q3.xlsx"
+            )
+
+        assert reads == []
+
+    async def test_a_presented_text_file_opens_under_the_listings_spelling(
+        self, monkeypatch, mock_db_session
+    ):
+        """Open reads text through `/file`, which made the same exact comparison."""
+        reads = _hosted(monkeypatch, ["brief.html"], holds={"brief.html": b"<h1>Q3</h1>"})
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        text = await SandboxWorkspaceService(mock_db_session).read_file_of(
+            _ctx(), row.id, path="/workspace/brief.html"
+        )
+
+        assert text == "<h1>Q3</h1>"
+        assert reads == ["brief.html"]
+
+
+class TestReadingPastATruncatedListing:
+    """A listing stops at a depth and a count, and the host's tree marks it truncated
+    when it does - a Playwright cache alone takes a workspace past six levels. A file
+    the listing never reached was refused "No such file" while the host held it."""
+
+    async def test_a_file_past_the_listings_bound_is_read_from_the_host(
+        self, monkeypatch, mock_db_session
+    ):
+        deep = "a/b/c/d/e/f/report.pdf"
+        reads = _hosted(monkeypatch, ["notes.md"], truncated=True, holds={deep: b"%PDF"})
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        data = await SandboxWorkspaceService(mock_db_session).read_bytes_of(
+            _ctx(), row.id, path=deep
+        )
+
+        assert data == b"%PDF"
+        assert reads == [deep]
+
+    async def test_the_hosts_404_is_a_missing_file_rather_than_a_refusal(
+        self, monkeypatch, mock_db_session
+    ):
+        _hosted(monkeypatch, ["notes.md"], truncated=True)
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        with pytest.raises(NotFoundError):
+            await SandboxWorkspaceService(mock_db_session).read_bytes_of(
+                _ctx(), row.id, path="gone.pdf"
+            )
+
+    async def test_the_text_route_answers_none_for_the_hosts_404(
+        self, monkeypatch, mock_db_session
+    ):
+        _hosted(monkeypatch, ["notes.md"], truncated=True)
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        text = await SandboxWorkspaceService(mock_db_session).read_file_of(
+            _ctx(), row.id, path="gone.md"
+        )
+
+        assert text is None
+
+    async def test_a_listed_file_the_host_lost_is_still_a_refusal(
+        self, monkeypatch, mock_db_session
+    ):
+        """Only an unlisted path takes the host's 404 as "missing": for a listed one
+        the listing already said it exists, and the old answer stands."""
+        _hosted(monkeypatch, ["notes.md"], truncated=True)
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        with pytest.raises(BadRequestError):
+            await SandboxWorkspaceService(mock_db_session).read_bytes_of(
+                _ctx(), row.id, path="notes.md"
+            )
+
+
+class TestAListingThatKnowsNothingHidesNothing:
+    """The listing is what keeps the platform's folders out of reach of a read. When
+    it is cut short or empty it cannot say a path is absent, so a hidden path is
+    refused before the host is asked - in every spelling the host resolves to it."""
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "skills/p/SKILL.md",
+            "./skills/p/SKILL.md",
+            "/workspace/skills/p/SKILL.md",
+            "/workspace/./skills/p/SKILL.md",
+            "//workspace//skills/p/SKILL.md",
+            ".agenticos/coding-agent/t.events",
+            "/workspace/.agenticos/coding-agent/t.events",
+            ".git/config",
+            "app/node_modules/x/index.js",
+        ],
+    )
+    @pytest.mark.parametrize("listed", [["notes.md"], []])
+    async def test_a_hidden_path_is_refused_without_asking_the_host(
+        self, monkeypatch, mock_db_session, path, listed
+    ):
+        reads = _hosted(monkeypatch, listed, truncated=True, holds={path: b"secret"})
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        with pytest.raises(NotFoundError):
+            await SandboxWorkspaceService(mock_db_session).read_bytes_of(_ctx(), row.id, path=path)
+
+        assert reads == []
+
+    async def test_a_projects_hidden_folder_is_refused_too(self, monkeypatch, mock_db_session):
+        reads = _hosted(monkeypatch, ["notes.md"], truncated=True)
+        row = _row(
+            backend="service",
+            session_id="dc-1",
+            connection_id=uuid4(),
+            scope="project",
+            project_id=uuid4(),
+        )
+        monkeypatch.setattr(workspace_repo, "get_for_project", AsyncMock(return_value=row))
+
+        with pytest.raises(NotFoundError):
+            await SandboxWorkspaceService(mock_db_session).project_bytes(
+                _ctx(), SimpleNamespace(id=row.project_id), path="/.agenticos/spill/out.txt"
+            )
+
+        assert reads == []
+
+
+class TestAnAgentsMountPathReadsTheRootFile:
+    """`present_file` stores `/workspace/q3.xlsx`, which the sandbox reads as `q3.xlsx`.
+    A folder the agent named `workspace` holding its own `q3.xlsx` is another file."""
+
+    async def test_the_mount_path_is_the_root_file(self, monkeypatch, mock_db_session):
+        reads = _hosted(
+            monkeypatch,
+            ["workspace/q3.xlsx", "q3.xlsx"],
+            holds={"q3.xlsx": b"root", "workspace/q3.xlsx": b"nested"},
+        )
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        data = await SandboxWorkspaceService(mock_db_session).read_bytes_of(
+            _ctx(), row.id, path="/workspace/q3.xlsx"
+        )
+
+        assert data == b"root"
+        assert reads == ["q3.xlsx"]
+
+    async def test_the_nested_file_is_reached_under_the_mount_twice(
+        self, monkeypatch, mock_db_session
+    ):
+        reads = _hosted(
+            monkeypatch,
+            ["q3.xlsx", "workspace/q3.xlsx"],
+            holds={"q3.xlsx": b"root", "workspace/q3.xlsx": b"nested"},
+        )
+        row = _row(backend="service", session_id="dc-1", connection_id=uuid4())
+        monkeypatch.setattr(workspace_repo, "get", AsyncMock(return_value=row))
+
+        data = await SandboxWorkspaceService(mock_db_session).read_bytes_of(
+            _ctx(), row.id, path="/workspace/workspace/q3.xlsx"
+        )
+
+        assert data == b"nested"
+        assert reads == ["workspace/q3.xlsx"]
 
 
 class TestServingAConversationsFileAsBytes:
@@ -3336,6 +3626,7 @@ class TestContainerBackedWorkspaces:
             asked.append(connection_id)
             return _resolved()
 
+        monkeypatch.setattr(SandboxConnectionService, "assert_workspace_kind", AsyncMock())
         monkeypatch.setattr(SandboxConnectionService, "resolve", _resolve)
         _a_row_is_created(monkeypatch)
         named = uuid4()
@@ -3701,6 +3992,13 @@ class TestASessionAcrossRuns:
         """It runs its own image whatever the spec says, so a runtime in its key
         would only move a workspace away from its files."""
         assert _keyed_runtime(SandboxConfig(runtime="desktop"), _resolved(kind="daytona")) is None
+
+    def test_a_boxd_snapshot_named_like_the_default_alias_keys_by_its_name(self):
+        """A boxd runtime is a snapshot, so one called `workbench` is not boxd's
+        default image and must not reattach a machine started without it."""
+        boxd = _resolved(kind="boxd", base_url=None)
+        assert _keyed_runtime(SandboxConfig(runtime=CATALOG[0].alias), boxd) == CATALOG[0].alias
+        assert _keyed_runtime(SandboxConfig(), boxd) is None
 
     async def test_a_purged_session_is_reported_rather_than_replaced(
         self, monkeypatch, mock_db_session, sandboxes
@@ -4457,10 +4755,16 @@ class TestBrowsingEveryWorkspace:
         assert await SandboxWorkspaceService(mock_db_session).visible_to(_ctx()) == []
         looked_up.assert_not_called()
 
-    async def test_a_user_scoped_workspace_names_its_owner(self, monkeypatch, mock_db_session):
+    @pytest.mark.security
+    @pytest.mark.parametrize("directory", [True, False])
+    async def test_a_user_scoped_workspace_names_its_owner(
+        self, monkeypatch, mock_db_session, directory: bool
+    ):
         """Whose files these are, which `owner_label` does not answer: that one
         says the *scope* - "Your files for this agent" - so a column drawing it
         under an Owner heading names nobody (#137)."""
+        from dataclasses import replace
+
         from app.repositories import agent as agent_repo
         from app.repositories import member as member_repo
 
@@ -4468,16 +4772,17 @@ class TestBrowsingEveryWorkspace:
         row = _row(scope="user", owner_ref=str(owner))
         monkeypatch.setattr(workspace_repo, "list_for_reader", AsyncMock(return_value=[row]))
         monkeypatch.setattr(agent_repo, "get_many", AsyncMock(return_value={}))
-        monkeypatch.setattr(
-            member_repo,
-            "get_emails_for_users",
-            AsyncMock(return_value={owner: "nina@example.com"}),
-        )
+        lookup = AsyncMock(return_value={owner: "nina@example.com"})
+        monkeypatch.setattr(member_repo, "get_emails_for_users", lookup)
         _no_conversations(monkeypatch)
+        ctx = _ctx()
+        if not directory:
+            ctx = replace(ctx, api_key_id=uuid4(), key_scopes=frozenset())
 
-        [overview] = await SandboxWorkspaceService(mock_db_session).visible_to(_ctx())
-
-        assert overview.owner_name == "nina@example.com"
+        [overview] = await SandboxWorkspaceService(mock_db_session).visible_to(ctx)
+        assert overview.owner_name == ("nina@example.com" if directory else None)
+        if not directory:
+            lookup.assert_not_awaited()
 
     async def test_an_owner_with_no_account_here_is_named_by_their_platform_id(
         self, monkeypatch, mock_db_session
@@ -6065,3 +6370,304 @@ async def test_browser_only_selection_keeps_the_agents_sandbox(
     await service.open(_spec(), ctx=_ctx(), identity=_identity(), local=target)
     cloud.assert_awaited_once()
     local.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_discard_cannot_target_an_unadmitted_or_foreign_personal_workspace() -> None:
+    from unittest.mock import AsyncMock
+
+    from app.core.exceptions import AuthorizationError
+    from app.db.models.agent_workspace import AgentWorkspace
+    from app.services.sandbox_workspace import SandboxWorkspaceService
+
+    org = uuid4()
+    ctx = AuthContext(user_id=uuid4(), organization_id=org, role="owner")
+    for row in (
+        AgentWorkspace(organization_id=org, coding_account_id=None),
+        AgentWorkspace(organization_id=uuid4(), coding_account_id=uuid4()),
+    ):
+        db = AsyncMock()
+        with pytest.raises(AuthorizationError):
+            await SandboxWorkspaceService(db).discard_personal_coding(ctx, row)
+        db.execute.assert_not_awaited()
+
+
+def test_private_namespaces_are_isolated_and_cannot_widen_workspace_scope() -> None:
+    from dataclasses import replace
+
+    identity = WorkspaceIdentity(
+        organization_id=uuid4(),
+        agent_id=uuid4(),
+        run_id=uuid4(),
+        conversation_id=uuid4(),
+        user_id=str(uuid4()),
+        namespace=uuid4(),
+    )
+    first = scope_key(identity, "user", "service")
+    assert first == scope_key(replace(identity, run_id=uuid4()), "user", "service")
+    assert first != scope_key(replace(identity, namespace=uuid4()), "user", "service")
+    assert first != scope_key(replace(identity, user_id=str(uuid4())), "user", "service")
+    with pytest.raises(WorkspaceScopeUnavailable):
+        scope_key(identity, "conversation", "service")
+
+
+@pytest.mark.anyio
+async def test_personal_coding_teardown_selection_requires_an_owner_boundary() -> None:
+    from app.repositories import agent_workspace
+
+    db = AsyncMock()
+    with pytest.raises(ValueError, match="requires an owner"):
+        await agent_workspace.list_personal_coding(db)
+    db.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "session,detail,status,code",
+    [
+        (None, "No workspace for session: sc-deadbeef-cafe", 404, "workspace_not_retained"),
+        ("sc-deadbeef-cafe", "No workspace for session: sc-deadbeef-cafe", 404, None),
+        (None, "Not Found", 404, None),
+        (None, "No workspace for session: another-session", 404, None),
+        (None, "No workspace for session: sc-deadbeef-cafe", 401, None),
+        (None, "This service keeps no workspaces on disk", 409, None),
+        (None, "Could not reach the sandbox service", None, None),
+    ],
+)
+async def test_missing_archive_is_not_confused_with_empty_files_or_a_connection_fault(
+    monkeypatch, mock_db_session, session, detail, status, code
+):
+    from pydantic_ai_backends import remote as remote_module
+
+    class Archive(_ClosesItsClient):
+        def __init__(self, url, token="", timeout=None):
+            pass
+
+        def ls(self, session_id, path="."):
+            raise WorkspaceArchiveError(json.dumps({"detail": detail}), status)
+
+        def trees(self, session_ids, path=".", *, max_depth, max_entries):
+            return {
+                session_id: WorkspaceArchiveError(json.dumps({"detail": detail}), status)
+                for session_id in session_ids
+            }
+
+    monkeypatch.setattr(remote_module, "WorkspaceArchive", Archive)
+    _serve(monkeypatch, _resolved())
+    row = _row(backend="service", session_id=session, connection_id=uuid4())
+    monkeypatch.setattr(workspace_repo, "list_for_conversation", AsyncMock(return_value=[row]))
+    service = SandboxWorkspaceService(mock_db_session)
+    found = await service.listing(_ctx(), conversation_id=uuid4())
+    assert found is not None
+    assert found[1].entries == []
+    assert found[1].unreadable_code == code
+    assert detail in found[1].unreadable_reason
+    batched = await service._host_trees(_ctx(), [row])
+    assert batched[0].unreadable_code == code
+    assert detail in batched[0].unreadable_reason
+
+
+async def test_legacy_archive_without_a_recorded_session_still_lists_real_files(
+    monkeypatch, mock_db_session
+):
+    from pydantic_ai_backends import remote as remote_module
+
+    class Archive(_ClosesItsClient):
+        def __init__(self, url, token="", timeout=None):
+            pass
+
+        def ls(self, session_id, path="."):
+            return [{"path": "notes.txt", "size": 4, "is_dir": False}]
+
+    monkeypatch.setattr(remote_module, "WorkspaceArchive", Archive)
+    _serve(monkeypatch, _resolved())
+    row = _row(backend="service", session_id=None, connection_id=uuid4())
+    monkeypatch.setattr(workspace_repo, "list_for_conversation", AsyncMock(return_value=[row]))
+    found = await SandboxWorkspaceService(mock_db_session).listing(_ctx(), conversation_id=uuid4())
+    assert found is not None
+    assert found[1].entries[0]["path"] == "notes.txt"
+    assert found[1].unreadable_reason is None and found[1].unreadable_code is None
+
+
+async def test_creating_a_file_materializes_the_session_and_makes_the_archive_browsable(
+    monkeypatch, mock_db_session, sandboxes
+):
+    mock_db_session.add = MagicMock()
+    from pydantic_ai_backends import remote as remote_module
+
+    row = _row(backend="service", session_id=None, connection_id=uuid4())
+    for method in ("get_by_key", "touch"):
+        monkeypatch.setattr(workspace_repo, method, AsyncMock(return_value=row))
+    monkeypatch.setattr(workspace_repo, "list_for_conversation", AsyncMock(return_value=[row]))
+    mock_db_session.get = AsyncMock(return_value=row)
+
+    async def record_session(db, *, workspace, session_id):
+        workspace.session_id = session_id
+        return workspace
+
+    monkeypatch.setattr(workspace_repo, "record_session", record_session)
+    _serve(monkeypatch, _resolved())
+
+    class Archive(_ClosesItsClient):
+        def __init__(self, url, token="", timeout=None):
+            pass
+
+        def ls(self, session_id, path="."):
+            if not (sandboxes.root / "notes.txt").exists():
+                raise WorkspaceArchiveError(
+                    json.dumps({"detail": f"No workspace for session: {session_id}"}), 404
+                )
+            return [{"path": "notes.txt", "size": 4, "is_dir": False}]
+
+    monkeypatch.setattr(remote_module, "WorkspaceArchive", Archive)
+    service = SandboxWorkspaceService(mock_db_session)
+    before = await service.listing(_ctx(), conversation_id=uuid4())
+    assert before is not None and before[1].unreadable_code == "workspace_not_retained"
+    opened = await service.open(_spec(backend="service"), ctx=_ctx(), identity=_identity())
+    assert opened is not None
+    await opened.workspace.write_bytes("notes.txt", b"kept")
+    closed = await service.close(opened)
+    assert closed is None
+    assert row.session_id is not None
+    after = await service.listing(_ctx(), conversation_id=uuid4())
+    assert after is not None
+    assert after[1].unreadable_reason is None and after[1].unreadable_code is None
+    assert after[1].entries[0]["path"] == "notes.txt"
+
+
+@pytest.mark.parametrize("scope", ["run", "conversation"])
+async def test_private_docker_workspace_receives_only_its_immutable_mount_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_db_session: AsyncMock,
+    sandboxes: _Sandboxes,
+    scope: str,
+) -> None:
+    from pydantic import SecretStr
+
+    from app.schemas.project_filesystem_authority import ProjectFilesystemCredential
+    from app.services.project_filesystem_bindings import ProjectFilesystemBindingService
+
+    resolved = _resolved()
+    _serve(monkeypatch, resolved)
+    _a_row_is_created(monkeypatch)
+    monkeypatch.setattr(
+        SandboxConnectionService, "supports_project_filesystem", AsyncMock(return_value=True)
+    )
+    credential = ProjectFilesystemCredential(uuid4(), SecretStr("private-binding-token"))
+    mint = AsyncMock(return_value=credential)
+    monkeypatch.setattr(ProjectFilesystemBindingService, "credential", mint)
+    identity = _identity()
+    opened = await SandboxWorkspaceService(mock_db_session).open(
+        _spec(backend="service"), ctx=_ctx(), identity=identity, scope_override=scope
+    )
+    assert opened is not None
+    assert opened.filesystem_binding_id == credential.binding_id
+    [adapter] = sandboxes.made
+    assert adapter["filesystem_binding"].id == credential.binding_id
+    assert adapter["filesystem_binding"].token == credential.token
+    assert "private-binding-token" not in repr(opened)
+    mint.assert_awaited_once_with(
+        organization_id=identity.organization_id,
+        connection_id=resolved.row.id,
+        session_name=opened.scope_key,
+        workspace_id=opened.row_id,
+        conversation_id=identity.conversation_id,
+    )
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("already_bound", [False, True])
+async def test_enabling_mounts_preserves_retained_ordinary_sessions_and_their_files(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_db_session: AsyncMock,
+    sandboxes: _Sandboxes,
+    already_bound: bool,
+) -> None:
+    from pydantic import SecretStr
+
+    from app.db.models.project_filesystem import ProjectFilesystemBinding
+    from app.schemas.project_filesystem_authority import ProjectFilesystemCredential
+    from app.services.project_filesystem_bindings import ProjectFilesystemBindingService
+
+    resolved = _resolved()
+    _serve(monkeypatch, resolved)
+    row = _row(backend="service", session_id="retained-session", connection_id=resolved.row.id)
+    monkeypatch.setattr(workspace_repo, "get_by_key", AsyncMock(return_value=row))
+    monkeypatch.setattr(workspace_repo, "touch", AsyncMock(return_value=row))
+    monkeypatch.setattr(
+        SandboxConnectionService, "supports_project_filesystem", AsyncMock(return_value=True)
+    )
+    credential = ProjectFilesystemCredential(uuid4(), SecretStr("retained-binding-token"))
+    lookup = AsyncMock(
+        return_value=ProjectFilesystemBinding(id=credential.binding_id) if already_bound else None
+    )
+    monkeypatch.setattr(sandbox_workspace.filesystem_binding_repo, "binding_for_session", lookup)
+    mint = AsyncMock(return_value=credential)
+    monkeypatch.setattr(ProjectFilesystemBindingService, "credential", mint)
+    (sandboxes.root / "retained.txt").write_text("existing private files")
+    mock_db_session.add = MagicMock()
+    identity = _identity()
+    opened = await SandboxWorkspaceService(mock_db_session).open(
+        _spec(backend="service"), ctx=_ctx(), identity=identity
+    )
+    assert opened is not None
+    assert await opened.workspace.read_text("retained.txt") == "existing private files"
+    assert sandboxes.attached == [
+        WorkspaceRef(provider=f"sandboxd:{resolved.row.id}", id="retained-session")
+    ]
+    assert sandboxes.destroyed == []
+    lookup.assert_awaited_once_with(
+        mock_db_session,
+        organization_id=identity.organization_id,
+        connection_id=resolved.row.id,
+        session_name=opened.scope_key,
+    )
+    [adapter] = sandboxes.made
+    if already_bound:
+        assert opened.filesystem_binding_id == credential.binding_id
+        assert adapter["filesystem_binding"].id == credential.binding_id
+        assert adapter["filesystem_binding"].token == credential.token
+        mint.assert_awaited_once()
+    else:
+        assert opened.filesystem_binding_id is None and adapter["filesystem_binding"] is None
+        mint.assert_not_awaited()
+
+
+@pytest.mark.security
+async def test_invalid_retained_mount_binding_is_not_downgraded_to_an_ordinary_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_db_session: AsyncMock,
+    sandboxes: _Sandboxes,
+) -> None:
+    from app.core.exceptions import AuthorizationError
+    from app.db.models.project_filesystem import ProjectFilesystemBinding
+    from app.services.project_filesystem_bindings import ProjectFilesystemBindingService
+
+    resolved = _resolved()
+    _serve(monkeypatch, resolved)
+    row = _row(
+        backend="service", session_id="retained-bound-session", connection_id=resolved.row.id
+    )
+    monkeypatch.setattr(workspace_repo, "get_by_key", AsyncMock(return_value=row))
+    monkeypatch.setattr(workspace_repo, "touch", AsyncMock(return_value=row))
+    monkeypatch.setattr(
+        SandboxConnectionService, "supports_project_filesystem", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        sandbox_workspace.filesystem_binding_repo,
+        "binding_for_session",
+        AsyncMock(return_value=ProjectFilesystemBinding(id=uuid4())),
+    )
+    monkeypatch.setattr(
+        ProjectFilesystemBindingService,
+        "credential",
+        AsyncMock(
+            side_effect=AuthorizationError(message="The sandbox filesystem identity changed")
+        ),
+    )
+    (sandboxes.root / "retained.txt").write_text("existing private files")
+    with pytest.raises(AuthorizationError, match="identity changed"):
+        await SandboxWorkspaceService(mock_db_session).open(
+            _spec(backend="service"), ctx=_ctx(), identity=_identity()
+        )
+    assert sandboxes.made == sandboxes.attached == sandboxes.destroyed == []
+    assert (sandboxes.root / "retained.txt").read_text() == "existing private files"

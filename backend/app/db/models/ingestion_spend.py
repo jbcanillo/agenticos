@@ -11,13 +11,14 @@ One row per model per metering window - a document upload, a connector sync -
 rather than per API call. The unit someone reconciles against a bill is "what
 did indexing this cost with which model", not "what did chunk 37 cost"; and a
 window can spend in two models at once, because describing a scanned page is a
-vision call and embedding it is not.
+vision call and embedding it is not. Embedding diagnostic Tests use one window
+per HTTP call so its receipt is durable before a retry checks the monthly cap.
 """
 
 import uuid
 from decimal import Decimal
 
-from sqlalchemy import ForeignKey, Index, Integer, Numeric, String
+from sqlalchemy import ForeignKey, Index, Integer, Numeric, String, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -61,14 +62,22 @@ class IngestionSpend(Base, TimestampMixin):
     # writes; zero for embeddings, which only read.
     output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # Numeric, not float: summed into the same monthly totals as run cost.
-    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False, default=Decimal(0))
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(44, 12), nullable=False, default=Decimal(0))
     # True when the model had no price - the cost is then a floor.
     cost_is_partial: Mapped[bool] = mapped_column(nullable=False, default=False)
 
     # Declared here as well as in the migration: the integration tests build
     # the schema from the models, and the monthly lookup queries exactly this
     # shape - one organization, one window.
-    __table_args__ = (Index("ix_ingestion_spend_org_created", "organization_id", "created_at"),)
+    __table_args__ = (
+        # A retention delete of the parent finds these rows through it.
+        Index(
+            "ix_ingestion_spend_rag_document_id",
+            "rag_document_id",
+            postgresql_where=text("rag_document_id IS NOT NULL"),
+        ),
+        Index("ix_ingestion_spend_org_created", "organization_id", "created_at"),
+    )
 
     def __repr__(self) -> str:
         return f"<IngestionSpend(org={self.organization_id}, cost=${self.cost_usd})>"

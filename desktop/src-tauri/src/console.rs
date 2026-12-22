@@ -70,6 +70,13 @@ pub const GRANTS: &[(&str, &[&str])] = &[
             "allow-local-revoke",
             "allow-local-files",
             "allow-local-file",
+            "allow-external-agents",
+            "allow-external-save-agent",
+            "allow-external-muse-account",
+            "allow-external-cli-account",
+            "allow-external-cancel-muse-account",
+            "allow-external-remove-agent",
+            "allow-external-agent-options",
             "allow-local-agents",
             "allow-local-agent-prepare",
             "allow-local-agent-options",
@@ -287,8 +294,8 @@ pub fn set_window_preferences(app: AppHandle, preferences: WindowView) -> Result
 }
 
 #[tauri::command]
-pub fn notify(app: AppHandle, notice: Notice) -> Result<(), String> {
-    notify::show(&app, notice)
+pub async fn notify(app: AppHandle, notice: Notice) -> Result<(), String> {
+    notify::show(&app, notice).await
 }
 
 /// What is waiting for this person, on the Dock icon and beside the tray icon.
@@ -407,6 +414,13 @@ mod tests {
     #[test]
     fn local_agent_and_skill_commands_are_available_only_to_the_main_console() {
         for permission in [
+            "allow-external-agents",
+            "allow-external-save-agent",
+            "allow-external-muse-account",
+            "allow-external-cli-account",
+            "allow-external-cancel-muse-account",
+            "allow-external-remove-agent",
+            "allow-external-agent-options",
             "allow-local-agents",
             "allow-local-agent-prepare",
             "allow-local-agent-options",

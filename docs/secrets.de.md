@@ -1,5 +1,5 @@
 ---
-source_sha: "f0b3009ed75d"
+source_sha: "6bd3a80cd21a"
 ---
 
 # Secrets und der Vault { #secrets-and-the-vault }
@@ -11,6 +11,14 @@ source_sha: "f0b3009ed75d"
     `app/core/vault.py`. Einen zweiten Weg hinzuzufügen, Zugangsdaten im
     Ruhezustand zu halten, ist genau der Defekt, den zwei Migrationen entfernt
     haben.
+
+    Die ausdrückliche Ausnahme ist der unten beschriebene native CLIProxyAPI-Abonnementspeicher.
+
+## Nativer Abonnementspeicher { #native-subscription-store }
+
+CLIProxyAPI-Abonnementkonten sind eine vom Maintainer genehmigte Ausnahme von der Vault-Regel. Der native Speicher auf `subscription_accounts` enthält Provider-Token, Kontostatus, Refresh-Journale, `keys.json` und `config.yaml`. Die Binärdatei verwaltet Anmeldung, Refresh und Wiederherstellung; ein Vault-Schreibvorgang erst beim Herunterfahren könnte nach einem Absturz rotierte Token oder Refresh-Belege verlieren. Ein vollständiger Vault-Adapter muss alle dauerhaften Änderungen und das Journal abdecken, bevor er diesen Speicher ersetzt.
+
+Verzeichnisse verwenden `0700`, Konfigurations- und Schlüsseldateien `0600`; Prozesse sind nach Organisation, Person und Mitgliedschaftsgeneration isoliert und binden an Loopback. Dies verschlüsselt weder Volume noch Backups, bindet Dateien nicht kryptografisch an Eigentümer und nimmt nicht an der Vault-Schlüsselrotation teil. Schützen Sie das gesamte Volume wie Zugangsdaten und verschlüsseln Sie Storage und Backups nach Ihren Anforderungen. Andere Modellschlüssel und Konnektor-Zugangsdaten verwenden weiterhin Vault.
 
 ## In der Konsole { #in-the-console }
 
@@ -108,11 +116,15 @@ existieren.
 | `github_oauth_app` | Die öffentliche Client-ID einer GitHub OAuth App und deren Secret |
 | `git_token` | Ein Zugriffstoken für git über HTTPS und der eine Host, an den es gesendet werden darf |
 | `entra_app` | Tenant-ID, Client-ID und Client Secret einer App-Registrierung in Microsoft Entra |
+| `dropbox_app` | Key und Secret einer Dropbox-App und das Refresh-Token, das ein Dropbox-Konto ihr erteilt hat |
 | `http_credential` | Ein Token, das ein HTTP-Schritt eines Workflows sendet, ein optionaler Benutzername und die Origins, an die es gesendet werden darf |
+| `webhook_credentials` | Nur schreibbarer Benutzername und Passwort für Basic Auth eingehender Webhooks, ohne Werthinweis; kein Zugangsmittel für ausgehende HTTP-Anfragen |
 | `smtp_account` | SMTP-Server, Port, TLS, Absender und Anmeldedaten, gemeinsam für Workflow-E-Mails versiegelt |
 | `microsoft_oauth_app` | Dieselben drei Felder, für eine App-Registrierung, über die sich Menschen anmelden |
 | `openai_codex` | Eine ChatGPT-Anmeldung: ein Access-Token, ein Refresh-Token und die Account-ID |
 | `none` | Kein Secret — die Markierung für einen Endpunkt, der keine Zugangsdaten braucht |
+
+**Wiederverwendbare Ereignisquellen.** Die Quelle kann über `credentials.vault_secret_id` auf ein organisationsweit sichtbares Vault-Geheimnis verweisen. Provider-, HMAC- und API-Schlüssel-Authentifizierung verwenden `api_key`; eingehende Basic Auth verwendet `webhook_credentials`. Die Quelle liest den aktuellen Wert bei jeder Zustellung, sodass eine Vault-Rotation keine Kopien in Quellen oder Workflow-Definitionen erfordert. Die Auswahl erfordert `secrets:view`; persönliche, organisationsfremde und inkompatible Schlüssel werden abgelehnt. `webhook_credentials` ersetzt nicht das auf Origins beschränkte `http_credential` für ausgehende HTTP-Anfragen.
 
 `github_oauth_app` wird von der Plattform ausgegeben und nicht von einer Person
 ausgewählt — der GitHub-Verbindungsablauf liest es serverseitig, um den
@@ -160,9 +172,20 @@ OneDrive einrichten](howto/configure-sync-sources.md#sharepoint-and-onedrive-set
 Ihr Hinweis sind die letzten vier Zeichen der Client-ID, die öffentlich ist, statt
 die des Secrets.
 
+`dropbox_app` ist das, als was sich eine Dropbox-Sync-Quelle anmeldet. Ihre
+Reichweite wird in der Dropbox App Console festgelegt und durch das Konto, das sie
+autorisiert hat: Eine App-folder-App liest nur ihren eigenen Ordner, eine
+Full-Dropbox-App alles, was dieses Konto öffnen kann. Siehe [Dropbox
+einrichten](howto/configure-sync-sources.md#dropbox-setup). Die drei Felder werden
+zusammen versiegelt, weil ein Refresh-Token ohne die App, für die es ausgestellt
+wurde, nutzlos ist. Ihr Hinweis sind die letzten vier Zeichen des App-Keys, der
+öffentlich ist. Gespeichert wird sie durch [Autorisieren der
+App](#authorizing-a-dropbox-app) oder durch Einfügen eines Refresh-Tokens. Ein
+kurzlebiges Access-Token, das mit `sl.` beginnt, wird abgelehnt.
+
 `microsoft_oauth_app` hat dieselben Felder und wird anders eingesetzt: der
 Verbindungsablauf des Outlook-Triggers meldet eine Person darüber an, mit dem
-delegierten `Mail.Read` dessen, der zustimmt - das eigene Postfach und die
+delegierten `Mail.Read` und `Mail.ReadWrite` dessen, der zustimmt - das eigene Postfach und die
 freigegebenen, die er schon öffnen kann -, wo eine `entra_app` mit den
 Anwendungsberechtigungen handelt, die für den ganzen Tenant erteilt wurden. Wie
 `github_oauth_app` muss es für die Organisation sichtbar sein, und es darf genau
@@ -194,17 +217,119 @@ Hinweis die letzten vier Zeichen der Zugangsdaten, ein kürzerer Wert würde als
 durch seinen eigenen Hinweis vollständig veröffentlicht; die Untergrenze fängt
 außerdem eine abgeschnittene Einfügung ab, solange das Formular noch offen ist.
 
+### Eine Dropbox-App autorisieren { #authorizing-a-dropbox-app }
+
+Ein `dropbox_app`-Credential wird angelegt, indem die App bei Dropbox autorisiert
+wird, nicht durch Kopieren eines Tokens. Der Vault-Dialog fragt nach einem Namen,
+dem Key der App und ihrem Secret und zeigt die Redirect-URI, die bei der App zu
+registrieren ist. **Mit Dropbox autorisieren** (Authorize with Dropbox) schickt
+den Browser zu Dropbox, das das Konto bittet, der App das Lesen von
+Datei-Metadaten, Dateiinhalten und Kontoinformationen zu erlauben
+(`files.metadata.read`, `files.content.read`, `account_info.read`). Das Anlegen
+braucht `secrets:create`. Die App muss zuerst existieren: [Dropbox
+einrichten](howto/configure-sync-sources.md#dropbox-setup) führt durch das
+Anlegen.
+
+Schickt Dropbox den Browser zurück, ist noch nichts gespeichert. Der Dialog zeigt
+**Mit Dropbox autorisiert** (Authorized with Dropbox), und die Erteilung wartet
+versiegelt 15 Minuten:
+
+- **Speichern** (Save) speichert das Credential mit dem Namen und dem Zugriff, die
+  im Dialog gewählt sind. Erst ab diesem Moment existiert das Credential.
+- **Abbrechen** (Cancel) oder das Schließen des Dialogs verwirft die Erteilung und
+  bittet Dropbox, sie zu widerrufen.
+- Ein geschlossener Tab lässt die Erteilung ungenutzt. Nach 15 Minuten vergisst
+  AgenticOS sie, und etwa 5 Minuten später widerruft es sie bei Dropbox, sodass
+  eine Autorisierung, die niemand gespeichert hat, nicht gültig bleibt. Eine neu
+  gestartete Autorisierung ersetzt und widerruft eine noch wartende Erteilung.
+
+Eine Autorisierung, die scheitert oder die die Person bei Dropbox ablehnt,
+speichert nichts. Der Dialog öffnet sich wieder mit Name, Notiz, Zugriff und
+App-Key ausgefüllt. Das App-Secret wird nie im Browser gehalten, also geben Sie es
+erneut ein.
+
+**Erneut autorisieren** in der Zeile eines Dropbox-Credentials erneuert es an Ort
+und Stelle, wenn Dropbox es nicht mehr akzeptiert oder nachdem der App eine
+Berechtigung hinzugefügt wurde. Das braucht `secrets:edit` auf diesem Credential,
+und dasselbe Dropbox-Konto muss zustimmen: Eine Autorisierung durch ein anderes
+Konto wird abgelehnt und speichert nichts.
+
+Das Ersetzen des Refresh-Tokens eines Credentials - durch erneutes Autorisieren
+oder durch Rotieren - oder das Löschen des Credentials widerruft die frühere
+Autorisierung bei Dropbox. Die Anfrage selbst ruft Dropbox nicht auf. Sie stellt
+in derselben Transaktion einen Hintergrund-Job in die Warteschlange, der also nur
+existiert, wenn die Änderung gespeichert wird. Der Job widerruft die frühere
+Autorisierung nach dem Speichern, unabhängig davon, ob das neue Token
+funktioniert, damit ein auf etwas Falsches geändertes Credential den früheren
+Zugriff nicht am Leben lässt. Er versucht es bis zu 5 Mal über mehrere Minuten.
+
+Die eine Ausnahme ist ein Token, das ein anderes Credential in dieser
+Organisation ebenfalls hält: Es wird behalten, weil ein Widerruf jenes Credential
+brechen würde.
+
+Der Vault sagt, welcher der beiden Fälle eintrat: **Wird widerrufen** (revoking)
+oder **behalten** (kept). Scheitert der Job im letzten Versuch, erhalten die
+Admins der Organisation eine Sicherheitsbenachrichtigung und einen Audit-Eintrag,
+`secret.dropbox_revocation_failed`. Die frühere Autorisierung kann dann bei
+Dropbox noch gültig sein. Um sie zu beenden, trennen Sie die App in Dropbox unter
+**Connected apps** und autorisieren Sie dann hier erneut.
+
+Bis der Job endet, hält der Vault das frühere Token versiegelt im Job. Der Job
+leert es, wenn er endet. Ein Master-Key-Wechsel verpackt Jobs in der
+Warteschlange neu.
+
+Speichern Sie dasselbe Dropbox-Refresh-Token nicht als Credential in zwei
+Organisationen. Jede Organisation vergleicht Tokens nur innerhalb ihrer selbst;
+das Ersetzen oder Löschen des Tokens in einer Organisation widerruft es daher für
+beide. Verwenden Sie eine Autorisierung pro Organisation.
+
+Die Autorisierung ist an die Person gebunden, die sie gestartet hat: einen
+einmaligen State, der nach 15 Minuten abläuft, eine im Browser gehaltene Nonce und
+einen PKCE-Verifier, der versiegelt mit dem App-Secret auf dem Server bleibt. Kein
+State, Code, Verifier oder Token wird protokolliert, und eine Autorisierung kann
+nicht gestartet oder abgeschlossen werden, während ein Mitglied impersoniert wird.
+
+## Wohin ein Key gesendet werden darf { #where-a-key-may-be-sent }
+
+Die eigene API eines Providers ist eine feste Adresse, und ein für diesen Provider
+gespeicherter Key darf dorthin. Mehrere Formulare nehmen stattdessen eine Adresse
+neben einem Key entgegen, eingegeben von dem, der sie bearbeitet: den Endpunkt
+eines Model-Profils, den Embedding-Endpunkt einer Collection, eine
+Dienstverbindung, einen Sandbox-Dienst,
+einen Remote-Agent, das Gateway des Coding-Agents, den gehosteten Dienst oder
+Proxy eines Browsers und einen `computerd`-Daemon. Einen Key zu sehen heißt nicht, ihn zu lesen, also muss eine
+Adresse neben einem Key eine sein, die mit dem Wert des Keys gespeichert wurde.
+
+Diese Adressen sind die **Endpunkte** des Keys: Basis-URLs, die mit dem Wert
+eingegeben werden, wenn der Key angelegt oder sein Wert ersetzt wird, und im Vault
+aufgelistet. Eine Anfrage geht mit dem Key nur unter einem davon hinaus, verglichen
+nach Schema, Host, Port und ganzen Pfadsegmenten, sodass
+`https://gateway.example.com/v1/acct-1` nicht `.../acct-2` abdeckt. Sie ohne den
+Wert zu ändern, wird für jede Rolle abgelehnt, und der Audit-Eintrag nennt ihre
+Hosts. Ein Key, der aus einem Formular neben einer Adresse angelegt wird, ist für
+diese Adresse gespeichert.
+
 ## Wo sie verwendet werden { #where-they-are-used }
 
 **Model-Provider.** Benannt von einem [Model-Profil](models.md). Ausgaben werden
 dem Secret zugerechnet, auf das der Run aufgelöst hat, und so bekommt "welcher
 Key kostet am meisten" eine Antwort. Ein Profil mit einem Key zu versehen, leiht
 den Key allen, die darauf laufen. Ein Profil anzulegen oder zu bearbeiten - seinen
-Key oder seinen Endpunkt - braucht daher `secrets:view` auf diesem Key. Ein
+Key oder seinen Endpunkt - braucht daher `secrets:view` auf diesem Key, und ein
+eigener Endpunkt muss [einer sein, für den der Key gespeichert ist](#where-a-key-may-be-sent). Ein
 gelöschter Key hinterlässt seine Profile mit `missing_key`, bis sie einen anderen
 bekommen, auch eines vor einem Gateway. Ohne Key läuft nur ein Profil weiter, das
 absichtlich ohne Key gespeichert wurde
 ([Ein Profil ohne Schlüssel](models.md#a-profile-without-a-key)).
+
+**Dienstverbindungen.** Eine Embedding-Verbindung im OpenAI-kompatiblen Stil kann einen
+Vault-Schlüssel benennen, einen API-Schlüssel mit dem Zweck `openai_compatible`. Nur eine Verbindung der
+Organisation kann einen halten; eine deploymentweite Verbindung ist schlüssellos. Einen Schlüssel zu
+binden heißt, ihn zu verleihen, wie bei einem Modellprofil: Seine Auswahl, beim Anlegen und bei jeder
+Schlüsseländerung, braucht `secrets:view` auf diesem Schlüssel. Ein gelöschter Schlüssel lässt die
+Verbindung mit Namen ablehnen, statt Anfragen ohne ihn zu senden, und der Wert des Schlüssels steht nie
+in der Zeile der Verbindung, in ihren API-Antworten oder in ihren Audit-Einträgen. Das Rotieren des
+Werts an Ort und Stelle testet die Verbindung nicht erneut.
 
 **Spracherkennung.** Ein API-Schlüssel, dessen Zweck der Anbieter ist, per ID
 neben Anbieter und Modell benannt, wo immer Spracherkennung eingerichtet wird:
@@ -264,7 +389,7 @@ des Bots unter einer gemeinsamen `key_version`: das Bot-Token, das Signing Secre
 und das App-Token einer Slack-App sowie das gemeinsame Secret, gegen das ein
 eingehender Webhook authentifiziert wird — Telegrams
 `X-Telegram-Bot-Api-Secret-Token`, das Token eines ausgehenden
-Mattermost-Webhooks. Siehe [Channels](channels.md).
+Mattermost-Webhooks, sowie das App Secret und das Verify Token eines WhatsApp-Bots. Siehe [Channels](channels.md).
 
 **Event-Trigger.** Das Secret, gegen das der eingehende Webhook eines
 Event-Triggers verifiziert wird - GitHubs HMAC-Key oder das Signing Secret, das
@@ -305,8 +430,10 @@ Organisation ihren eigenen Key mitbringen darf:
 | Exa | `web_research` |
 | Logfire | [Observability](reference/spec.md#observability) pro Agent — Traces in ein eigenes Projekt |
 | LlamaParse | PDF-Parsing, abgerechnet auf den eigenen Key der Organisation |
+| Docling Serve (Zweck `docling`) | Dokumenten-Parsing auf einem Docling Serve, den die Organisation betreibt; der Key ist optional, gehört zu einer Verbindung der Organisation und wird als `X-Api-Key` gesendet |
 | ElevenLabs | [`text_to_speech`](reference/capabilities.md#text-to-speech) — Sprache in den Stimmen des ElevenLabs-Kontos der Organisation |
 | BytePlus ModelArk | [`video_generation`](reference/capabilities.md#video-generation) — die Seedance-Videomodelle von ByteDance |
+| Giky API | [`video_generation`](reference/capabilities.md#video-generation) — Alibabas Videomodell Wan, abgerechnet über ein Giky-API-Konto |
 
 ## Was nie passiert { #what-never-happens }
 
@@ -336,20 +463,33 @@ Organisation ihren eigenen Key mitbringen darf:
 
 Diese vier sind durch Tests festgehalten, nicht durch Konvention.
 
+Ein Zugangsdatum, das jemand in einen Chat eingibt oder einfügt, ist kein
+Vault-Secret. Ohne Schutzregel wird es mit der Unterhaltung gespeichert und so an das
+Modell gesendet, wie es eingegeben wurde. Ist bei der Capability
+[Schutzregeln](reference/capabilities.md#guardrails) `redact_secrets_in`
+eingeschaltet, erreicht es das Modell und die gespeicherte Unterhaltung als
+Platzhalter. Zugangsdaten, die ein Agent braucht, gehören in den Vault oder eine
+Verbindung.
+
 ## Zugriff { #access }
 
 | Berechtigung | Gewährt |
 |---|---|
 | `secrets:view` | Sehen, dass ein Secret existiert, welche Art es hat, wie es beschriftet ist |
-| `secrets:edit` | Anlegen, rotieren, löschen |
+| `secrets:create` | Ein neues Secret ablegen |
+| `secrets:edit` | Rotieren, löschen |
 | `mcp:manage` | MCP-Verbindungen der Organisation und deren Zugangsdaten |
-| `connections:manage` | Organisationsweite Zugangsdaten: Verbindungen zu Model-Providern und Integrationen von Sync-Sources |
+| `connections:manage` | Organisationsweite Zugangsdaten: Integrationen von Sync-Sources und Sandbox-Hosts |
+| `models:manage` | Model-Profile: ihr Provider, Endpunkt und Schlüssel |
 
 Die Reichweite unterscheidet sich nach Rolle — ein Owner bearbeitet jedes Secret
 der Organisation, ein Member nur seine eigenen. Ein Secret kann außerdem über
 einen Resource Grant an ein bestimmtes Mitglied oder einen bestimmten Agent
 freigegeben werden, was den Zugriff auf genau diese eine Zeile erweitert, ohne
 jemanden zu befördern. Siehe [Berechtigungen](permissions.md).
+
+Wer einen Tresor-Zugangsschlüssel rotiert, den ein Modellprofil mit eigenen
+Preisen verwendet, braucht zusätzlich `budgets:manage`.
 
 ## Betrieb { #operations }
 
@@ -426,3 +566,20 @@ mit einem generierten Standardwert live gehen.
 
 
 Die Zustimmung zu externen A2A-Quellen bindet auch die Autorisierungsgeneration des referenzierten Tresorschlüssels. Ein neuer Wert macht die Prüfung ungültig, selbst bei gleicher Secret-ID. Umbenennen und Wartung der Tresorverschlüsselung erhalten diese Generation. Bestehende A2A-Zustimmungen müssen nach diesem Upgrade erneut geprüft werden.
+
+## Copilot OAuth { #copilot-oauth-storage }
+
+Persönliche Copilot-OAuth-Token liegen im bestehenden benutzerverschlüsselten Modellspeicher, ohne Organisationsschlüsselersatz. Geräteautorisierung ist an Eigentümer, Mandant und Agent gebunden und läuft in Redis ab; Token erscheinen weder in API-Antworten noch Auditdetails. Neue Anmeldung, Schlüsselwechsel und Trennen ändern eine Datenbankgeneration in derselben Transaktion. Diese Metadaten bleiben nach Schlüssellöschung zur Abwehr älterer Freigaben bestehen, erscheinen ohne Generationswert im persönlichen Datenexport und werden mit Mitgliedschaft oder Benutzer gelöscht. Trennen entfernt lokale Zugangsdaten; widerrufen Sie die OAuth-App separat in GitHub.
+
+Vor jeder Modellanfrage werden persönliche Copilot-Zugangsdaten gegen die gespeicherte Verbindungsversion geprüft. Das Trennen oder Ersetzen der Verbindung blockiert weitere Anfragen eines laufenden Durchlaufs; eine bereits gesendete Anfrage kann nicht zurückgezogen werden.
+
+
+## Speicherung von MCP-OAuth-Clients { #mcp-oauth-client-storage }
+
+Der Typ `mcp_oauth_client` verschlüsselt Server-URL, öffentliche Client-ID und optionales Client-Secret zusammen. Wähle beim Anlegen im Vault den Zweck `custom`. Nur organisationsweit sichtbare Instanzen werden für die automatische MCP-Anmeldung verwendet. Die Datenbank hält eine normalisierte Serveridentität für die eindeutige Zuordnung; das Client-Secret wird niemals im Klartext gespeichert. Die organisationsweite Freigabe eines privaten Clients wird verweigert, wenn bereits ein anderer Client für diesen Server existiert.
+
+Persönliche OAuth-Autorisierungen halten Quellorganisation, Secret-ID und Autorisierungsgeneration in ihrem eigenen verschlüsselten Payload fest. Rotation, Löschung oder Verlust der organisationsweiten Sichtbarkeit der Quelle machen diese Autorisierungen ungültig. Das Verbindungsverhalten beschreiben [gemeinsame MCP-OAuth-Clients](mcp.md#shared-mcp-oauth-clients).
+
+Schlüssel privater verwalteter Browserprofile verwenden `VaultScope.user`; Organisation, Verbindung und logische Profilidentität stehen ebenfalls im verschlüsselten Umschlag. Sie sind keine Organisationsgeheimnisse und gelangen weder in Specs noch API-Antworten oder Audit-Nutzdaten. Die Vault-Rotation umfasst verwaiste Bereinigungsbelege und aktive Profile. Das verschlüsselte Archiv bleibt im sandboxd-Speicher; [Browser-Ruhezustand und Löschung](sandbox.md#state-after-browser-and-desktop-sleep) beschreiben seine Lebensdauer.
+
+Das automatisch gespeicherte Sandbox-Zugangsdatum des Deployments besitzt einen reservierten Vault-Namen. Gewöhnliches Anlegen, Umbenennen und manuelles Rotieren können diese Identität weder übernehmen noch verändern; die Deployment-Einrichtung rotiert sie über ihren vertrauenswürdigen Pfad. Sie gilt nur für bekannte lokale sandboxd-URLs dieses Deployments, auch bei Prüfung und Laufzeitauflösung. Ein entfernter Host benötigt einen separaten, ausdrücklich gewählten Vault-Eintrag, selbst wenn ein Betreiber absichtlich gleiche Tokenwerte konfiguriert. Das Abtrennen der Zugangsdaten einer Verbindung bleibt möglich und verhindert ihre Nutzung. Früher umbenannte Einträge besitzen keine unveränderliche Herkunftsmarkierung und können rückwirkend nicht als automatisch klassifiziert werden.

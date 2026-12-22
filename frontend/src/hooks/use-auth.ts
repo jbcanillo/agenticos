@@ -3,13 +3,20 @@
 import { useCallback, useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
-import { useRouter } from "next/navigation";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { resetSessionState, useAuthStore } from "@/stores";
-import { apiClient, ApiError } from "@/lib/api-client";
+import { accessTokenIdentity } from "@/lib/access-token-identity";
+import { isTimeout, SessionChangedError } from "@/lib/api-error";
+import { apiClient, ApiError, forceSignOut, LOGOUT_DEADLINE_MS } from "@/lib/api-client";
+import type { MfaChallenge } from "@/lib/mfa-api";
 import type { DirectoryLoginRequest, User, LoginRequest, RegisterRequest } from "@/types";
-import { goToDestination, postSignInDestination } from "@/lib/auth-landing";
+import {
+  goToDestination,
+  postRegistrationDestination,
+  postSignInDestination,
+} from "@/lib/auth-landing";
 import { ROUTES } from "@/lib/constants";
 import { INVITATION_FLOW_PARAM } from "@/lib/invitation-links";
 import { isNetworkFailure, offlineAvailable } from "@/lib/offline/device-cache";
@@ -76,6 +83,7 @@ export const SIGN_IN_TIMEOUT_MS = 20_000;
 
 /** What a sign-in route answers: the account, and the token the chat socket needs. */
 interface SignInResponse {
+  is_new_user?: boolean;
   user: User;
   access_token: string;
 }
@@ -197,6 +205,7 @@ export function useReauthenticate(): () => Promise<void> {
 export function sessionUnavailable(error: unknown): boolean {
   return (
     isNetworkFailure(error) ||
+    isTimeout(error) ||
     (error instanceof ApiError && (error.status === 429 || error.status >= 500))
   );
 }
@@ -225,6 +234,10 @@ function runAuthCheck(setUser: (u: User | null) => void): Promise<void> {
       answer = await readSession();
     } catch (error) {
       if (epoch !== identityEpoch) return;
+      if (error instanceof SessionChangedError) {
+        authCheckPromise = null;
+        return;
+      }
       if (stayOffline(error)) {
         useAuthStore.getState().setLoading(false);
         authCheckPromise = null;
@@ -246,6 +259,9 @@ function runAuthCheck(setUser: (u: User | null) => void): Promise<void> {
   })();
   return authCheckPromise;
 }
+
+/** How long Sign out waits for the server before clearing this browser's session itself. */
+export { LOGOUT_DEADLINE_MS };
 
 export function useAuth() {
   const router = useRouter();
@@ -299,10 +315,14 @@ export function useAuth() {
   // Both sign-in forms end the same way - a user and a token in the answer - so
   // they differ only in the request that gets them there.
   const signIn = useCallback(
-    async (request: () => Promise<SignInResponse>, returnTo?: string | null) => {
+    async <Result extends SignInResponse | MfaChallenge>(
+      request: () => Promise<Result>,
+      returnTo?: string | null,
+    ) => {
       setLoading(true);
       try {
         const response = await request();
+        if ("mfa_required" in response) return response;
         // A check that set out before this sign-in - the page's own /auth/me,
         // answering late over a slow network - must not land afterwards and
         // sign out the account that just arrived.
@@ -312,7 +332,12 @@ export function useAuth() {
         adoptUser(queryClient, setUser, response.user);
         useAuthStore.getState().setAccessToken(response.access_token);
         authChecked = true; // login already populated user + token; skip /auth/me
-        goToDestination(postSignInDestination(returnTo), (href) => router.push(href));
+        goToDestination(
+          response.is_new_user === true
+            ? postRegistrationDestination(returnTo)
+            : postSignInDestination(returnTo),
+          (href) => router.push(href),
+        );
         return response;
       } finally {
         setLoading(false);
@@ -325,9 +350,25 @@ export function useAuth() {
     (credentials: LoginRequest, returnTo?: string | null) =>
       signIn(
         () =>
-          apiClient.post<SignInResponse>("/auth/login", credentials, {
+          apiClient.post<SignInResponse | MfaChallenge>("/auth/login", credentials, {
             signal: AbortSignal.timeout(SIGN_IN_TIMEOUT_MS),
           }),
+        returnTo,
+      ),
+    [signIn],
+  );
+
+  const completeMfa = useCallback(
+    (challenge: string, code: string, returnTo?: string | null) =>
+      signIn(
+        () =>
+          apiClient.post<SignInResponse & { return_to?: string }>(
+            "/auth/mfa/verify",
+            { challenge, code },
+            {
+              signal: AbortSignal.timeout(SIGN_IN_TIMEOUT_MS),
+            },
+          ),
         returnTo,
       ),
     [signIn],
@@ -366,12 +407,40 @@ export function useAuth() {
     return response;
   }, []);
 
-  const handleLogout = useCallback(async () => {
-    try {
-      await apiClient.post("/auth/logout");
-    } catch {
-      // Ignore logout errors
-    } finally {
+  const handleLogout = useCallback(
+    async (returnTo?: string) => {
+      const starting = useAuthStore.getState();
+      const token = accessTokenIdentity(starting.accessToken);
+      let changed = false;
+      const unsubscribe = useAuthStore.subscribe((state) => {
+        const current = accessTokenIdentity(state.accessToken);
+        if (
+          state.sessionOwnerId !== starting.sessionOwnerId ||
+          (state.user !== null && state.user.id !== starting.user?.id) ||
+          (state.user === null && starting.sessionOwnerId === null && starting.user !== null) ||
+          (token.sid !== null && token.sid !== current.sid) ||
+          (token.sub !== null && token.sub !== current.sub) ||
+          (!starting.impersonationRevoked && state.impersonationRevoked)
+        )
+          changed = true;
+      });
+      // Signing out waits for the session lock like every request that replaces the
+      // cookies. A request holding it that the server never answers - a stalled
+      // two-step setup, another tab's sign-in - used to leave Sign out doing nothing
+      // at all. Past the deadline the person's request wins: the cookies are cleared
+      // directly, outside the lock.
+      const deadline = AbortSignal.timeout(LOGOUT_DEADLINE_MS);
+      try {
+        await apiClient.post("/auth/logout", undefined, { signal: deadline });
+      } catch (error) {
+        if (deadline.aborted) await forceSignOut();
+        else if (error instanceof SessionChangedError) changed = true;
+        // Offline sign-out still clears this session locally.
+      } finally {
+        unsubscribe();
+      }
+      if (changed) return;
+
       // A read that set out before this sign-out must not land after it and
       // sign the person who just left back in.
       identityEpoch += 1;
@@ -385,17 +454,17 @@ export function useAuth() {
       queryClient.clear();
       resetSessionState();
       logout();
-      let cleanupFailed = false;
       try {
         await clearNativeAccount();
       } catch {
-        cleanupFailed = true;
         toast.error(t("nativeLogoutFailed"));
       }
-      if (!cleanupFailed) toast.success(t("loggedOut"));
-      router.push(ROUTES.LOGIN);
-    }
-  }, [logout, router, queryClient, t]);
+      router.push(
+        returnTo ? `${ROUTES.LOGIN}?returnTo=${encodeURIComponent(returnTo)}` : ROUTES.LOGIN,
+      );
+    },
+    [logout, router, queryClient, t],
+  );
 
   const refreshToken = useCallback(async () => {
     try {
@@ -418,6 +487,7 @@ export function useAuth() {
     isAuthenticated,
     isLoading,
     login,
+    completeMfa,
     loginWithDirectory,
     register,
     logout: handleLogout,

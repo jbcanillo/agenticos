@@ -184,6 +184,40 @@ describe("downloading a knowledge-base document", () => {
   });
 });
 
+describe("reading a document's pages and pictures as bytes", () => {
+  beforeEach(() => {
+    useOrgStore.getState().setActiveOrgId("org-b");
+  });
+
+  it.each([
+    [
+      "a rendered page, at the width asked for",
+      () => rag.readKBDocumentPage("kb-1", "d-1", 3, 800),
+      "/kb/kb-1/documents/d-1/pages/3?width=800",
+    ],
+    [
+      "a kept picture, by its id",
+      () => rag.readKBDocumentPicture("kb-1", "d-1", "p-9"),
+      "/kb/kb-1/documents/d-1/pictures/p-9",
+    ],
+  ])("reads %s from the organization on screen", async (_name, read, path) => {
+    const blob = new Blob(["png"], { type: "image/png" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: true, status: 200, blob: () => Promise.resolve(blob) }),
+    );
+
+    expect(await read()).toBe(blob);
+
+    const [url, init] = vi.mocked(fetch).mock.calls[0]! as [
+      string,
+      { headers: Record<string, string> },
+    ];
+    expect(url).toContain(path);
+    expect(init.headers["X-Organization-Id"]).toBe("org-b");
+  });
+});
+
 describe("finding the document a citation names", () => {
   it("asks the base for exactly that name, escaped", async () => {
     const doc = { id: "d1", filename: "Q3 & Q4.md" };
@@ -197,5 +231,23 @@ describe("finding the document a citation names", () => {
 
   it("is null once the base no longer holds it", async () => {
     await expect(rag.findKBDocument("kb1", "gone.md")).resolves.toBeNull();
+  });
+});
+
+describe("retrying a failed document", () => {
+  it("sends an empty change after a Revert, so the collection's settings alone apply", async () => {
+    await rag.retryKBDocument("doc-1", {});
+
+    expect(apiClient.post).toHaveBeenCalledWith("/rag/documents/doc-1/retry", {
+      ingestion_override: {},
+    });
+  });
+
+  it("carries the changes pending for the next uploads", async () => {
+    await rag.retryKBDocument("doc-1", { ocr: true });
+
+    expect(apiClient.post).toHaveBeenCalledWith("/rag/documents/doc-1/retry", {
+      ingestion_override: { ocr: true },
+    });
   });
 });

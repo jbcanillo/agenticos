@@ -1,10 +1,15 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Suspense, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { apiClient } from "@/lib/api-client";
+import { qk } from "@/lib/query-keys";
+import { RUN_HISTORY_PAGE } from "@/lib/workflows/runs-api";
 import type { WorkflowDetail } from "@/lib/workflows/types";
 import { useWorkflowEditorStore } from "@/stores/workflow-editor-store";
+import type { ResourceSharing, Visibility } from "@/types/sharing";
 
 import WorkflowEditorPage from "./page";
 
@@ -28,6 +33,11 @@ const state = vi.hoisted(() => ({
   debug: null as string | null,
   clearDebug: vi.fn(),
   catalogLoading: false,
+  workflowError: null as Error | null,
+  catalogError: null as Error | null,
+  noWorkflow: false,
+  refetchWorkflow: vi.fn(),
+  refetchCatalog: vi.fn(),
 }));
 const exporting = vi.hoisted(() => ({ mutate: vi.fn(), isPending: false }));
 const actions = vi.hoisted(() => ({
@@ -41,7 +51,8 @@ const actions = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("next/navigation", () => ({
+vi.mock("next/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/navigation")>()),
   useRouter: () => ({ push: vi.fn() }),
   usePathname: () => "/workflows/w1",
   useParams: () => ({ id: "w1" }),
@@ -80,25 +91,47 @@ const WORKFLOW: WorkflowDetail = {
   },
 };
 
-vi.mock("@/hooks", () => ({
+const SHARING: ResourceSharing = {
+  resource_type: "workflow",
+  resource_id: WORKFLOW.id,
+  owner_user_id: null,
+  visibility: "org",
+  grants: [],
+};
+
+vi.mock("@/lib/api-client", () => ({ apiClient: { get: vi.fn(), patch: vi.fn(), post: vi.fn() } }));
+
+vi.mock("@/hooks", async () => ({
+  useSharing: (await import("@/hooks/use-sharing")).useSharing,
+  useMembers: () => ({ members: [] }),
+  useGroups: () => ({ groups: [] }),
   useWorkflowTableDrift: () => undefined,
   useWorkflow: () => ({
     // What the server answers: `can_edit` is this caller's reach to this
     // workflow, and false for an archived one whatever the role.
-    workflow: {
-      ...WORKFLOW,
-      status: state.status,
-      can_edit: state.canEdit && state.status !== "archived",
-      current_version_id: state.live ? "v1" : null,
-      trigger_active: state.triggerActive,
-      tags: ["sales"],
-    },
+    workflow: state.noWorkflow
+      ? undefined
+      : {
+          ...WORKFLOW,
+          status: state.status,
+          can_edit: state.canEdit && state.status !== "archived",
+          current_version_id: state.live ? "v1" : null,
+          trigger_active: state.triggerActive,
+          tags: ["sales"],
+        },
     isLoading: false,
+    error: state.workflowError,
+    refetch: state.refetchWorkflow,
     saveDraft: { mutateAsync: vi.fn() },
     publish: { mutateAsync: vi.fn() },
     restore: { mutateAsync: vi.fn() },
   }),
-  useNodeCatalog: () => ({ nodes: [], isLoading: state.catalogLoading }),
+  useNodeCatalog: () => ({
+    nodes: [],
+    isLoading: state.catalogLoading,
+    error: state.catalogError,
+    refetch: state.refetchCatalog,
+  }),
   useWorkflowActions: () => actions,
   useWorkflowVersion: () => ({ version: undefined }),
   useWorkflowExport: () => exporting,
@@ -109,37 +142,31 @@ vi.mock("@/components/workflows/canvas", () => ({
   WorkflowCanvas: ({ readOnly = false }: { readOnly?: boolean }) => (
     <div data-testid="canvas" data-readonly={String(readOnly)} />
   ),
+  LiveRunStop: () => null,
   LiveRun: ({
     runId,
     onClose,
-    onStale,
+    onContinued,
     children,
   }: {
-    runId: string;
+    runId: string | null;
     onClose: () => void;
-    onStale: () => void;
+    onContinued: (runId: string) => void;
     children: ReactNode;
-  }) => (
-    <div data-testid="live-run" data-run={runId}>
-      <button type="button" onClick={onClose}>
-        hide
-      </button>
-      <button type="button" onClick={onStale}>
-        edit
-      </button>
-      {children}
-    </div>
-  ),
-  LiveRunStop: ({ runId }: { runId: string }) => (
-    <div data-testid="live-run-stop" data-run={runId} />
-  ),
-  StaleRun: ({ runId, onClose }: { runId: string; onClose: () => void }) => (
-    <div data-testid="stale-run" data-run={runId}>
-      <button type="button" onClick={onClose}>
-        dismiss
-      </button>
-    </div>
-  ),
+  }) =>
+    runId === null ? (
+      children
+    ) : (
+      <div data-testid="live-run" data-run={runId}>
+        <button type="button" onClick={onClose}>
+          hide
+        </button>
+        <button type="button" onClick={() => onContinued("run-2")}>
+          continue
+        </button>
+        {children}
+      </div>
+    ),
 }));
 vi.mock("@/components/workflows/node-editor", () => ({
   NodeEditorDialog: ({ readOnly = false }: { readOnly?: boolean }) => (
@@ -174,17 +201,22 @@ vi.mock("@/components/workflows/editor", () => ({
   VersionHistory: ({ onRestore }: { onRestore?: unknown }) => (
     <div data-testid="version-history" data-restorable={String(onRestore !== undefined)} />
   ),
+  WorkflowSummary: ({ editing }: { editing: boolean }) => (
+    <aside data-testid="workflow-summary" data-editing={String(editing)} />
+  ),
   useRestoreVersion: () => vi.fn(),
 }));
 
 // The page reads its route params with `use()`, so the first render suspends and
 // the tree only exists after that promise settles — awaited here.
-async function renderPage() {
+async function renderPage(client = new QueryClient()) {
   await act(async () => {
     render(
-      <Suspense fallback={null}>
-        <WorkflowEditorPage params={Promise.resolve({ id: "w1" })} />
-      </Suspense>,
+      <QueryClientProvider client={client}>
+        <Suspense fallback={null}>
+          <WorkflowEditorPage params={Promise.resolve({ id: "w1" })} />
+        </Suspense>
+      </QueryClientProvider>,
     );
   });
 }
@@ -203,7 +235,15 @@ beforeEach(() => {
   state.live = false;
   state.triggerActive = null;
   state.catalogLoading = false;
+  state.workflowError = null;
+  state.catalogError = null;
+  state.noWorkflow = false;
   vi.clearAllMocks();
+  vi.mocked(apiClient.get)
+    .mockReset()
+    .mockImplementation(async (path) =>
+      path === "/workflow-runs" ? { items: [], total: 0 } : SHARING,
+    );
 });
 
 afterEach(() => {
@@ -215,6 +255,35 @@ describe("the workflow editor page permission gate", () => {
     state.catalogLoading = true;
     await renderPage();
     expect(screen.queryByTestId("canvas")).toBeNull();
+  });
+
+  it.each(["workflow", "catalog"] as const)(
+    "offers recovery when the %s cannot load",
+    async (kind) => {
+      if (kind === "workflow") {
+        state.noWorkflow = true;
+        state.workflowError = new Error("Workflow unavailable");
+      } else {
+        state.catalogError = new Error("Catalog unavailable");
+      }
+      await renderPage();
+      expect(screen.queryByTestId("canvas")).toBeNull();
+      expect(
+        screen.getByText(kind === "workflow" ? "Workflow unavailable" : "Catalog unavailable"),
+      ).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(state.refetchWorkflow).toHaveBeenCalledOnce();
+      expect(state.refetchCatalog).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("keeps the cached canvas mounted after a background workflow read fails", async () => {
+    state.workflowError = new Error("Refresh failed");
+    await renderPage();
+    expect(screen.getByTestId("canvas")).toBeVisible();
+    expect(screen.getByText("Refresh failed")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(state.refetchWorkflow).toHaveBeenCalledOnce();
   });
 
   it("gives an editor the full editor", async () => {
@@ -232,34 +301,145 @@ describe("the workflow editor page permission gate", () => {
     expect(screen.getByTestId("version-history")).toHaveAttribute("data-restorable", "true");
   });
 
-  it("shows a run started from Run on the canvas until it is hidden", async () => {
+  it("puts the summary beside the canvas, in the editor's own row, so the canvas narrows for it", async () => {
     state.canEdit = true;
+    await renderPage();
+
+    const summary = await screen.findByTestId("workflow-summary");
+    expect(summary).toHaveAttribute("data-editing", "true");
+    const editor = summary.parentElement;
+    expect(editor).toHaveAttribute("data-workflow-editor");
+    expect(editor?.firstElementChild).toContainElement(screen.getByTestId("canvas"));
+  });
+
+  it("lets a starter choose an external run after an initially empty page", async () => {
+    state.canEdit = false;
+    const first = {
+      id: "first-external",
+      workflow_id: "w1",
+      status: "running",
+      can_cancel: true,
+      triggered_by: "webhook",
+      retry_of_run_id: null,
+    };
+    const second = { ...first, id: "second-external", triggered_by: "schedule" };
+    vi.mocked(apiClient.get)
+      .mockResolvedValueOnce({ items: [], total: 0 })
+      .mockResolvedValue({ items: [first, second], total: 2 });
+    vi.mocked(apiClient.post).mockResolvedValue({ ...second, status: "cancelled" });
+    await renderPage();
+
+    expect(screen.queryByTestId("live-run")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Active runs" })).not.toBeInTheDocument();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Active runs" }, { timeout: 3000 }),
+    );
+    const scheduled = screen.getByRole("link", { name: "second-e" }).closest("li")!;
+    expect(within(scheduled).getByText("Schedule")).toBeInTheDocument();
+    await userEvent.click(within(scheduled).getByRole("button", { name: "Cancel run" }));
+    expect(apiClient.post).toHaveBeenCalledExactlyOnceWith("/workflow-runs/second-external/cancel");
+    expect(screen.queryByTestId("live-run")).not.toBeInTheDocument();
+  });
+
+  it("finds a cancellable run beyond the first page of active runs", async () => {
+    const starterRun = {
+      id: "starter-run",
+      workflow_id: "w1",
+      status: "waiting_approval",
+      triggered_by: "api",
+      retry_of_run_id: null,
+      can_cancel: true,
+    };
+    const firstPage = Array.from({ length: RUN_HISTORY_PAGE }, (_, index) => ({
+      ...starterRun,
+      id: `other-${index}`,
+      can_cancel: false,
+    }));
+    vi.mocked(apiClient.get).mockImplementation(async (path, options) => {
+      if (path !== "/workflow-runs") return SHARING;
+      const skip = new URLSearchParams(options?.params).get("skip");
+      return { items: skip === "0" ? firstPage : [starterRun], total: RUN_HISTORY_PAGE + 1 };
+    });
+    vi.mocked(apiClient.post).mockResolvedValue({ ...starterRun, status: "cancelled" });
+    await renderPage();
+    const user = userEvent.setup();
+    const activeRuns = await screen.findByRole("button", { name: "Active runs" });
+    await user.click(activeRuns);
+    expect(screen.getByText("No runs on this page can be cancelled.")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    expect(await screen.findByRole("button", { name: "Cancel run" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    await user.click(activeRuns);
+    expect(screen.getByText("No runs on this page can be cancelled.")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    await user.click(await screen.findByRole("button", { name: "Cancel run" }));
+    expect(apiClient.post).toHaveBeenCalledExactlyOnceWith("/workflow-runs/starter-run/cancel");
+  });
+
+  it("identifies the only active run before cancelling while the canvas shows a finished run", async () => {
+    const earlier = {
+      id: "run-1",
+      workflow_id: "w1",
+      status: "running",
+      triggered_by: "api",
+      retry_of_run_id: null,
+      can_cancel: true,
+    };
+    const scheduled = { ...earlier, id: "scheduled-run", triggered_by: "schedule" };
+    let active = earlier;
+    vi.mocked(apiClient.get).mockImplementation(async (path) =>
+      path === "/workflow-runs" ? { items: [active], total: 1 } : SHARING,
+    );
+    vi.mocked(apiClient.post).mockResolvedValue({ ...scheduled, status: "cancelled" });
+    const client = new QueryClient();
+    await renderPage(client);
+    await userEvent.click(await screen.findByTestId("run-button"));
+    await screen.findByRole("button", { name: "Active runs" });
+
+    active = scheduled;
+    await act(async () => {
+      client.setQueryData(qk.workflows.run(earlier.id), { ...earlier, status: "succeeded" });
+      await client.invalidateQueries({ queryKey: qk.workflows.runs("w1") });
+    });
+    expect(screen.getByTestId("live-run")).toHaveAttribute("data-run", earlier.id);
+    expect(screen.queryByRole("button", { name: "Cancel run" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Active runs" }));
+    const row = (await screen.findByRole("link", { name: "schedule" })).closest("li")!;
+    expect(within(row).getByText("Schedule")).toBeVisible();
+    expect(apiClient.post).not.toHaveBeenCalled();
+    await userEvent.click(within(row).getByRole("button", { name: "Cancel run" }));
+    expect(apiClient.post).toHaveBeenCalledExactlyOnceWith("/workflow-runs/scheduled-run/cancel");
+  });
+
+  it("shows a run started from Run on the canvas until it is hidden", async () => {
+    const live = {
+      id: "run-1",
+      workflow_id: "w1",
+      status: "running",
+      triggered_by: "api",
+      retry_of_run_id: null,
+      can_cancel: true,
+    };
+    vi.mocked(apiClient.get).mockResolvedValue({ items: [live], total: 1 });
+    vi.mocked(apiClient.post).mockResolvedValue({ ...live, status: "cancelled" });
     await renderPage();
     await userEvent.click(await screen.findByTestId("run-button"));
     expect(screen.getByTestId("live-run")).toHaveAttribute("data-run", "run-1");
-    // A way to stop it, beside Run.
-    expect(screen.getByTestId("live-run-stop")).toHaveAttribute("data-run", "run-1");
     expect(screen.getByTestId("canvas")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "hide" }));
     expect(screen.queryByTestId("live-run")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("stale-run")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("live-run-stop")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Active runs" }));
+    await userEvent.click(screen.getByRole("button", { name: "Cancel run" }));
+    expect(apiClient.post).toHaveBeenCalledExactlyOnceWith("/workflow-runs/run-1/cancel");
   });
 
-  it("keeps a way back to a run an edit ended, until the next run or a dismissal", async () => {
+  it("shows the run a Continue started in place of the one it continued", async () => {
     state.canEdit = true;
     await renderPage();
     await userEvent.click(await screen.findByTestId("run-button"));
-    await userEvent.click(screen.getByRole("button", { name: "edit" }));
+    await userEvent.click(screen.getByRole("button", { name: "continue" }));
 
-    expect(screen.queryByTestId("live-run")).not.toBeInTheDocument();
-    expect(screen.getByTestId("stale-run")).toHaveAttribute("data-run", "run-1");
-    // The next run takes its place.
-    await userEvent.click(screen.getByTestId("run-button"));
-    expect(screen.queryByTestId("stale-run")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "edit" }));
-    await userEvent.click(screen.getByRole("button", { name: "dismiss" }));
-    expect(screen.queryByTestId("stale-run")).not.toBeInTheDocument();
+    expect(screen.getByTestId("live-run")).toHaveAttribute("data-run", "run-2");
   });
 
   it("lets an editor switch to the read-only editor and back", async () => {
@@ -299,6 +479,8 @@ describe("the workflow editor page permission gate", () => {
     expect(screen.queryByTestId("draft-autosave")).not.toBeInTheDocument();
     expect(screen.getByTestId("node-editor")).toHaveAttribute("data-readonly", "true");
     expect(screen.queryByTestId("conflict-banner")).not.toBeInTheDocument();
+    // The summary still describes the workflow, with no checklist to keep.
+    expect(screen.getByTestId("workflow-summary")).toHaveAttribute("data-editing", "false");
     // History stays readable, but a version cannot be restored over the draft.
     await openHistory();
     expect(screen.getByTestId("version-history")).toHaveAttribute("data-restorable", "false");
@@ -334,7 +516,7 @@ describe("the workflow editor page header", () => {
   it("exports the workflow as a file named by its handle", async () => {
     await renderPage();
     await userEvent.click(await screen.findByRole("button", { name: "More" }));
-    await userEvent.click(screen.getByRole("menuitem", { name: "Export workflow" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Export an older workflow file" }));
     expect(exporting.mutate).toHaveBeenCalledWith({ id: "w1", slug: "w" });
   });
 
@@ -363,10 +545,13 @@ describe("the workflow editor page header", () => {
     const name = screen.getByRole("textbox", { name: "Workflow name" });
     fireEvent.change(name, { target: { value: "Lead intake" } });
     fireEvent.blur(name);
-    expect(actions.update.mutate).toHaveBeenCalledWith({
-      id: "w1",
-      update: { name: "Lead intake" },
-    });
+    expect(actions.update.mutate).toHaveBeenCalledWith(
+      {
+        id: "w1",
+        update: { name: "Lead intake" },
+      },
+      expect.anything(),
+    );
     const description = screen.getByRole("textbox", { name: "Description" });
     fireEvent.change(description, { target: { value: "Scores new leads" } });
     fireEvent.blur(description);
@@ -443,11 +628,39 @@ describe("debugging a past run in the editor", () => {
 });
 
 describe("a workflow's settings", () => {
-  it("opens from the header and saves what the form hands over, then closes", async () => {
+  it("explains an empty name without pretending it was autosaved", async () => {
     await renderPage();
-
     await userEvent.click(screen.getByRole("button", { name: "More" }));
     await userEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
+    const name = screen.getByRole("textbox", { name: "Workflow name" });
+    fireEvent.change(name, { target: { value: "   " } });
+    fireEvent.blur(name);
+    expect(name).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByText("Enter a name for this workflow.")).toBeVisible();
+    expect(actions.update.mutate).not.toHaveBeenCalled();
+    fireEvent.change(name, { target: { value: "Renamed" } });
+    fireEvent.blur(name);
+    expect(name).not.toHaveAttribute("aria-invalid", "true");
+    expect(actions.update.mutate).toHaveBeenCalledWith(
+      { id: "w1", update: { name: "Renamed" } },
+      expect.anything(),
+    );
+  });
+
+  async function openSettings() {
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
+  }
+
+  beforeEach(() => {
+    vi.mocked(apiClient.get).mockImplementation(async (path) =>
+      path === "/workflow-runs" ? { items: [], total: 0 } : SHARING,
+    );
+  });
+
+  it("opens from the header and saves what the form hands over, then closes", async () => {
+    await renderPage();
+    await openSettings();
     await userEvent.click(screen.getByRole("button", { name: "save settings" }));
 
     expect(actions.saveSettings.mutate).toHaveBeenCalledWith(
@@ -455,5 +668,68 @@ describe("a workflow's settings", () => {
       expect.anything(),
     );
     expect(screen.queryByRole("button", { name: "save settings" })).toBeNull();
+  });
+
+  it("changes general access in both directions without saving workflow settings", async () => {
+    const client = new QueryClient();
+    const detail = qk.workflows.detail(WORKFLOW.id);
+    const list = qk.workflows.list();
+    client.setQueryData(detail, WORKFLOW);
+    client.setQueryData(list, [WORKFLOW]);
+    const catalog = [...qk.workflows.all(), "nodes"];
+    client.setQueryData(catalog, ["unrelated node catalog"]);
+
+    let sharing = SHARING;
+    vi.mocked(apiClient.get).mockImplementation(async (path) =>
+      path === "/workflow-runs" ? { items: [], total: 0 } : sharing,
+    );
+    vi.mocked(apiClient.patch).mockImplementation(async (_path, body) => {
+      sharing = { ...sharing, visibility: (body as { visibility: Visibility }).visibility };
+      return sharing;
+    });
+
+    await renderPage(client);
+    expect(apiClient.get).not.toHaveBeenCalledWith("/workflows/w1/sharing");
+    await openSettings();
+    expect(screen.getByRole("region", { name: "Access" })).toBeInTheDocument();
+
+    const select = await screen.findByRole("combobox", { name: "General access" });
+    expect(select).toHaveTextContent("Everyone in the organization");
+    expect(apiClient.get).toHaveBeenCalledWith("/workflows/w1/sharing");
+
+    async function chooseAccess(label: string) {
+      await waitFor(() => expect(select).toBeEnabled());
+      await userEvent.click(select);
+      await userEvent.click(await screen.findByRole("option", { name: label }));
+    }
+
+    await chooseAccess("Only people with access");
+    expect(await screen.findByText(/roles that can access all workflows/)).toBeInTheDocument();
+    expect(client.getQueryState(detail)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(list)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(catalog)?.isInvalidated).toBe(false);
+
+    await chooseAccess("Everyone in the organization");
+    expect(
+      await screen.findByText("Everyone in the organization who can view workflows at all."),
+    ).toBeInTheDocument();
+    expect(vi.mocked(apiClient.patch).mock.calls).toEqual([
+      ["/workflows/w1/sharing/visibility", { visibility: "private" }],
+      ["/workflows/w1/sharing/visibility", { visibility: "org" }],
+    ]);
+    expect(actions.update.mutate).not.toHaveBeenCalled();
+    expect(actions.saveSettings.mutate).not.toHaveBeenCalled();
+  });
+
+  it("shows access without sharing controls to a viewer", async () => {
+    state.canEdit = false;
+    await renderPage();
+    await openSettings();
+
+    expect(await screen.findByRole("combobox", { name: "General access" })).toBeDisabled();
+    expect(
+      screen.queryByRole("combobox", { name: "Add a person or group" }),
+    ).not.toBeInTheDocument();
+    expect(apiClient.patch).not.toHaveBeenCalled();
   });
 });

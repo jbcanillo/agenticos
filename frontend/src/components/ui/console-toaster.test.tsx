@@ -3,12 +3,17 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { ConsoleToaster } from "./console-toaster";
 
-beforeEach(() => vi.useFakeTimers());
+beforeEach(() => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+});
 
 afterEach(async () => {
-  act(() => toast.dismiss());
-  await act(async () => vi.runAllTimersAsync());
+  await act(async () => {
+    toast.dismiss();
+    await vi.runOnlyPendingTimersAsync();
+  });
   cleanup();
+  vi.clearAllTimers();
   vi.useRealTimers();
 });
 
@@ -58,4 +63,27 @@ it("leaves loading and explicitly non-dismissible notifications visible", async 
     "data-removed",
     "false",
   );
+});
+
+it("routes workspace feedback to its own host and dismisses it only once", async () => {
+  render(
+    <>
+      <ConsoleToaster closeLabel="Close global" />
+      <ConsoleToaster id="visual" closeLabel="Close visual" />
+    </>,
+  );
+  const dismissed = vi.fn();
+  const opened = vi.fn();
+  await showToast(() => {
+    toast.success("Saved visual", {
+      toasterId: "visual",
+      onDismiss: dismissed,
+      action: { label: "Open app", onClick: opened },
+    });
+  });
+  expect(screen.queryByRole("button", { name: "Close global" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Close visual" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Open app" }));
+  expect(opened).toHaveBeenCalledOnce();
+  expect(dismissed).toHaveBeenCalledOnce();
 });

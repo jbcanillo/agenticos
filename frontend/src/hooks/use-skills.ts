@@ -38,6 +38,10 @@ export interface SkillQuery {
   limit?: number;
   /** Only what is shared with this group (#2124); null for every group. */
   groupId?: string | null;
+  /** Only one section of the arranged listing, by its key; null for all of it. */
+  section?: string | null;
+  /** False while the page shows sections instead, which read their own. */
+  enabled?: boolean;
 }
 
 /**
@@ -58,6 +62,8 @@ export function useSkills({
   skip = 0,
   limit = PAGE_SIZE,
   groupId = null,
+  section = null,
+  enabled = true,
 }: SkillQuery = {}) {
   const tErrors = useTranslations("errors");
   const t = useTranslations("skills");
@@ -67,11 +73,12 @@ export function useSkills({
   const { data, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: qk.skills.list({
       search,
-      category: (categories ?? []).join(","),
+      categories: categories ?? [],
       sort,
       skip,
       limit,
       groupId: groupId ?? "",
+      ...(section === null ? {} : { section }),
     }),
     // The query string is built by hand because `category` repeats - the
     // server reads `?category=devops&category=data` as "either shelf" - and
@@ -84,8 +91,10 @@ export function useSkills({
       params.set("skip", String(skip));
       params.set("limit", String(limit));
       if (groupId) params.set("group_id", groupId);
+      if (section !== null) params.set("section", section);
       return apiClient.get<SkillList>(`/skills?${params}`);
     },
+    enabled,
     placeholderData: (previous) => previous,
   });
 
@@ -103,7 +112,13 @@ export function useSkills({
   // the dialog still on screen, so the dialog decides where to say it. See
   // `CreateSkillDialog`.
   const create = useMutation({
-    mutationFn: (skill: NewSkill) => apiClient.post<Skill>("/skills", skill),
+    mutationFn: ({ files, ...skill }: NewSkill & { files?: readonly File[] }) => {
+      if (!files?.length) return apiClient.post<Skill>("/skills", skill);
+      const form = new FormData();
+      form.append("skill", JSON.stringify(skill));
+      for (const file of files) form.append("files", file, file.webkitRelativePath || file.name);
+      return apiClient.post<Skill>("/skills/with-files", form);
+    },
     onSuccess: async (skill) => {
       await invalidate();
       created(t("created", { name: skill.name }), { kind: "skill", id: skill.id }, skill.name);
@@ -158,7 +173,7 @@ export function useSkill(skillId: string | null) {
   const t = useTranslations("skills");
   const queryClient = useQueryClient();
 
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: qk.skills.detail(skillId ?? ""),
     queryFn: () => apiClient.get<Skill>(`/skills/${skillId}`),
     enabled: skillId !== null,
@@ -260,6 +275,7 @@ export function useSkill(skillId: string | null) {
 
   return {
     skill: data,
+    refetch,
     isLoading,
     error,
     save,

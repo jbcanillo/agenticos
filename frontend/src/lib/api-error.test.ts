@@ -9,6 +9,8 @@ import pl from "../../messages/pl.json";
 import type { Translate } from "./agent-step-captions";
 import {
   ApiError,
+  SessionChangedError,
+  credentialsRejected,
   fieldProblems,
   getErrorMessage,
   parseErrorMessage,
@@ -638,4 +640,39 @@ describe("formulaRefusal", () => {
     expect(formulaRefusal(refusal({ reason: 3 }))).toBeNull();
     expect(formulaRefusal(refusal({ reason: "syntax" }, []))).toBeNull();
   });
+});
+
+describe("credential-specific refusal feedback", () => {
+  it.each([
+    [401, "AUTHENTICATION_ERROR", { reason: "invalid_credentials" }, true],
+    [401, "DIRECTORY_CREDENTIALS_REJECTED", null, true],
+    [401, "AUTHENTICATION_ERROR", null, false],
+    [401, "DIRECTORY_ACCOUNT_UNUSABLE", null, false],
+    [401, "KERBEROS_TICKET_REJECTED", null, false],
+    [503, "AUTHENTICATION_ERROR", { reason: "invalid_credentials" }, false],
+  ] as const)(
+    "classifies status=%s code=%s without reading message text",
+    (status, code, details, rejected) => {
+      expect(
+        credentialsRejected(
+          new ApiError(
+            status,
+            "A translated server message",
+            envelope(code, "A translated server message", details),
+          ),
+        ),
+      ).toBe(rejected);
+    },
+  );
+  it("does not mark input for an unknown or non-API error", () => {
+    expect(credentialsRejected(new ApiError(401, "Unknown reason"))).toBe(false);
+    expect(credentialsRejected(new Error("Offline"))).toBe(false);
+  });
+});
+
+it("localizes a session-change cancellation instead of exposing its diagnostic reason", () => {
+  const error = new SessionChangedError();
+  expect(getErrorMessage(error, tEn)).toBe(tEn("sessionExpired"));
+  expect(getErrorMessage(error, tPl)).toBe(tPl("sessionExpired"));
+  expect(getErrorMessage(error, tPl)).not.toBe(error.message);
 });

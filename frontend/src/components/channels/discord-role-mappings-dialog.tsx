@@ -16,6 +16,7 @@ import {
   DialogTitle,
 } from "@/components/ui";
 import { useAssignableRoles, useDiscordRoleMappings, usePermissions } from "@/hooks";
+import { heldRoleKey } from "@/lib/assignable-roles";
 import { getErrorMessage } from "@/lib/api-error";
 import { DIALOG_FORM } from "@/lib/dialog-sizes";
 import type { ChannelBot, DiscordRoleMapping } from "@/types/channels";
@@ -45,7 +46,7 @@ export function DiscordRoleMappingsDialog({
   const [adding, setAdding] = useState(false);
   const [deleting, setDeleting] = useState<DiscordRoleMapping | null>(null);
   const mayDelete = (mapping: DiscordRoleMapping) =>
-    mapping.role === null || (can(Perm.rolesManage) && assignable.includes(mapping.role));
+    mapping.role === null || (can(Perm.rolesManage) && assignable.includes(heldRoleKey(mapping)));
 
   const confirmDelete = async (mapping: DiscordRoleMapping) => {
     // A refusal is the hook's toast; the confirmation closes either way.
@@ -80,14 +81,13 @@ export function DiscordRoleMappingsDialog({
                 </span>
                 {mapping.role !== null && (
                   <Badge variant="secondary" className="capitalize">
-                    {mapping.role}
+                    {mapping.custom_role_name ?? mapping.role}
                   </Badge>
                 )}
                 {mayDelete(mapping) && (
                   <Button
-                    variant="ghost"
+                    variant="destructive-ghost"
                     size="sm"
-                    className="text-muted-foreground hover:text-destructive"
                     onClick={() => setDeleting(mapping)}
                     aria-label={t("deleteNamed", { role: mapping.discord_role_name })}
                   >

@@ -1,10 +1,12 @@
 "use client";
 
-import { useId, useLayoutEffect, useRef, useState } from "react";
-import { Check, ChevronRight, KeyRound, Trash2 } from "lucide-react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Check, KeyRound, RefreshCw, Trash2 } from "lucide-react";
 
 import { AddModel } from "@/components/agents/add-model";
-import { ProviderIcon } from "@/components/vault/provider-icon";
+import { CONTROL_FOCUS, MENU_ROW } from "@/components/ui/control-styles";
+import { ModelIcon } from "@/components/icons/model-icon";
+import { ProviderRow } from "@/components/vault/provider-row";
 import { ErrorState, LoadingState } from "@/components/states";
 import {
   Select,
@@ -13,16 +15,18 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Badge, Button } from "@/components/ui";
-import { useModelProviders } from "@/hooks";
+import { Badge, Button, Label, MoreOptions } from "@/components/ui";
+import { useModelProviders, useSecretPurposes } from "@/hooks";
 import { useChanged } from "@/hooks/use-changed";
 import type { ProfilesStatus } from "@/hooks/use-model-providers";
-import { hasKey, modelDetail, runsAgents } from "@/lib/model-profiles";
+import { hasKey, runsAgents } from "@/lib/model-profiles";
 import { cn } from "@/lib/utils";
 import type { ModelProfile } from "@/types/providers";
 import { useTranslations } from "next-intl";
 
 interface ModelProfilePickerProps {
+  /** Edit saved defaults for background roles that have no agent spec overrides. */
+  generationSettings?: boolean;
   profiles: ModelProfile[];
   /** A single selector for setup dialogs; model management keeps its full editor. */
   compact?: boolean;
@@ -88,8 +92,7 @@ interface ModelProfilePickerProps {
  * rotate a key or repoint every agent at once. What is gone is its claim on
  * being the first thing anybody sees.
  *
- * Either way the rows keep the vault's vocabulary - provider mark, label,
- * `provider · model`, and the `no key` badge. That badge decides whether the
+ * Either way the rows keep the vault's vocabulary - model mark, label, and the `no key` badge. That badge decides whether the
  * agent can run at all, and it was once visible on the vault page and invisible
  * here.
  *
@@ -119,6 +122,7 @@ export function ModelProfilePicker({
   value,
   onChange,
   onCreationPendingChange,
+  generationSettings = false,
   compact = false,
   purpose = "chat",
   requireOrganizationKey = true,
@@ -129,7 +133,26 @@ export function ModelProfilePicker({
 }: ModelProfilePickerProps) {
   const t = useTranslations("agents");
   const tc = useTranslations("common");
-  const { deleteProfile, refetchProfiles } = useModelProviders();
+  const picker = useTranslations("chat.modelPicker");
+  const { deleteProfile, refetchProfiles, isFetching } = useModelProviders();
+  // An icon beside what it refreshes rather than a labelled button alone on a row.
+  const refresh = (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className="size-8 shrink-0"
+      aria-label={picker("refreshCatalog")}
+      disabled={disabled || isFetching}
+      onClick={() => void refetchProfiles()}
+    >
+      <RefreshCw
+        size={14}
+        aria-hidden
+        className={cn(isFetching && "animate-spin motion-reduce:animate-none")}
+      />
+    </Button>
+  );
   const [selectionVersion, setSelectionVersion] = useState(0);
   const currentSelection = useRef(0);
   if (useChanged(value)) setSelectionVersion((version) => version + 1);
@@ -174,8 +197,8 @@ export function ModelProfilePicker({
           selected={value === profile.id}
           onSelect={() => selectProfile(profile.id)}
           title={profile.label}
-          subtitle={modelDetail(profile)}
           provider={profile.provider}
+          model={profile.model}
           // A picker that omits this lets somebody publish an agent onto a model
           // that cannot answer. The server's `missing_key`, not `secret_id`
           // alone: a self-hosted model at an endpoint has no key and needs none,
@@ -200,15 +223,11 @@ export function ModelProfilePicker({
   // use. The two fields below answer the technical pair; this answers the name, and
   // between them nothing is said twice.
   const current = selected ? (
-    <div
-      role="group"
-      aria-labelledby={captionId}
-      className="border-border bg-muted/20 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2"
-    >
+    <div role="group" aria-labelledby={captionId} className="flex flex-wrap items-center gap-2">
       <span id={captionId} className="text-muted-foreground text-xs">
         {t("currentModel")}
       </span>
-      <ProviderIcon provider={selected.provider} />
+      <ModelIcon model={selected.model} provider={selected.provider} />
       <span className="min-w-0 flex-1 truncate text-sm font-medium">{selected.label}</span>
       {/* The badge that decides whether the agent can run at all. In a list of a
           dozen saved models the chosen one's badge is a badge among twelve. */}
@@ -242,6 +261,8 @@ export function ModelProfilePicker({
     />
   );
 
+  const cachedFailure = profilesStatus === "failed" && offered.length > 0 ? failed : null;
+
   // A panel that only chooses between what exists is the list, and the line
   // saying which of them is in use.
   if (!allowAdd) {
@@ -262,13 +283,18 @@ export function ModelProfilePicker({
           <p className="text-muted-foreground mx-auto mt-1 max-w-sm text-xs">
             {t("noModelAskAdmin")}
           </p>
+          <div className="mt-2 flex justify-center">{refresh}</div>
         </div>
       );
     }
     if (compact) {
       return (
         <div className="space-y-2">
-          <p className="text-sm font-medium">{t("model2")}</p>
+          {cachedFailure}
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-sm font-medium">{t("model2")}</p>
+            {refresh}
+          </div>
           <Select
             value={value ?? "default"}
             disabled={disabled || profilesStatus !== "loaded"}
@@ -286,7 +312,7 @@ export function ModelProfilePicker({
               {offered.map((profile) => (
                 <SelectItem key={profile.id} value={profile.id} disabled={!usable(profile)}>
                   <span className="flex min-w-0 items-center gap-2">
-                    <ProviderIcon provider={profile.provider} />
+                    <ModelIcon model={profile.model} provider={profile.provider} />
                     <span className="truncate">{profile.label}</span>
                     {requireOrganizationKey && !hasKey(profile) && (
                       <Badge variant="destructive">{t("noKey")}</Badge>
@@ -299,17 +325,43 @@ export function ModelProfilePicker({
         </div>
       );
     }
+    // Where models are also removed, each needs its own row and bin.
+    if (allowRemove)
+      return (
+        <div className="space-y-3">
+          <div className="flex items-center gap-2">
+            <div className="min-w-0 flex-1">{current}</div>
+            {refresh}
+          </div>
+          {cachedFailure}
+          {list}
+        </div>
+      );
+    // The Builder's two fields, Provider then Model, over the saved models alone:
+    // the same control wherever a model is chosen, not a stack of cards here.
     return (
-      <div className="space-y-3">
+      <div className="@container space-y-3">
         {current}
-        {list}
+        {cachedFailure}
+        <SavedModelFields
+          offered={offered}
+          value={value}
+          usable={usable}
+          noKey={(profile) => requireOrganizationKey && !hasKey(profile)}
+          disabled={disabled || profilesStatus !== "loaded"}
+          onSelect={selectProfile}
+          onDefault={() => onChange(null)}
+          defaultLabel={emptyLabel ?? t("useDefaultModel")}
+          refresh={refresh}
+        />
       </div>
     );
   }
 
   return (
-    <div className="space-y-3">
+    <div className="flex flex-col gap-2">
       {current}
+      {cachedFailure}
 
       {/* Provider, model and key, always - and starting on the model in use, so the
           panel says what that is in the same two fields that change it rather than
@@ -330,7 +382,11 @@ export function ModelProfilePicker({
           list took - green on a warm laptop and red in CI. */}
       <AddModel
         key={`${selected?.id ?? "none"}:${selectionVersion}`}
+        autoSave
         selected={selected}
+        collapseConnection
+        framed={false}
+        generationSettings={generationSettings}
         purpose={purpose}
         disabled={disabled}
         onCreationPendingChange={onCreationPendingChange}
@@ -353,19 +409,118 @@ export function ModelProfilePicker({
       {offered.length === 0 && profilesStatus === "failed" && failed}
 
       {offered.length > 0 && (
-        <details className="group">
-          <summary className="text-muted-foreground hover:text-foreground flex cursor-pointer items-center gap-1.5 text-xs">
-            <ChevronRight className="h-3 w-3 transition-transform group-open:rotate-90" />
-            {t("useSavedModelCount", {
-              count: offered.filter((profile) => usable(profile) || profile.id === value).length,
-            })}
-          </summary>
-          <div className="mt-2 space-y-2">
+        <MoreOptions
+          label={t("useSavedModelCount", {
+            count: offered.filter((profile) => usable(profile) || profile.id === value).length,
+          })}
+        >
+          <div className="space-y-2">
             {list}
-            <p className="text-muted-foreground text-xs">{t("namedSoOrganizationCan")}</p>
+            <div className="flex items-center gap-2">
+              <p className="text-muted-foreground min-w-0 flex-1 text-xs">
+                {t("namedSoOrganizationCan")}
+              </p>
+              {refresh}
+            </div>
           </div>
-        </details>
+        </MoreOptions>
       )}
+    </div>
+  );
+}
+
+/** The Model field's choice for "no model of its own". */
+const DEFAULT_CHOICE = "default";
+
+/** Provider, then one of its saved models: the Builder's fields, choosing among what exists. */
+function SavedModelFields({
+  offered,
+  value,
+  usable,
+  noKey,
+  disabled,
+  onSelect,
+  onDefault,
+  defaultLabel,
+  refresh,
+}: {
+  offered: ModelProfile[];
+  value: string | null;
+  usable: (profile: ModelProfile) => boolean;
+  noKey: (profile: ModelProfile) => boolean;
+  disabled?: boolean;
+  onSelect: (profileId: string) => void;
+  /** No model of its own: the organization's default, or what the caller inherits. */
+  onDefault: () => void;
+  defaultLabel: string;
+  refresh: ReactNode;
+}) {
+  const t = useTranslations("agents");
+  const { purposes } = useSecretPurposes();
+  const fieldId = useId();
+  const providers = [...new Set(offered.map((profile) => profile.provider))];
+  const chosen = offered.find((profile) => profile.id === value);
+  const [picked, setPicked] = useState<string | null>(null);
+  // On the default there is no provider to show - one would claim the default runs
+  // there - unless only one is offered, when there is nothing to choose.
+  const provider = picked ?? chosen?.provider ?? (providers.length === 1 ? providers[0]! : "");
+  const models = offered.filter((profile) => profile.provider === provider);
+  const labelOf = (id: string) => purposes.find((purpose) => purpose.id === id)?.label ?? id;
+  return (
+    // The Builder's proportions, with refresh after the fields so both labels sit level.
+    <div className="grid items-end gap-3 @md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto]">
+      <div className="space-y-1.5">
+        <Label htmlFor={`${fieldId}-provider`}>{t("provider")}</Label>
+        <Select value={provider} onValueChange={setPicked} disabled={disabled}>
+          <SelectTrigger id={`${fieldId}-provider`}>
+            <SelectValue placeholder={t("chooseProvider")} />
+          </SelectTrigger>
+          <SelectContent>
+            {providers.map((id) => (
+              <SelectItem key={id} value={id}>
+                <ProviderRow provider={id} name={labelOf(id)} />
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${fieldId}-model`}>{t("model")}</Label>
+        <Select
+          // Another provider's model is not one of these: the field waits for a choice.
+          value={value === null ? DEFAULT_CHOICE : chosen?.provider === provider ? chosen.id : ""}
+          onValueChange={(id) => {
+            if (id === DEFAULT_CHOICE) {
+              setPicked(null);
+              return onDefault();
+            }
+            const profile = models.find((one) => one.id === id);
+            if (profile && usable(profile)) onSelect(id);
+          }}
+          disabled={disabled}
+        >
+          <SelectTrigger id={`${fieldId}-model`}>
+            <SelectValue placeholder={t("model")} />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={DEFAULT_CHOICE}>{defaultLabel}</SelectItem>
+            {models.map((profile) => (
+              <SelectItem key={profile.id} value={profile.id} disabled={!usable(profile)}>
+                <span className="flex min-w-0 items-center gap-2">
+                  <ModelIcon model={profile.model} provider={profile.provider} />
+                  <span className="truncate">{profile.model}</span>
+                  {/* A model saved under a name of its own keeps it beside the id. */}
+                  {profile.label !== `${labelOf(profile.provider)} · ${profile.model}` && (
+                    <span className="text-muted-foreground truncate text-xs">{profile.label}</span>
+                  )}
+                  {noKey(profile) && <Badge variant="destructive">{t("noKey")}</Badge>}
+                </span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="max-@md:hidden flex h-(--field-height) items-center">{refresh}</div>
     </div>
   );
 }
@@ -374,8 +529,8 @@ function ProfileRow({
   selected,
   onSelect,
   title,
-  subtitle,
   provider,
+  model,
   noKey,
   notChat,
   selectable = true,
@@ -385,9 +540,8 @@ function ProfileRow({
   selected: boolean;
   onSelect: () => void;
   title: string;
-  /** `null` where the title already names the provider and the model. */
-  subtitle: string | null;
   provider: string;
+  model: string;
   noKey?: boolean;
   notChat?: boolean;
   /** False for a non-chat model listed only so it can be removed. */
@@ -410,23 +564,22 @@ function ProfileRow({
         disabled={disabled || !selectable}
         onClick={onSelect}
         className={cn(
-          "flex min-w-0 flex-1 items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors",
-          selected ? "border-brand bg-brand/5" : "border-border hover:border-foreground/20",
+          CONTROL_FOCUS,
+          MENU_ROW,
+          "min-w-0 flex-1 border text-left",
+          selected
+            ? "border-foreground/25 bg-control-active"
+            : "border-border hover:border-foreground/20",
           (disabled || !selectable) && "cursor-not-allowed opacity-60",
         )}
       >
-        <ProviderIcon provider={provider} />
+        <ModelIcon model={model} provider={provider} />
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-1.5">
             <span className="truncate text-sm font-medium">{title}</span>
             {noKey && <Badge variant="destructive">{t("noKey2")}</Badge>}
             {notChat && <Badge variant="destructive">{t("notAChatModel")}</Badge>}
           </span>
-          {subtitle !== null && (
-            <span className="text-muted-foreground mt-0.5 block truncate font-mono text-xs">
-              {subtitle}
-            </span>
-          )}
         </span>
         {selected && <Check className="text-foreground h-4 w-4 shrink-0" />}
       </button>

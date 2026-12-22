@@ -1,8 +1,8 @@
 import type { Translate } from "@/lib/agent-step-captions";
 import { ATTEMPT_RESULT_REASONS } from "@/lib/improvement-steps";
 import type { MovedCriterion, Notification } from "@/lib/notifications-api";
-import { usd, wordedSummary } from "@/lib/notification-wording";
-import { formatCostUsd } from "@/lib/utils";
+import { wordedSummary } from "@/lib/notification-wording";
+import { moneyForQuote } from "@/lib/money";
 
 const IMPROVEMENT = ["ready", "stopped", "failed", "stale"];
 const TEST = ["completed", "failed", "cancelled", "budget_exceeded"];
@@ -33,8 +33,13 @@ const STOP_REASONS = [
  * reader's language, from the outcome the server keeps beside its English summary;
  * anything else, or a status this console does not know yet, keeps that summary.
  */
-export function notificationSummary(item: Notification, t: Translate, tStop: Translate): string {
-  const worded = paramsSummary(item, t);
+export function notificationSummary(
+  item: Notification,
+  t: Translate,
+  tStop: Translate,
+  locale = "en-US",
+): string {
+  const worded = paramsSummary(item, t, locale);
   if (worded !== null) return worded;
   const outcome = item.outcome;
   if (!outcome) return item.summary;
@@ -67,7 +72,9 @@ export function notificationSummary(item: Notification, t: Translate, tStop: Tra
     return outcome.criteria?.length ? `${line} ${criteriaSentence(outcome.criteria, t)}` : line;
   }
   if (item.event_type === "eval_run_finished" && TEST.includes(outcome.status))
-    return t(`outcome.test.${outcome.status}`);
+    return outcome.reason === "quote"
+      ? t("outcome.test.quote")
+      : t(`outcome.test.${outcome.status}`);
   if (item.event_type === "case_generation_finished" && GENERATION.includes(outcome.status))
     return t(`outcome.questions.${outcome.status}`);
   return item.summary;
@@ -89,29 +96,37 @@ function criteriaSentence(criteria: MovedCriterion[], t: Translate): string {
 }
 
 /** A row worded from the values the server kept: by its `wording` when it names one. */
-function paramsSummary(item: Notification, t: Translate): string | null {
-  if (item.wording_params) return wordedSummary(item.wording_params, t);
+function paramsSummary(item: Notification, t: Translate, locale: string): string | null {
+  const money = moneyForQuote(item.reporting_quote ?? null);
+  const amount = (value: string) => money.cost(value, locale);
+  if (item.wording_params) return wordedSummary(item.wording_params, t, amount);
   const params = item.params;
   if (!params) return null;
   switch (item.event_type) {
     case "approval_requested":
-      return t("kind.approvalRequested", { agent: params.agent_name ?? "" });
+      return params.workflow_name
+        ? t("kind.approvalRequestedInWorkflow", {
+            agent: params.agent_name ?? "",
+            workflow: params.workflow_name,
+          })
+        : t("kind.approvalRequested", { agent: params.agent_name ?? "" });
     case "budget_exceeded":
       return t("kind.budgetExceeded", {
         agent: params.agent_name ?? "",
         // A department's cap names its department when the row says which.
         scope: params.scope === "group" && params.subject ? "department" : (params.scope ?? ""),
         department: params.subject ?? "",
-        spent: formatCostUsd(Number(params.spent_usd ?? "0")),
-        limit: usd(params.limit_usd ?? "0"),
+        spent: amount(params.spent_usd ?? "0"),
+        limit: amount(params.limit_usd ?? "0"),
       });
     case "workflow_notification":
+    case "workflow_input_requested":
       return t("kind.workflowApproval", { title: params.approval_title ?? "" });
     case "budget_warning":
       return t("kind.budgetWarning", {
         group: params.group_name ?? "",
         share: params.share ?? "",
-        limit: usd(params.limit ?? "0"),
+        limit: amount(params.limit ?? "0"),
       });
     default:
       return null;

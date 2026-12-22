@@ -6,16 +6,36 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import String, cast, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
+from app.db.models.mcp_connection import AUTHORIZATION_EXPIRED, McpConnection
 from app.db.models.suggestion import (
     RoutineFindingRevision,
     Suggestion,
     SuggestionKind,
     SuggestionStatus,
 )
+
+
+def _mail_visible() -> ColumnElement[bool]:
+    return or_(
+        Suggestion.payload["memory_mail"].as_boolean().is_distinct_from(True),
+        select(McpConnection.id)
+        .where(
+            McpConnection.organization_id == Suggestion.organization_id,
+            cast(McpConnection.id, String)
+            == Suggestion.payload["memory_mail_grant_id"].as_string(),
+            cast(McpConnection.authorization_generation, String)
+            == Suggestion.payload["memory_mail_authorization"].as_string(),
+            McpConnection.is_enabled.is_(True),
+            McpConnection.last_error.is_distinct_from(AUTHORIZATION_EXPIRED),
+        )
+        .correlate(Suggestion)
+        .exists(),
+    )
 
 
 async def propose(
@@ -68,6 +88,7 @@ async def list_open(db: AsyncSession, *, organization_id: UUID, user_id: UUID) -
         .where(
             Suggestion.organization_id == organization_id,
             Suggestion.user_id == user_id,
+            _mail_visible(),
             Suggestion.status == SuggestionStatus.OPEN.value,
         )
         .order_by(Suggestion.created_at.desc())
@@ -81,11 +102,64 @@ async def list_all(
     """Every proposal this person was made here, whatever they answered, newest first."""
     result = await db.execute(
         select(Suggestion)
-        .where(Suggestion.organization_id == organization_id, Suggestion.user_id == user_id)
+        .where(
+            Suggestion.organization_id == organization_id,
+            Suggestion.user_id == user_id,
+            _mail_visible(),
+        )
         .order_by(Suggestion.created_at.desc())
         .limit(limit)
     )
     return list(result.scalars().all())
+
+
+async def open_generated_people(db: AsyncSession, *, organization_id: UUID) -> dict[UUID, int]:
+    """People with replaceable generated proposals; findings and linked cases stay intact."""
+    rows = await db.execute(
+        select(Suggestion.user_id, func.count())
+        .where(
+            Suggestion.organization_id == organization_id,
+            Suggestion.status == SuggestionStatus.OPEN.value,
+            (Suggestion.kind != SuggestionKind.FINDING.value)
+            | Suggestion.payload["personal_context"].as_boolean().is_(True),
+            Suggestion.watch_id.is_(None),
+            Suggestion.outcome_id.is_(None),
+        )
+        .group_by(Suggestion.user_id)
+    )
+    return dict(rows.tuples().all())
+
+
+async def remove_open_generated(
+    db: AsyncSession, *, organization_id: UUID, user_id: UUID, expected_ids: set[UUID]
+) -> bool:
+    """Replace only the captured open set, refusing a concurrent decision or deletion."""
+    result = await db.execute(
+        select(Suggestion)
+        .where(
+            Suggestion.organization_id == organization_id,
+            Suggestion.user_id == user_id,
+            Suggestion.id.in_(expected_ids),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    rows = list(result.scalars().all())
+    if len(rows) != len(expected_ids) or any(
+        row.status != SuggestionStatus.OPEN.value
+        or (
+            row.kind == SuggestionKind.FINDING.value
+            and row.payload.get("personal_context") is not True
+        )
+        or row.watch_id is not None
+        or row.outcome_id is not None
+        for row in rows
+    ):
+        return False
+    for row in rows:
+        await db.delete(row)
+    await db.flush()
+    return True
 
 
 async def reopen(db: AsyncSession, *, suggestion: Suggestion) -> Suggestion:
@@ -108,16 +182,35 @@ async def keys_for(db: AsyncSession, *, organization_id: UUID, user_id: UUID) ->
 
 
 async def get_own(
-    db: AsyncSession, suggestion_id: UUID, *, organization_id: UUID, user_id: UUID
+    db: AsyncSession,
+    suggestion_id: UUID,
+    *,
+    organization_id: UUID,
+    user_id: UUID,
+    lock_generated: bool = False,
 ) -> Suggestion | None:
-    """One proposal, only if it was made to this person in this organization."""
-    result = await db.execute(
-        select(Suggestion).where(
-            Suggestion.id == suggestion_id,
-            Suggestion.organization_id == organization_id,
-            Suggestion.user_id == user_id,
-        )
+    """One person's proposal; decisions claim generated rows before doing work.
+
+    Findings retain the case service's task → outcome → finding lock order.
+    They are never candidates for generated-proposal replacement.
+    """
+    statement = select(Suggestion).where(
+        Suggestion.id == suggestion_id,
+        Suggestion.organization_id == organization_id,
+        Suggestion.user_id == user_id,
+        _mail_visible(),
     )
+    if lock_generated:
+        result = await db.execute(
+            statement.where(Suggestion.kind != SuggestionKind.FINDING.value)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        generated = result.scalar_one_or_none()
+        if generated is not None:
+            return generated
+        statement = statement.where(Suggestion.kind == SuggestionKind.FINDING.value)
+    result = await db.execute(statement)
     return result.scalar_one_or_none()
 
 

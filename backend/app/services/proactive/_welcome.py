@@ -52,8 +52,37 @@ GREETING = {
         "{organization} kuruluşuna hoş geldiniz! Ben {bot}, buradaki AI asistanınızım. "
         "Bu sohbette bana istediğinizi sorabilir veya konsolu açabilirsiniz: {url}"  # codespell:ignore bu
     ),
+    "fr": (
+        "Bienvenue chez {organization} ! Je suis {bot}, l'assistant IA d'ici. Posez-moi vos "
+        "questions directement dans ce chat, ou ouvrez la console : {url}"
+    ),
+    "nl": (
+        "Welkom bij {organization}! Ik ben {bot}, de AI-assistent hier. Stel me gerust je "
+        "vragen in deze chat, of open de console: {url}"
+    ),
+    "pt": (
+        "Bem-vindo à {organization}! Sou {bot}, o assistente de IA daqui. Pergunte o que "
+        "quiser neste chat — ou abra o console: {url}"
+    ),
+    "uk": (
+        "Вітаємо в організації {organization}! Я {bot}, ваш ШІ-асистент. Поставте мені запитання "
+        "в цьому чаті або відкрийте консоль: {url}"  # noqa: RUF001 - Ukrainian Cyrillic
+    ),
+    "vi": (
+        "Chào mừng bạn đến với {organization}! Tôi là {bot}, trợ lý AI ở đây. Hãy hỏi tôi bất cứ điều gì "
+        "ngay trong cuộc trò chuyện này - hoặc mở bảng điều khiển: {url}"
+    ),
+    "zh-hans": (
+        "欢迎来到 {organization}！我是 {bot}，这里的 AI 助手。你可以直接在这个聊天里问我任何问题，"  # noqa: RUF001 - Chinese full-width punctuation
+        "也可以打开控制台：{url}"  # noqa: RUF001 - Chinese full-width punctuation
+    ),
+    "zh-hant": (
+        "歡迎來到 {organization}！我是 {bot}，這裡的 AI 助理。你可以直接在這個聊天裡問我任何問題，"  # noqa: RUF001 - Chinese full-width punctuation
+        "也可以開啟主控台：{url}"  # noqa: RUF001 - Chinese full-width punctuation
+    ),
 }
 
+# No WhatsApp: a member is found by email, and WhatsApp has no lookup by one (#2076).
 PLATFORMS = ("slack", "mattermost", "teams")
 
 

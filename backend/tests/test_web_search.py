@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from ddgs.exceptions import DDGSException
 from pydantic_ai import RunContext
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
@@ -22,11 +23,13 @@ from pydantic_ai.usage import RunUsage
 from app.agents.capabilities._registry import CapabilityBinding, build, get
 from app.agents.capabilities.web_research import KEYED_METHODS, WebResearch, WebResearchConfig
 from app.agents.capabilities.web_research._search import (
+    SearchProvider,
     SearchUnavailable,
     WebSearchResults,
     parse_web_search,
     search,
 )
+from app.agents.capabilities.web_research._toolset import build_toolset
 from app.core.secret_kinds import ApiKeySecret
 
 
@@ -60,7 +63,7 @@ def _tavily_module(response: dict | Exception) -> MagicMock:
     return module
 
 
-def _http_client(method: str, payload: dict) -> MagicMock:
+def _http_client(method: str, payload: object) -> MagicMock:
     response = MagicMock()
     response.json.return_value = payload
     response.raise_for_status = MagicMock()
@@ -69,6 +72,81 @@ def _http_client(method: str, payload: dict) -> MagicMock:
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=False)
     return client
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("api_key", "url"),
+    [
+        (None, "https://api.keenable.ai/v1/search/public"),
+        ("kn", "https://api.keenable.ai/v1/search"),
+    ],
+    ids=["public", "keyed"],
+)
+async def test_keenable_tool_sends_model_objective(api_key: str | None, url: str) -> None:
+    toolset = build_toolset(provider="keenable", api_key=api_key, max_results=5)
+    ctx = _tool_ctx()
+    tools = await toolset.get_tools(ctx)
+    schema = tools["web_search"].tool_def.parameters_json_schema
+    assert set(schema["properties"]) == {"query", "objective"}
+    assert schema["required"] == ["query"]
+
+    client = _http_client("post", {"results": []})
+    with patch("httpx.AsyncClient", return_value=client):
+        await toolset.tools["web_search"].function(
+            ctx, query="q", objective="Find primary sources."
+        )
+
+    client.post.assert_awaited_once()
+    assert client.post.call_args.args[0] == url
+    assert client.post.call_args.kwargs["json"] == {
+        "query": "q",
+        "max_results": 5,
+        "snippet_max_length": 1000,
+        "objective": "Find primary sources.",
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("objective_args", "expected_objective"),
+    [
+        ({}, {}),
+        ({"objective": None}, {}),
+        ({"objective": ""}, {}),
+        ({"objective": " \t\n"}, {}),
+        ({"objective": "  Find primary sources.\n"}, {"objective": "Find primary sources."}),
+    ],
+    ids=["omitted", "null", "empty", "whitespace", "padded"],
+)
+async def test_keenable_tool_normalises_objective(
+    objective_args: dict[str, str | None], expected_objective: dict[str, str]
+) -> None:
+    toolset = build_toolset(provider="keenable", api_key=None, max_results=5)
+    client = _http_client("post", {"results": []})
+    with patch("httpx.AsyncClient", return_value=client):
+        await toolset.tools["web_search"].function(_tool_ctx(), query="q", **objective_args)
+
+    client.post.assert_awaited_once()
+    assert client.post.call_args.kwargs["json"] == {
+        "query": "q",
+        "max_results": 5,
+        "snippet_max_length": 1000,
+        **expected_objective,
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["duckduckgo", "tavily", "brave", "exa"])
+async def test_other_provider_tools_only_offer_a_search_query(provider: SearchProvider) -> None:
+    toolset = build_toolset(provider=provider, api_key=None, max_results=5)
+    tools = await toolset.get_tools(_tool_ctx())
+
+    assert set(tools) == {"web_search"}
+    schema = tools["web_search"].tool_def.parameters_json_schema
+    assert set(schema["properties"]) == {"query"}
+    assert schema["properties"]["query"]["type"] == "string"
+    assert schema["required"] == ["query"]
 
 
 class TestProviderNormalisation:
@@ -91,6 +169,9 @@ class TestProviderNormalisation:
         with patch.dict(sys.modules, {"tavily": module}):
             results = await search("q", provider="tavily", api_key="k", max_results=5)
 
+        module.AsyncTavilyClient.return_value.search.assert_awaited_once_with(
+            query="q", max_results=5
+        )
         assert results.provider == "tavily"
         assert results.results[0].url == "https://example.com"
         assert results.results[0].score == 0.9
@@ -109,6 +190,7 @@ class TestProviderNormalisation:
         with patch("httpx.AsyncClient", return_value=client):
             results = await search("q", provider="brave", api_key="k", max_results=5)
 
+        assert client.get.call_args.kwargs["params"] == {"q": "q", "count": 5}
         assert results.results[0].content == "snippet"
 
     @pytest.mark.anyio
@@ -120,6 +202,11 @@ class TestProviderNormalisation:
         with patch("httpx.AsyncClient", return_value=client):
             results = await search("q", provider="exa", api_key="k", max_results=5)
 
+        assert client.post.call_args.kwargs["json"] == {
+            "query": "q",
+            "numResults": 5,
+            "contents": {"text": {"maxCharacters": 1000}},
+        }
         assert results.results[0].content == "body"
 
     @pytest.mark.anyio
@@ -170,7 +257,25 @@ class TestProviderNormalisation:
         with patch.dict(sys.modules, {"ddgs": module}):
             results = await search("q", provider="duckduckgo", api_key=None, max_results=5)
 
+        client.text.assert_called_once_with("q", max_results=5)
         assert results.results[0].url == "https://d.dev"
+
+    @pytest.mark.anyio
+    async def test_duckduckgo_empty_results_and_provider_failure_are_distinct(self, caplog):
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.text.side_effect = [
+            DDGSException("No results found."),
+            DDGSException("Upstream timed out"),
+        ]
+        with patch("ddgs.DDGS", return_value=client):
+            empty = await search("q", provider="duckduckgo", api_key=None, max_results=5)
+            assert empty.results == []
+            assert not caplog.records
+            with pytest.raises(SearchUnavailable, match="DuckDuckGo search is unavailable"):
+                await search("q", provider="duckduckgo", api_key=None, max_results=5)
+
+        assert "DuckDuckGo search failed" in caplog.text
 
     @pytest.mark.anyio
     async def test_a_provider_that_needs_a_key_refuses_before_the_request(self):
@@ -224,8 +329,6 @@ class TestFailures:
     async def test_the_tool_asks_the_model_to_retry_instead_of_answering_from_memory(self):
         from pydantic_ai import ModelRetry
 
-        from app.agents.capabilities.web_research._toolset import build_toolset
-
         toolset = build_toolset(provider="tavily", api_key=None, max_results=5)
         with pytest.raises(ModelRetry):
             await toolset.tools["web_search"].function(_tool_ctx(), query="x")
@@ -233,8 +336,6 @@ class TestFailures:
     @pytest.mark.anyio
     async def test_the_last_attempt_says_so_rather_than_ending_the_run(self):
         """A `ModelRetry` past the budget takes the conversation with it."""
-        from app.agents.capabilities.web_research._toolset import build_toolset
-
         toolset = build_toolset(provider="tavily", api_key=None, max_results=5)
 
         answered = await toolset.tools["web_search"].function(_tool_ctx(retry=1), query="x")
@@ -260,7 +361,7 @@ class TestConfiguration:
         assert get("thinking").needs_secret(None) is False
 
     @pytest.mark.parametrize("method", sorted(KEYED_METHODS))
-    def test_a_paid_service_must_name_a_key(self, method: str):
+    def test_a_paid_service_must_name_a_key(self, method: SearchProvider) -> None:
         assert get("web_research").needs_secret(WebResearchConfig(method=method)) is True
 
     def test_the_chosen_provider_reaches_the_capability(self):

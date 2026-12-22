@@ -1,4 +1,5 @@
 import { expect, test } from "./fixtures";
+import type { Page } from "@playwright/test";
 
 import {
   AUTH_STATE,
@@ -13,6 +14,25 @@ import {
 test.use({ storageState: AUTH_STATE });
 
 /**
+ * The plain grid. Arranged into sections, the default, a card can sit behind its
+ * section's "show all"; these specs are about a skill once found, not the layout.
+ */
+const SKILLS_GRID = "/skills?arrange=none";
+
+async function expectSkillEditor(page: Page, width: number) {
+  const modal = page.getByRole("dialog", { name: SEEDED_SKILL_NAME, exact: true });
+  await expect(modal).toBeVisible();
+  await expect(modal.getByLabel(/Instructions source/)).toHaveValue(SEEDED_SKILL_CONTENT);
+  await expect(modal.getByRole("tab", { name: "Version tree", exact: true })).toHaveCount(0);
+  await expect(modal.getByRole("heading", { name: SEEDED_SKILL_NAME, exact: true })).toBeVisible();
+  const bounds = await modal.boundingBox();
+  if (!bounds) throw new Error("The skill editor has no visible bounds");
+  expect(bounds.x).toBeGreaterThanOrEqual(0);
+  expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+  return modal;
+}
+
+/**
  * A skill's save makes a new version on one line, live at once for every agent
  * following that line. The gallery has to list what exists, a skill's page has to
  * open its editor with what is actually stored, and the editor has to say out loud
@@ -24,34 +44,40 @@ test.use({ storageState: AUTH_STATE });
  */
 
 test.describe("Skills", () => {
-  for (const width of [390, 1440]) {
-    test(`a skill opens in a readable modal with a full-view link at ${width}px`, async ({
-      page,
-    }) => {
-      await page.setViewportSize({ width, height: 900 });
-      await page.goto("/skills");
-      await skillCard(page, SEEDED_SKILL_NAME).click();
-      const modal = page.getByRole("dialog", { name: SEEDED_SKILL_NAME, exact: true });
-      await expect(modal).toBeVisible();
-      await expect(modal.getByLabel(/Instructions source/)).toHaveValue(SEEDED_SKILL_CONTENT);
-      await expect(modal.getByRole("tab", { name: "Version tree", exact: true })).toHaveCount(0);
-      await expect(
-        modal.getByRole("heading", { name: SEEDED_SKILL_NAME, exact: true }),
-      ).toBeVisible();
-      const bounds = await modal.boundingBox();
-      expect(bounds).not.toBeNull();
-      expect(bounds!.x).toBeGreaterThanOrEqual(0);
-      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
-      const fullView = modal.getByRole("button", { name: "Open full view", exact: true });
-      await fullView.click();
-      await expect(page).toHaveURL(/\/skills\/[^?]+\?tab=content$/);
-      await expect(page.getByRole("dialog")).toHaveCount(0);
-      await expect(pageHeading(page, SEEDED_SKILL_NAME)).toBeVisible();
-    });
-  }
+  test("a phone opens the skill page directly and its editor fits at 390px", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.goto(SKILLS_GRID);
+    const main = page.getByRole("main");
+    const link = main.getByRole("link", { name: SEEDED_SKILL_NAME, exact: true });
+    await expect(link).toHaveAttribute("href", /^\/skills\/[^/?]+$/);
+    await link.click();
+    await expect(page).toHaveURL(/\/skills\/[^/?]+$/);
+    await expect(pageHeading(page, SEEDED_SKILL_NAME)).toBeVisible();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await main.getByRole("tab", { name: "Content", exact: true }).click();
+    const content = main.getByRole("tabpanel", { name: "Content", exact: true });
+    await expect(content).toContainText(SEEDED_SKILL_DESCRIPTION);
+    await main.getByRole("button", { name: "Edit", exact: true }).click();
+    const modal = await expectSkillEditor(page, 390);
+    await modal.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(modal).toBeHidden();
+    await expect(page).toHaveURL(/\/skills\/[^/?]+\?tab=content$/);
+    await expect(content).toBeVisible();
+  });
+
+  test("a skill opens in a readable modal with a full-view link at 1440px", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(SKILLS_GRID);
+    await skillCard(page, SEEDED_SKILL_NAME).click();
+    const modal = await expectSkillEditor(page, 1440);
+    await modal.getByRole("button", { name: "Open full view", exact: true }).click();
+    await expect(page).toHaveURL(/\/skills\/[^?]+\?tab=content$/);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(pageHeading(page, SEEDED_SKILL_NAME)).toBeVisible();
+  });
 
   test("the gallery lists the organization's skills", async ({ page }) => {
-    await page.goto("/skills");
+    await page.goto(SKILLS_GRID);
     await expect(pageHeading(page, "Skills")).toBeVisible();
 
     const card = skillCard(page, SEEDED_SKILL_NAME);
@@ -59,7 +85,7 @@ test.describe("Skills", () => {
     // The description is on the card because it is the only part the model sees
     // before deciding whether to open the skill — content, not decoration.
     await expect(card).toContainText(SEEDED_SKILL_DESCRIPTION);
-    // A block utility once overrode line-clamp: the CSS advertised two lines
+    // A block utility once overrode line-clamp: the CSS advertised three lines
     // while the real browser expanded long descriptions into giant cards.
     const description = card.getByText(SEEDED_SKILL_DESCRIPTION, { exact: true });
     const dimensions = await description.evaluate((element) => ({
@@ -68,11 +94,11 @@ test.describe("Skills", () => {
       lineHeight: Number.parseFloat(getComputedStyle(element).lineHeight),
     }));
     expect(dimensions.contentHeight).toBeGreaterThan(dimensions.height);
-    expect(dimensions.height).toBeLessThanOrEqual(dimensions.lineHeight * 2 + 1);
+    expect(dimensions.height).toBeLessThanOrEqual(dimensions.lineHeight * 3 + 1);
   });
 
   test("opening a skill shows what the model actually reads", async ({ page }) => {
-    await page.goto("/skills");
+    await page.goto(SKILLS_GRID);
     await expect(pageHeading(page, "Skills")).toBeVisible();
     await skillCard(page, SEEDED_SKILL_NAME).click();
 
@@ -91,7 +117,7 @@ test.describe("Skills", () => {
   });
 
   test("editing a skill warns how far the save reaches", async ({ page }) => {
-    await page.goto("/skills");
+    await page.goto(SKILLS_GRID);
     await expect(pageHeading(page, "Skills")).toBeVisible();
     await skillCard(page, SEEDED_SKILL_NAME).click();
 
@@ -126,7 +152,7 @@ test.describe("Skills", () => {
     const name = `e2e-scratch-${Date.now().toString(36)}`;
     const edited = "Rewritten, and expected to stay that way.";
 
-    await page.goto("/skills");
+    await page.goto(SKILLS_GRID);
     await expect(pageHeading(page, "Skills")).toBeVisible();
 
     await page.getByRole("button", { name: "New skill" }).first().click();
@@ -163,4 +189,29 @@ test.describe("Skills", () => {
     await expect(pageHeading(page, "Skills")).toBeVisible();
     await expect(skillCard(page, name)).toHaveCount(0);
   });
+});
+
+test("search stays mounted and keeps typed text through the initial catalog load", async ({
+  page,
+}) => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(/\/api\/skills(?:\?|$)/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  try {
+    await page.goto(SKILLS_GRID);
+    const search = page.getByPlaceholder("Search skills");
+    await expect(search).toBeVisible();
+    await search.fill("A draft filter");
+    release();
+    await expect(page.getByRole("status", { name: "Loading" })).toHaveCount(0);
+    await expect(search).toHaveValue("A draft filter");
+    await expect(search).toBeFocused();
+  } finally {
+    release();
+  }
 });

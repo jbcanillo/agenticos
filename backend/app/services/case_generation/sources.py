@@ -33,6 +33,7 @@ from app.db.models.knowledge_base import KnowledgeBase
 from app.repositories import agent_repo, agent_run_repo, knowledge_base_repo, rag_document_repo
 from app.services.access import COLLECTION, SKILL, resolve_access
 from app.services.agent_registry import AgentRegistryService
+from app.services.authz import PrincipalService
 from app.services.dataset import redact_credentials
 from app.services.ml import pii
 from app.services.rag.vectorstore import BaseVectorStore
@@ -160,7 +161,9 @@ class SourceGatherer:
             BadRequestError: Naming `sources`, for a source the caller may not use
                 or that has nothing to draft from.
         """
-        agent = await AgentRegistryService(self.db).get(ctx, agent_id, perm=Perm.AGENTS_VIEW)
+        agent = await AgentRegistryService(self.db).get(
+            ctx, agent_id, perm=Perm.AGENTS_CONFIGURATION
+        )
         spec = await self._spec(ctx, agent)
         material = Material(agent=await self._agent(ctx, agent, spec))
         if CaseOrigin.KNOWLEDGE in sources:
@@ -283,7 +286,7 @@ class SourceGatherer:
             )
 
     async def _conversations(self, ctx: AuthContext, agent: Agent, material: Material) -> None:
-        if not ctx.has(Perm.RUNS_VIEW):
+        if not PrincipalService.holds(ctx, Perm.RUNS_VIEW):
             raise refused_field(
                 "sources", "Drafting cases from conversations needs permission to view runs"
             )

@@ -1,5 +1,5 @@
 ---
-source_sha: "e84c0975e059"
+source_sha: "d9f7675f2dbb"
 ---
 
 # Die Telefon-App { #the-phone-app }
@@ -22,14 +22,12 @@ Swift für iOS, Kotlin für Android - unter `mobile/src-tauri/`.
 
 ## Verfügbarkeit und eigene Installation { #availability-and-self-installation }
 
-!!! info "Mobile Builds dienen der Entwicklung, nicht der öffentlichen Verteilung"
+!!! info "iPhone im App Store, Android für die Entwicklung"
 
-    Wir bauen die mobile App in CI, veröffentlichen sie derzeit aber weder über
-    TestFlight noch im App Store oder bei Google Play und bieten keinen unterstützten
-    mobilen Release zum Download an. Wer die native App jetzt nutzen möchte, muss
-    sie selbst bauen und installieren und mit einem eigenen oder vom Unternehmen
-    betriebenen AgenticOS-Deployment verbinden. Ein gehosteter AgenticOS-Server
-    oder Apple-Konten zum Signieren werden nicht mitgeliefert.
+    Die iPhone-App ist im [App Store](https://apps.apple.com/app/agenticos-by-vstorm/id6841941462). Sie verbindet sich mit einem
+    eigenen oder vom Unternehmen betriebenen AgenticOS-Deployment; ein gehosteter
+    AgenticOS-Server wird nicht mitgeliefert. Android gibt es weder bei Google Play
+    noch als unterstützten Release-Download: selbst bauen und installieren, wie unten beschrieben.
 
 Der Workflow **Apps** baut eine Android-Debug-APK und eine unsignierte iOS-Simulator-App.
 Das sind Entwicklungsprüfungen, keine Store-Releases. Ein iOS-Simulator-Build lässt
@@ -52,25 +50,42 @@ sein; `localhost` auf dem Telefon bezeichnet das Telefon, nicht den Entwicklungs
 Die [Browser-/Startbildschirm-Version](#installing-the-console-instead) funktioniert
 auch ohne eigenen nativen Build.
 
-Die öffentliche mobile Verteilung ist im Release-Workflow standardmäßig deaktiviert.
-Eine spätere Aktivierung benötigt `AGENTICOS_MOBILE_RELEASES_ENABLED=true`; iOS braucht
-zusätzlich `AGENTICOS_TESTFLIGHT_ENABLED=true` und die Signaturkonfiguration unter
-[App-Releases](desktop.md#installers-and-updates). Die regulären CI-Builds bleiben aktiv.
+Der Begrüßungsbildschirm bietet **Scan a code** und **Enter the address**, darunter
+**I don't have a server**. Dieser Bildschirm erklärt, dass AgenticOS auf einem
+Server läuft, mit dem sich das Telefon verbindet, dass eine Firma vielleicht schon
+einen betreibt und dass die Desktop-App AgenticOS auf einem Computer ausführt.
+**Get the desktop app** öffnet das
+[GitHub-Release](https://github.com/vstorm-co/agenticos/releases/latest) im
+Systembrowser. Der lokale Workspace der Desktop-App antwortet nur auf dem Loopback
+dieses Computers; deshalb sagt der Bildschirm klar, dass das Telefon einen Server
+braucht, den es erreichen kann. Mit dem lokalen Workspace kann sich das Telefon
+nicht verbinden.
+
+Im Release-Workflow lässt sich die Verteilung für jede Plattform einzeln aktivieren.
+Für Android gilt `AGENTICOS_MOBILE_RELEASES_ENABLED=true`. iOS verwendet
+`AGENTICOS_TESTFLIGHT_ENABLED=true` und die Signaturkonfiguration unter
+[App-Releases](desktop.md#installers-and-updates). Mit
+`AGENTICOS_APP_STORE_SUBMISSION_ENABLED=true` geht ein Release, das die App geändert
+hat, auch zur App-Store-Prüfung. Die regulären CI-Builds bleiben aktiv.
 
 ## Anmelden { #signing-in }
 
 Beim Scannen erscheinen zuerst Name und E-Mail-Adresse des Zielkontos. Bestätige das Konto, um dich anzumelden; Abbrechen lässt die aktuelle Sitzung unverändert. Die Vorschau verbraucht den Code nicht und verlängert seine Gültigkeit von einer Minute nicht.
 
 **Einstellungen → Mobile App** in der Konsole zeigt einen QR-Code; scannt die App
-ihn, können Sie die Anmeldung bei Ihrem Konto bestätigen. Ein Code gilt einmal, eine Minute lang, und die
+ihn, können Sie die Anmeldung bei Ihrem Konto bestätigen. Ihn anzuzeigen fragt nach einer
+Bestätigung, dass Sie es sind, wenn Ihre Anmeldung länger zurückliegt. Ein Code gilt einmal, eine
+Minute lang, solange die Konsolensitzung, die ihn zeigte, angemeldet ist, und die
 Sitzung des Telefons wird erst nach Bestätigung geöffnet, unter dem eigenen Namen des
 Telefons. Die Adresse des Servers einzugeben und sich anzumelden geht auch. Die
 Sitzung übersteht Neustarts, und die App sperrt sich nach fünf Minuten Abwesenheit
 hinter Face ID, Touch ID oder dem Fingerabdruck.
 
-**Aktive Sitzungen** unter Einstellungen → Profil listet jedes angemeldete Gerät:
+**Aktive Sitzungen** unter Einstellungen → Konto und Sicherheit listet jedes angemeldete Gerät:
 „AgenticOS for iOS 0.2.0“ für die App, sonst den Browser, und welche davon Push
 erhalten. Wer dort eine widerruft, meldet diese App sofort ab.
+
+Um ein reguläres Konto zu löschen, öffnen Sie **Einstellungen → Konto und Sicherheit → Konto löschen**. Bestätigen Sie Ihre Identität, wenn Ihre Anmeldung länger zurückliegt.
 
 Wenn die erste Verbindung oder die Rückkehr von der Anmeldung nach 30 Sekunden
 noch nicht geladen ist, kehrt die App zum Serverformular mit der gespeicherten
@@ -78,6 +93,8 @@ Adresse und einem Verbindungshinweis zurück. Erneut versuchen oder eine andere
 Adresse eingeben. Eine erfolgreich geladene Offlinekopie bleibt geöffnet.
 
 ## Verbindungsbereitschaft und gespeicherte Server { #connection-readiness-and-saved-servers }
+
+Tippen Sie bei der Anmeldung oder Registrierung auf **Server wechseln**, um gespeicherte Verbindungen zu öffnen.
 
 Nach der Anmeldung prüft **Dieses Telefon fertig einrichten** das Konto, einen
 verfügbaren veröffentlichten Agenten, die App-Sperre und Benachrichtigungen. Auch
@@ -91,7 +108,7 @@ den Systemeinstellungen; bei der Rückkehr wird die Berechtigung neu geprüft.
 **Einstellungen → Mobile App → Server wechseln** öffnet gespeicherte Verbindungen.
 Benenne einen Server, scanne einen weiteren Code oder gib eine Adresse ein. Bis zu
 20 Server sind möglich. Vorhandene Adressen werden automatisch übernommen. Die
-Rückkehr öffnet das Dashboard mit der gespeicherten Sitzung. Cookies und
+Rückkehr öffnet den Chat mit der gespeicherten Sitzung. Cookies und
 Offline-Daten werden nicht zwischen Ursprüngen kopiert; Abmelden oder Kontowechsel
 löscht weiterhin den Kontocache. Server benötigen unterschiedliche Hostnamen:
 Ports isolieren Cookies nicht. Das Entfernen eines Eintrags löscht keine
@@ -114,6 +131,8 @@ den Schnellaktionen des iOS-App-Symbols.
 
 
 ## Datenschutz bei Benachrichtigungen { #notification-privacy }
+
+Live-Aktivitäten für Freigaben zeigen die Aktion und den anfragenden Agenten. Öffnen Sie die Freigabe, um die Argumente einzusehen und zu entscheiden.
 
 Telefoneinstellungen gelten für die aktuelle Anmeldung. **Einstellungen →
 Benachrichtigungen** kann den Text ausblenden; Chateinstellungen können eine
@@ -139,7 +158,8 @@ Organisation von verweigerter Systemberechtigung. Firebase wird nicht hinzugefü
 | Ein Browser oder die zum Startbildschirm hinzugefügte Konsole | Web Push, mit dem eigenen Schlüssel des Deployments | Einstellungen → Benachrichtigungen |
 
 Die Benachrichtigungen jedes Ereignisses - E-Mail, Push - werden je Ereignis unter
-Einstellungen → Benachrichtigungen gewählt. Eine Benachrichtigung öffnet ihre Seite
+Einstellungen → Benachrichtigungen gewählt, wo die Spaltenüberschrift eines Kanals
+ihn auch für alle Ereignisse auf einmal ein- oder ausschaltet. Eine Benachrichtigung öffnet ihre Seite
 durch die Sperre der App.
 
 Push einer Anmeldung endet, sobald diese Sitzung widerrufen wird oder abläuft.
@@ -165,9 +185,11 @@ Benachrichtigung auf Android - zeigen, was für Sie gerade läuft:
 - eine Frage, auf deren Antwort ein Agent wartet, die ihre Unterhaltung öffnet;
 - ein laufender Sprachanruf, mit seiner Uhr, der sagt, wenn der Agent etwas fragt.
 
-Aktivitätslinks öffnen die Freigabewarteschlange. Sie genehmigen oder verweigern
-ein Werkzeug niemals selbst: Prüfen Sie die Argumente und entscheiden Sie in der
-App. Auch ältere Genehmigungs- und Ablehnungslinks öffnen nur die Prüfung.
+Nach dem Entsperren öffnet **Freigabe prüfen** die betreffende Anfrage in der
+Warteschlange. Die App prüft, ob die Anfrage noch offen ist, und zeigt die
+Argumente. Erteilen oder verweigern Sie die Freigabe in der App. Ist die
+Anfrage nicht mehr verfügbar, schließen Sie den Hinweis, um zur Liste
+zurückzukehren. Ältere Links öffnen die Warteschlange ohne Entscheidung.
 
 **Widgets.** Das Übersichts-Widget zählt die auf Sie wartenden Freigaben und Ihre
 laufenden Runs, mit dem Zeitpunkt der Zählung, und den verbleibenden Anteil des
@@ -176,6 +198,14 @@ angehefteten Agents öffnet einen neuen Chat mit einem Agent, den Sie auf seiner
 Seite angeheftet haben; auf Android legt das Anheften auch eine Verknüpfung im
 Launcher mit dem Gesicht des Agents an. Die Zahlen sind die der Konsole und werden
 aktualisiert, wann immer sie sie liest.
+
+Auf dem iPhone öffnet das Schnellstart-Widget einen neuen Chat, den Posteingang
+oder die Agentenliste. Über die Sprachtasten startest du ein Diktat oder einen
+Anruf. Das Widget für die letzten Chats verlinkt bis zu zwei deiner Gespräche.
+Es zeigt nur den Agentennamen und die Zeit, ohne Titel oder Nachrichtentext.
+Stummgeschaltete und archivierte Chats fehlen in der Liste. Wenn du die
+Mitteilungsvorschau ausblendest, wird auch die Liste ausgeblendet. Öffne die
+App, um sie zu aktualisieren.
 
 **Kurzbefehle.** Das Menü bei langem Drücken des App-Symbols, Kurzbefehle und Siri,
 die Aktionstaste und das Kontrollzentrum auf iOS sowie eine Kachel in den
@@ -188,16 +218,53 @@ Solange die App gesperrt ist, wird nichts angehängt.
 
 ## In der App { #in-the-app }
 
-- **Ein Chat wie ein Messenger.** Das `+` im Eingabefeld öffnet Kamera, Fotos und
-  Dateien, dann Spracheingabe und Befehle, den Anruf, das Modell und die Freigaben.
-  Beim Öffnen des Chats wird ein gerade aufgenommenes Foto angeboten; nur die Fotos,
-  die Sie antippen, kommen in die Nachricht.
+- **Wer antwortet.** Oben in der Mitte des Chats sehen Sie den ausgewählten Agenten. Tippen Sie auf den Namen, um für die nächste Nachricht einen Agent oder Workflow auszuwählen. Über `+` ändern Sie das Modell oder den Freigabemodus und hängen Dateien an. In langen Listen können Sie nach Namen oder Beschreibung suchen. Tippen Sie auf den Stern, um den Standardagenten für neue Chats festzulegen.
+- **Bereiche und Listen.** Ziehen Sie den Griff oder den Titel eines Bereichs nach unten, um ihn zu schließen. Ziehen Sie nur kurz und langsam daran, bleibt er offen. Wenn Sie von der Detailseite direkt zur Liste zurückkehren, hebt die App die ausgewählte Zeile hervor, sofern sie noch verfügbar ist.
+- **Zeitraum.** Tippen Sie unter **Überblick** oder **Aktivität** auf den Zeitraum und wählen Sie **Eigener Zeitraum**. Tippen Sie in beliebiger Reihenfolge auf zwei Daten. Dazwischen können Sie den Monat wechseln. Mit **Zurück** gelangen Sie zu den Vorgaben, ohne den Filter zu ändern.
+- **Posteingang.** Öffnen Sie das zugehörige Gespräch oder besprechen Sie den Eintrag mit einem Agent. Weitere Aktionen finden Sie im Menü des Eintrags.
+- **Chat auf dem Telefon.** Über `+` öffnen Sie Kamera, Fotos oder Dateien. Auf iPhone und Android öffnet sich die gewählte Funktion direkt. Bei einem Fehler können Sie es erneut versuchen, ohne Ihren Entwurf zu verlieren. Tippen Sie auf einen Anhang, um ihn vor dem Senden anzusehen. Das Mikrofon diktiert in den Entwurf. Wenn der Agent Anrufe unterstützt, startet die Haupttaste bei einem leeren Entwurf einen Anruf. Sobald Sie Text oder einen Anhang hinzufügen, sendet dieselbe Taste die Nachricht. Wischen Sie im Posteingang seitwärts von einem Eintrag zum nächsten. Tippen Sie auf das Eingabefeld, um den Posteingang und die Vorschläge auszublenden. Nach dem Senden der Nachricht schließt sich die Tastatur.
+- **Diktieren auf dem iPhone.** Wenn der Agent serverseitig transkribiert, verarbeitet sein Anbieter die Aufnahme. Andernfalls erlauben Sie die Spracherkennung, wenn iOS Sie dazu auffordert. Sie können bis zu einer Minute am Stück diktieren, sofern Ihre Organisation keine kürzere Dauer festlegt.
+- **Touchbedienung.** Auf schmalen Bildschirmen finden Sie „Aufräumen“ im Zoommenü des Workflows. Hand, Auswahl, Ansicht anpassen und die Aktionen für Datensatzfälle haben getrennte Tippflächen.
 - **Gesten.** Wischen Sie eine wartende Freigabe nach rechts, um sie zu erteilen,
   oder nach links, um sie abzulehnen, und ziehen Sie eine Seite nach unten, um sie
   neu zu laden, mit einem haptischen Tippen, wenn das Loslassen etwas auslöst.
 - **Seiten bewegen sich wie die des Telefons.** Eine geöffnete Seite gleitet von der
   hinteren Kante herein, eine, zu der man zurückgeht, von der vorderen. Reduzierte
   Bewegung schaltet das ab.
+- **Die Bedienelemente des Telefons.** Auf dem iPhone folgen Statusleiste,
+  Tastatur und die Blätter des Systems dem Design der Konsole, nicht nur dem des
+  Telefons. Tippen Sie auf die Statusleiste, um nach oben zu scrollen. Die Tastatur
+  öffnet sich ohne die Leiste des Browsers mit Zurück, Weiter und Fertig; ziehen
+  Sie die Seite, um sie auszublenden.
+- **Ein Titel, der sichtbar bleibt.** Sobald der Titel einer Seite unter die obere
+  Leiste scrollt, zeigt die Leiste ihn an. Ein Schalter gibt beim Umlegen ein
+  haptisches Tippen.
+- **Mobilmenü.** Die schwebenden Schaltflächen öffnen die Navigation und die Chat-Einstellungen. Tippen Sie unter der letzten Antwort auf **Antworten** oder halten Sie den Bereich neben einer Nachricht gedrückt, um die Aktionen zu öffnen. Halten Sie den Text selbst gedrückt, um ihn auszuwählen. Im Kontomenü schließt sich der Abschnitt „Darstellung“, wenn Sie „Sprache“ öffnen, und umgekehrt.
+  In der App und im mobilen Browser bietet **Chat** die Suche,
+  den Organisationswechsel, einen neuen Chat, den Posteingang und
+  Benachrichtigungen. Im Chat listet das Menü Ihre Unterhaltungen auf.
+  Unten finden Sie die geführte Einrichtung und Ihr Konto. Unter **Entwickler** sehen Sie alle für Sie verfügbaren Seiten.
+  App und Browser speichern die Auswahl getrennt. In den Einstellungen, in der Verwaltung und in Detailansichten gelangen Sie durch Wischen nach rechts zurück.
+  Auf den Hauptseiten öffnet diese Geste das Menü. Wischen Sie
+  zum Schließen nach links. Wischen Sie im Posteingang seitlich über eine Karte, um weitere Einträge zu sehen.
+- **Dokumente bearbeiten.** Tippen Sie in der App-Vorschau auf den Stift, um den Entwurf zu bearbeiten. Die Formatierungsleiste liegt über der Tastatur. Wischen Sie seitlich über die Leiste, um weitere Werkzeuge zu sehen. Unter **⋯** finden Sie Quelltext, Verlauf, verknüpfte Daten und Freigabe.
+- **Anhänge auf dem iPhone.** Fotos und Dateien öffnen sich auf halber
+  Bildschirmhöhe. Ziehen Sie den Griff nach oben, um mehr zu sehen, oder
+  nach unten, um abzubrechen.
+- **Zustimmung vor der ersten Nachricht.** Die Telefon-App fragt einmal pro
+  Konto, bevor etwas an ein Modell geht. Die Frage nennt die KI-Provider und
+  Modelle, die in Ihrer Organisation eingerichtet sind. Das Eingabefeld öffnet
+  sich nach der Zustimmung, und die Zustimmung wird am Konto gespeichert, sodass
+  eine Neuinstallation oder ein zweites Telefon nicht erneut fragt. Siehe
+  [Datenschutz](data-protection.md#what-leaves-the-deployment).
+- **Melden und blockieren.** Die Flagge unter einer Nachricht
+  [meldet sie](governance.md#reported-messages) und kann ein Teammitglied
+  blockieren.
+- **Runde Schaltflächen und Sheets.** Die Schaltflächen der oberen Leiste sind
+  rund und schweben über der Seite; ihre Kante erscheint erst, wenn die Seite
+  darunter läuft. Ein Sheet hat die Schließen-Schaltfläche rechts und den Titel in
+  der Mitte. Tippe auf die Zeile über einer Antwort, etwa „Worked for 12s · 3
+  steps“, um ihre Schritte in einem Sheet auf einer Zeitleiste zu öffnen.
 
 Anmeldeformular und Chat passen in den sichtbaren Bereich über der Tastatur,
 einschließlich Statusleiste und Gestenanzeige. Touch-Bedienelemente behalten auch
@@ -215,10 +282,13 @@ Unterhaltungen des Dashboards. Die Kopie ist mit einem Schlüssel versiegelt, de
 kein Skript auslesen kann, und wird beim Abmelden oder beim Wechsel der
 Organisation gelöscht; ein einfacher Browser-Tab hält nichts.
 
-Ohne Netz zeigt die Konsole diese Kopie unter einem Banner, das sagt, wann sie
-gespeichert wurde. Eine offline geschriebene Nachricht wartet über dem Eingabefeld,
-übersteht das Schließen der App und wird gesendet, wenn die Verbindung zurückkehrt;
-eine, die der Server ablehnt, kommt mit „Nicht gesendet“ und dem Grund zurück.
+Ohne Netz zeigt die Konsole die gespeicherte Kopie und den Zeitpunkt der
+Speicherung. Nachrichten bleiben nach dem Schließen der App in der Warteschlange.
+Der offene Chat sendet wartende Nachrichten, sobald das Netz wieder da ist.
+**Warteschlange anzeigen** zeigt die Anzahl je Chat. Öffnen Sie die anderen Chats
+zum Senden einzeln. Einen pausierten Versand können Sie im Chat fortsetzen.
+Lehnt der Server eine Nachricht ab, bleibt sie mit „Nicht gesendet“ und dem Grund
+markiert, bis Sie sie erneut senden oder entfernen.
 
 ## Stattdessen die Konsole installieren { #installing-the-console-instead }
 

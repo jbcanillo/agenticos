@@ -31,14 +31,14 @@ const MAX_GROWTHS = 4;
  * interaction still works through the scale. Zoomed in, the drawing is the one
  * thing that scrolls - inside its own box, which a person asked for.
  */
-const PREVIEW_MAX_HEIGHT = 560;
+const PREVIEW_MAX_HEIGHT = 480;
 
 /**
  * The same for a page, which is taller: a page is something to use - a map with
  * its stops, a calculator - and shrunk to a poster's height its text and its
  * controls end up too small to read or hit (#2302).
  */
-const PAGE_MAX_HEIGHT = 900;
+const PAGE_MAX_HEIGHT = 640;
 
 /** A ceiling on a page's measured height, past which it is not worth laying out. */
 const MAX_NATURAL = 6000;
@@ -79,6 +79,8 @@ export interface VisualFrameProps {
   aspect?: number | null;
   /** Fill the parent rather than fit the drawing - full screen. */
   fill?: boolean;
+  /** Keep a hidden preview's throttled heartbeat from being treated as a stall. */
+  watchdogPaused?: boolean;
   /** How far the person zoomed in, 1 being the drawing fitted to its box. */
   zoom?: number;
   onError?: (message: string) => void;
@@ -113,6 +115,7 @@ export function VisualFrame({
   height,
   aspect = null,
   fill = false,
+  watchdogPaused = false,
   zoom = 1,
   onError,
   onRendered,
@@ -126,10 +129,33 @@ export function VisualFrame({
   const [ready, setReady] = useState(false);
   const [rendered, setRendered] = useState(false);
   const [failed, setFailed] = useState(false);
-  const loading = !failed && !rendered && !(ready && !done && content !== "");
+  // Whether the streaming page shows anything yet: a scene that is nearly all
+  // script is blank until it runs, and the placeholder stays up over it.
+  const [painted, setPainted] = useState(false);
+  const loading = !failed && !rendered && !(ready && !done && content !== "" && painted);
+  // The placeholder fades out over the drawing rather than vanishing from it;
+  // loading again brings it back.
+  const [faded, setFaded] = useState(false);
+  const [wasLoading, setWasLoading] = useState(loading);
+  if (wasLoading !== loading) {
+    setWasLoading(loading);
+    if (loading) setFaded(false);
+  }
+  const skeleton = loading ? "on" : failed || faded ? "off" : "leaving";
+  useEffect(() => {
+    if (skeleton !== "leaving") return;
+    const gone = setTimeout(() => setFaded(true), 320);
+    return () => clearTimeout(gone);
+  }, [skeleton]);
   const [reported, setReported] = useState<number | null>(null);
   const finalSent = useRef(false);
   const growths = useRef(0);
+  // The scale a page had when the person first changed its height themselves -
+  // opened a list, showed a panel. From then on it keeps that scale and its box
+  // grows, as text under an opened disclosure does, rather than everything
+  // shrinking to the height it was fitted to.
+  const [heldScale, setHeldScale] = useState<number | null>(null);
+  const lastReported = useRef<number | null>(null);
   const alive = useRef(0);
   const asking = useAskingGate();
   const [pending, closeLink] = useLinkRequests(frame, asking);
@@ -153,6 +179,8 @@ export function VisualFrame({
         height?: unknown;
         message?: unknown;
         markup?: unknown;
+        drawn?: unknown;
+        input?: unknown;
         text?: unknown;
       };
       if (message.type === "agenticos:visual-ready") setReady(true);
@@ -174,17 +202,23 @@ export function VisualFrame({
         // While it streams the drawing keeps the height it declared, so the
         // conversation does not move under the reader as markup arrives; it is
         // fitted to what it measures once it is finished.
+        if (message.drawn === true) setPainted(true);
         if (!finished.current) return;
         const next = message.height;
-        setReported((current) => {
-          // A page sized to its own viewport (`100vh` plus a margin) grows the
-          // frame, which grows the page; a few growths and it is held.
-          if (current !== null && next > current) {
-            growths.current += 1;
-            if (growths.current > MAX_GROWTHS) return current;
-          }
-          return next;
-        });
+        const before = lastReported.current;
+        const byInput = message.input === true;
+        // A page sized to its own viewport (`100vh` plus a margin) grows the
+        // frame, which grows the page; a few growths and it is held. One the
+        // person caused is always believed.
+        if (before !== null && next > before && !byInput) {
+          growths.current += 1;
+          if (growths.current > MAX_GROWTHS) return;
+        }
+        if (byInput && before !== null && next !== before) {
+          setHeldScale((held) => held ?? fittedScale(before));
+        }
+        lastReported.current = next;
+        setReported(next);
       } else if (message.type === "agenticos:visual-error" && typeof message.message === "string") {
         setFailed(true);
         handlers.current.onError?.(message.message);
@@ -224,7 +258,7 @@ export function VisualFrame({
   // than left to hold the tab. Only while the tab is visible - a hidden one has
   // its timers throttled, and that is not a stall.
   useEffect(() => {
-    if (!done) return;
+    if (!done || watchdogPaused) return;
     alive.current = Date.now();
     const check = setInterval(() => {
       if (document.visibilityState !== "visible") {
@@ -237,7 +271,7 @@ export function VisualFrame({
       }
     }, 2000);
     return () => clearInterval(check);
-  }, [done]);
+  }, [done, watchdogPaused]);
 
   // An SVG redraws itself at any size, so it is zoomed by laying it out larger;
   // a page would only reflow wider, so it is laid out once and scaled.
@@ -252,7 +286,7 @@ export function VisualFrame({
     laidOut = footprint;
   } else {
     const natural = Math.min(MAX_NATURAL, Math.max(1, reported ?? clampHeight(height)));
-    const scale = Math.min(1, PAGE_MAX_HEIGHT / natural);
+    const scale = heldScale ?? fittedScale(natural);
     boxHeight = natural * scale;
     footprint = { width: boxWidth * scale * zoom, height: boxHeight * zoom };
     laidOut = scaled(boxWidth, natural, scale * zoom);
@@ -264,9 +298,9 @@ export function VisualFrame({
   const iframe = (
     <iframe
       ref={frame}
-      src={visualFrameUrl(artifactUrl)}
+      src={visualFrameUrl(artifactUrl, { diagram: kind === "mermaid" })}
       title={title}
-      sandbox={ARTIFACT_SANDBOX}
+      sandbox={kind === "mermaid" ? "allow-scripts" : ARTIFACT_SANDBOX}
       referrerPolicy="no-referrer"
       scrolling={fill ? undefined : "no"}
       // The drawing reads `prefers-color-scheme`, which inside a frame follows
@@ -286,44 +320,35 @@ export function VisualFrame({
   // it is drawn would otherwise give the box empty space to scroll into.
   return (
     <>
-      {fill ? (
+      {/* The iframe stays under these same two elements when the layout changes.
+          A different branch here would recreate its browsing context. */}
+      <div
+        ref={box}
+        className={cn(
+          "relative w-full transition-[height] duration-200 ease-out motion-reduce:transition-none",
+          fill && "h-full",
+          zoom > 1 ? "scrollbar-thin overflow-auto" : "overflow-hidden",
+        )}
+        style={fill ? undefined : { height: Math.round(boxHeight) }}
+      >
         <div
-          className={cn(
-            "h-full w-full",
-            zoom > 1 ? "scrollbar-thin overflow-auto" : "overflow-hidden",
-          )}
+          className={cn("relative overflow-hidden", fill && "mx-auto")}
+          style={fill ? { width: `${zoom * 100}%`, height: `${zoom * 100}%` } : footprint}
         >
-          <div
-            className="relative mx-auto overflow-hidden"
-            style={{ width: `${zoom * 100}%`, height: `${zoom * 100}%` }}
-          >
-            {iframe}
-            {loading && <PreviewSkeleton />}
-          </div>
+          {iframe}
         </div>
-      ) : (
-        <div
-          ref={box}
-          className={cn(
-            "relative w-full transition-[height] duration-200 ease-out motion-reduce:transition-none",
-            zoom > 1 ? "scrollbar-thin overflow-auto" : "overflow-hidden",
-          )}
-          style={{ height: Math.round(boxHeight) }}
-        >
-          <div
-            className="relative overflow-hidden"
-            // From the left edge, where the message's text starts: the drawing is
-            // part of the answer, not a picture centred in a box of its own.
-            style={footprint}
-          >
-            {iframe}
-          </div>
-          {loading && <PreviewSkeleton />}
-        </div>
-      )}
+        {skeleton !== "off" && (
+          <PreviewSkeleton leaving={skeleton === "leaving"} className="rounded-xl bg-transparent" />
+        )}
+      </div>
       <LinkRequestDialog pending={pending} onDone={closeLink} />
     </>
   );
+}
+
+/** How far a page of this measured height is shrunk to stand no taller than a page may. */
+function fittedScale(height: number): number {
+  return Math.min(1, PAGE_MAX_HEIGHT / Math.min(MAX_NATURAL, Math.max(1, height)));
 }
 
 /** A frame laid out at one size and drawn at another, from its top left corner. */

@@ -40,6 +40,57 @@ const t = createTranslator({ locale: "en", messages, namespace: "chat.tools" }) 
  * is the part nobody reads.
  */
 describe("the line for one tool call", () => {
+  it("distinguishes project reference work from selecting a command executor", () => {
+    expect(
+      toolStep(
+        "transfer_project_file",
+        { direction: "to_agent", project_path: "input.bin" },
+        false,
+        t,
+      ).label,
+    ).toBe("Transferring project file…");
+    expect(
+      toolStep(
+        "transfer_project_file",
+        { direction: "from_agent", project_path: "report.pdf" },
+        true,
+        t,
+      ).label,
+    ).toBe("Project file transferred");
+    expect(toolStep("search_projects", { query: "Atlas" }, false, t).label).toBe(
+      "Looking for Atlas",
+    );
+    expect(toolStep("select_project_context", { project_id: "project-1" }, true, t).label).toBe(
+      "Project context selected",
+    );
+    expect(toolStep("select_execution_target", { target: "project" }, true, t).label).toBe(
+      "Command target selected",
+    );
+    expect(toolStep("read_project_file", { path: "briefs/overview.md" }, true, t).label).toBe(
+      "Read overview.md",
+    );
+    expect(toolStep("write_project_file", { path: "reports/weekly.md" }, true, t).label).toBe(
+      "Wrote weekly.md",
+    );
+    // Project results carry scoped metadata, not the sandbox's command-output contract.
+    expect(isWorkspaceTool("read_project_file")).toBe(false);
+    expect(isWorkspaceTool("inspect_current_project_csv")).toBe(false);
+    expect(isWorkspaceTool("write_project_file")).toBe(false);
+  });
+
+  it("identifies a question from validated text and tolerates incomplete streamed arguments", () => {
+    expect(
+      toolStep(
+        "ask_user_question",
+        { questions: [null, "invalid", { question: 1 }, { question: " Which plans? " }] },
+        false,
+        t,
+      ).detail,
+    ).toBe("Which plans?");
+    expect(toolStep("ask_user_question", { questions: [{}] }, false, t).detail).toBeNull();
+    expect(toolStep("ask_user_question", { questions: "unfinished" }, false, t).detail).toBeNull();
+  });
+
   it("writes a workspace call in the tense it is true in", () => {
     const args = { path: "/workspace/notes/test1.md", content: "hej" };
 
@@ -278,8 +329,24 @@ it("names the built-in AgenticOS MCP without a configured server connection", ()
   expect(mcpCall("agenticos_list_projects", [])).toEqual({
     server: "AgenticOS",
     action: "list_projects",
+    prefix: "agenticos",
     domain: null,
   });
+});
+
+it("names a server by the catalog and matches its tools by the prefix the backend gave", () => {
+  const servers = [{ name: "GitHub", url: "https://api.githubcopilot.com", prefix: "github" }];
+  expect(mcpCall("github_search_code", servers)).toEqual({
+    server: "GitHub",
+    action: "search_code",
+    prefix: "github",
+    domain: "api.githubcopilot.com",
+  });
+  // A labelled account still strips the service's own name from the tool.
+  const labelled = [{ name: "Work Notion", url: "", prefix: "notion" }];
+  expect(toolStep("notion_notion-search", {}, true, t, labelled).label).toBe(
+    "Work Notion · Search",
+  );
 });
 
 it("leads platform steps with the operation and the nested object title", () => {

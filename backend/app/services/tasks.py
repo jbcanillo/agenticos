@@ -1,6 +1,8 @@
 """Durable tasks backed by scoped Virtual Tables, with transactional lifecycle hooks."""
 
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid5
 
 from pydantic import ValidationError
@@ -25,6 +27,7 @@ from app.schemas.table_view import TableViewConfig, TableViewCreate
 from app.schemas.task import (
     BoardEnsure,
     TaskBoardRead,
+    TaskCopy,
     TaskCreate,
     TaskFields,
     TaskList,
@@ -32,10 +35,13 @@ from app.schemas.task import (
     TaskUpdate,
 )
 from app.schemas.virtual_table import (
+    MAX_LABEL,
+    CellValue,
     ColumnDef,
     RecordCreate,
     RecordFilter,
     RecordQuery,
+    RecordSort,
     RecordSource,
     RecordUpdate,
     TableCreate,
@@ -47,10 +53,72 @@ from app.services.virtual_tables import TableViewService, VirtualTableService
 _SOURCE_FINDING: ContextVar[bool] = ContextVar("task_source_finding", default=False)
 
 
+def _board_description(scope: str, name: str | None) -> str:
+    """What the board is, for the person reading it: whose tasks, and where else
+    they show. "Shared task state ... Start at launches work" described the
+    mechanism instead (#3959 round 3)."""
+    whose = {
+        "private": "Your own tasks",
+        "organization": "The organization's tasks",
+        "project": f"Tasks of the {name} project" if name else "The project's tasks",
+        "group": f"Tasks of {name}" if name else "The group's tasks",
+        "agent": f"Tasks for {name}" if name else "The agent's tasks",
+    }.get(scope, "Tasks")
+    return f"{whose}, shared with chat and Inbox."
+
+
 class TaskService:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
         self.tables = VirtualTableService(db)
+
+    async def record_may_schedule_agent_work(
+        self,
+        ctx: AuthContext,
+        table_id: UUID,
+        values: dict[str, CellValue],
+        *,
+        operation: Literal["add", "update", "upsert"],
+        record_id: UUID | None = None,
+        expected_revision: int | None = None,
+    ) -> bool:
+        """Point-read authorized task state; the mutation still checks its revision.
+
+        An upsert may recreate a concurrently deleted row, so only an explicitly
+        non-agent post-state is safe without asking. Published table automations
+        are already authorized and do not change this task-specific decision.
+        """
+        table = await self.tables.describe_table(ctx, table_id)
+        if not table.can_edit:
+            raise AuthorizationError(message="This table cannot be edited")
+        board = await task_repo.for_table(self.db, table_id, ctx.organization_id)
+        if board is None:
+            return False
+        if operation == "upsert":
+            return not (
+                values.get(board.column_ids["next_actor"]) == board.status_ids["actor:user"]
+                or values.get(board.column_ids["status"])
+                in {
+                    board.status_ids[status]
+                    for status in ("done", "cancelled", "waiting_for_user", "blocked")
+                }
+            )
+        cells: dict[str, object]
+        if operation == "add":
+            cells = {str(column.id): column.default for column in table.columns}
+        else:
+            if record_id is None or expected_revision is None:
+                return True
+            record = await task_repo.record(self.db, record_id, ctx.organization_id)
+            if (
+                record is None
+                or record.table_id != table_id
+                or record.revision != expected_revision
+            ):
+                return True
+            cells = dict(record.values)
+        cells.update(values)
+        return task_may_schedule_agent_work(from_cells(board, cells))
 
     async def require_no_agent_execution(self, ctx: AuthContext, agent_id: UUID) -> None:
         """Keep deleting an agent from silently discarding a task's scheduled work."""
@@ -128,11 +196,16 @@ class TaskService:
         if board is not None:
             return board
         scope_name = await self._scope_name(ctx, data.scope, scope_id)
+        # "Q3 launch Tasks", not "Tasks · Q3 launch · 9c408d92a1cb": the board is
+        # read by people, and a name already taken gets a number instead of an id.
+        table_name = await self._board_name(
+            ctx, scope_name, "My" if data.scope == "private" else data.scope.capitalize()
+        )
         table = await self.tables.create_table(
             ctx,
             TableCreate(
-                name=f"Tasks · {(scope_name or data.scope)[:32]} · {scope_id.hex[:12]}",
-                description="Shared task state for chat, Tables and Inbox. Start at launches work; Due at is the deadline.",
+                name=table_name,
+                description=_board_description(data.scope, scope_name),
                 visibility="private",
                 columns=task_columns(),
             ),
@@ -285,6 +358,21 @@ class TaskService:
             }
         )
 
+    async def _board_name(self, ctx: AuthContext, scope_name: str | None, fallback: str) -> str:
+        subject = (scope_name or "").strip() or fallback
+        ending = " Tasks"
+        name = f"{subject[: MAX_LABEL - len(ending)].rstrip()}{ending}"
+        # Serialize suffix selection with ordinary table creates and renames.
+        await hold_subject(self.db, LockScope.VIRTUAL_TABLE_NAMES_PER_ORG, ctx.organization_id)
+        suffix = 2
+        while await virtual_table_repo.get_live_table_by_name(
+            self.db, name, organization_id=ctx.organization_id
+        ):
+            ending = f" Tasks ({suffix})"
+            name = f"{subject[: MAX_LABEL - len(ending)].rstrip()}{ending}"
+            suffix += 1
+        return name
+
     async def _scope_name(self, ctx: AuthContext, kind: str, scope_id: UUID) -> str | None:
         if kind == "agent":
             agent = await agent_repo.get(self.db, scope_id, organization_id=ctx.organization_id)
@@ -379,7 +467,7 @@ class TaskService:
 
     async def assignee_options(self, ctx: AuthContext, table_id: UUID) -> list[RecordSource] | None:
         """Managed-task people must satisfy the same live scope check as a write."""
-        from app.services.access import member_context
+        from app.services.authz import PrincipalService
 
         await self.tables.describe_table(ctx, table_id)
         board = await task_repo.for_table(self.db, table_id, ctx.organization_id)
@@ -396,8 +484,8 @@ class TaskService:
             for member, email, name, _avatar_url, avatar_color in members:
                 if board.scope_kind == "private" and member.user_id != board.scope_id:
                     continue
-                person = await member_context(
-                    self.db, organization_id=ctx.organization_id, user_id=member.user_id
+                person = await PrincipalService(self.db).for_member(
+                    organization_id=ctx.organization_id, user_id=member.user_id
                 )
                 if person is not None and await board_allows(
                     self.db, person, board, Perm.TABLES_EDIT
@@ -422,6 +510,77 @@ class TaskService:
         if board is None:
             raise NotFoundError(message="Task board not found")
         records = await self.tables.list_records(ctx, table_id, RecordQuery(skip=skip, limit=limit))
+        return TaskList(
+            items=[await self.get(ctx, row.id) for row in records.items], has_more=records.has_more
+        )
+
+    async def copy_of(self, ctx: AuthContext, task_id: UUID, data: TaskCopy) -> TaskCreate:
+        """What `copy` would create: the task's title, description, board and
+        assignees, `planned`, due `due_in_days` from now when given."""
+        source = await self.get(ctx, task_id)
+        return TaskCreate(
+            title=source.title,
+            description=source.description,
+            scope=source.scope,
+            scope_id=source.scope_id,
+            assignee_user_id=source.assignee_user_id,
+            assignee_agent_id=source.assignee_agent_id,
+            next_actor=source.next_actor,
+            due_at=None
+            if data.due_in_days is None
+            else datetime.now(UTC) + timedelta(days=data.due_in_days),
+            external_id=data.external_id,
+        )
+
+    async def copy(self, ctx: AuthContext, task_id: UUID, data: TaskCopy) -> TaskRead:
+        """A fresh copy of a task on its board, as a repeating task's routine makes one.
+
+        Copied here rather than by a model: the text is whatever somebody typed, and
+        a routine handed it would be a prompt anyone who may edit the task writes.
+        """
+        return await self.create(ctx, await self.copy_of(ctx, task_id, data))
+
+    async def due_before(
+        self,
+        ctx: AuthContext,
+        table_id: UUID,
+        before: datetime,
+        *,
+        assignee_user_id: UUID | None = None,
+        limit: int,
+    ) -> TaskList:
+        """A board's open tasks due before `before`, soonest first.
+
+        Filtered in the query, so a board's older closed tasks cannot fill the
+        page ahead of the due ones; `assignee_user_id` narrows it to one person's.
+        """
+        board = await task_repo.for_table(self.db, table_id, ctx.organization_id)
+        if board is None:
+            raise NotFoundError(message="Task board not found")
+        due = UUID(board.column_ids["due_at"])
+        status = UUID(board.column_ids["status"])
+        filters = [
+            RecordFilter(
+                column_id=due, op="lt", value=before.astimezone(UTC).isoformat(timespec="seconds")
+            ),
+            *(
+                RecordFilter(column_id=status, op="ne", value=board.status_ids[closed])
+                for closed in ("done", "cancelled")
+            ),
+        ]
+        if assignee_user_id is not None:
+            filters.append(
+                RecordFilter(
+                    column_id=UUID(board.column_ids["assignee_user_id"]),
+                    op="eq",
+                    value=str(assignee_user_id),
+                )
+            )
+        records = await self.tables.list_records(
+            ctx,
+            table_id,
+            RecordQuery(filters=filters, sort=RecordSort(by=str(due)), limit=limit),
+        )
         return TaskList(
             items=[await self.get(ctx, row.id) for row in records.items], has_more=records.has_more
         )
@@ -577,16 +736,28 @@ class TaskLifecycle:
                 TaskLink(record_id=record.id, board_id=board.id, creator_user_id=ctx.user_id),
             )
         if fields.assignee_user_id is not None:
-            from app.services.access import member_context
+            from app.services.authz import PrincipalService
 
-            reviewer = await member_context(
-                self.db, organization_id=ctx.organization_id, user_id=fields.assignee_user_id
+            reviewer = await PrincipalService(self.db).for_member(
+                organization_id=ctx.organization_id, user_id=fields.assignee_user_id
             )
             if reviewer is None or not await board_allows(
                 self.db, reviewer, board, Perm.TABLES_EDIT
             ):
                 raise BadRequestError(message="Choose a person who can access this task's scope")
         await self._schedule(ctx, board, record, link, fields)
+        from app.services.proactive import ProactiveService
+
+        people = {
+            person
+            for person in (
+                fields.assignee_user_id,
+                board.scope_id if board.scope_kind == "private" else None,
+            )
+            if person is not None
+        }
+        for person in people:
+            await ProactiveService(self.db).queue_context_change(ctx.organization_id, person)
 
     async def _schedule(
         self,
@@ -644,3 +815,12 @@ class TaskLifecycle:
                 board.status_ids["actor:agent"],
             } != {str(option.id) for option in column.options if not option.archived}:
                 raise BadRequestError(message="The next-step choices must remain Person and Agent")
+
+
+def task_may_schedule_agent_work(task: TaskFields) -> bool:
+    """The post-state can schedule fresh work, even after an earlier approved run."""
+    return (
+        task.status in {"planned", "in_progress"}
+        and task.next_actor == "agent"
+        and task.assignee_agent_id is not None
+    )

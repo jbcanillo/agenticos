@@ -1,11 +1,19 @@
 ---
-source_sha: "34f407ae78ff"
+source_sha: "054471e2a9cf"
 ---
 
 # Konfiguracja { #configuration }
 
-Cała konfiguracja jest zarządzana przez zmienne środowiskowe, wczytywane z
+Konfiguracja usług jest zarządzana przez zmienne środowiskowe, wczytywane z
 `backend/.env` przy użyciu [pydantic-settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/).
+
+Wygląd konsoli i terminy komunikatów są zapisywane w bazie danych przez interfejs.
+Dostępność instalacji ogranicza elementy ekranu nowego czatu i przypomnienia,
+a ustawienia organizacji i osobiste preferencje członkostwa wybierają spośród
+dostępnych elementów. Odroczenie przypomnienia trwa 1, 3 lub 7 dni. Wygaśnięcie
+ogłoszenia egzekwuje serwer, natomiast planowany koniec prac ma charakter
+informacyjny i nie otwiera instalacji. Kontrolki i zasady dziedziczenia opisuje
+[Wygląd i zachowanie konsoli](console.pl.md#console-experience).
 
 Ustawienia są zdefiniowane w `app/core/config.py` i dostępne przez globalny
 obiekt `settings`:
@@ -44,26 +52,31 @@ Konfiguracja odrzuca nieustawiony `VAULT_MASTER_KEY` poza `local`/`development`.
 
 | Zmienna | Domyślnie | Opis |
 | --- | --- | --- |
-| `PROJECT_NAME` | `agenticos` | Nazwa wyświetlana projektu |
+| `PROJECT_NAME` | `AgenticOS` | Nazwa wyświetlana projektu |
 | `API_V1_STR` | `/api/v1` | Prefiks wersji API |
 | `DEBUG` | `false` | Włącza tryb debugowania (szczegółowe błędy, auto-reload) |
 | `ENVIRONMENT` | `local` | Jedno z: `development`, `local`, `staging`, `production` |
 | `TIMEZONE` | `UTC` | Strefa czasowa IANA (np. `UTC`, `Europe/Warsaw`, `America/New_York`) |
 | `MODELS_CACHE_DIR` | `./models_cache` | Katalog na cache modeli ML |
 | `MEDIA_DIR` | `./media` | Katalog na przesłane pliki |
-| `MAX_UPLOAD_SIZE_MB` | `50` | Limit dokumentu w knowledge base i liczba, z której wyprowadzany jest opisany niżej sufit całego żądania. Dokument tej wielkości jest dzielony na chunki i embedowany, a nie trzymany w jednym kawałku |
-| `CHAT_MAX_UPLOAD_SIZE_MB` | `10` | Co można załączyć w czacie. Ma własne ustawienie zamiast tego powyżej, bo załącznik do agenta bez workspace'u jest wklejany w całości do promptu — więc obie powierzchnie zawodzą inaczej przy tym samym rozmiarze. Kiedyś było to zahardkodowane 10 MiB, którego żaden operator nie mógł podnieść ([#498](https://github.com/vstorm-co/agenticos/issues/498)); kontener frontendu czyta ten sam `CHAT_MAX_UPLOAD_SIZE_MB` w czasie działania, więc daj obu kontenerom jedną wartość albo composer odrzuci plik, który serwer by przyjął |
+| `MAX_UPLOAD_SIZE_MB` | `100` | Limit pojedynczego pliku projektu lub bazy wiedzy w MiB |
+| `APP_TASK_SCRATCH_DAYS` | `0` | Ile dni [zadanie aplikacji](artifacts.md#app-tasks) może leżeć nieruszone, zanim jego własne kopie plików wejściowych zostaną usunięte. `0` zachowuje je do usunięcia zadania. Odpowiedzi, historia i dostarczone pliki zostają; pliki projektu nigdy nie są ruszane |
+| `CHAT_MAX_UPLOAD_SIZE_MB` | `100` | MiB na załącznik w czacie. Ustaw tę samą wartość dla kontenerów API i frontendu |
 | `EMBED_MAX_UPLOAD_SIZE_MB` | `5` | Co **obcy** może przesłać na hostowaną stronę. Sufit nałożony na `CHAT_MAX_UPLOAD_SIZE_MB`, nigdy sposób na jego obejście |
-| `ML_MAX_UPLOAD_SIZE_MB` | `25` | Ile może wysłać jedno wywołanie [usług ML](ml-services.md) — dokument do sparsowania, skan do rozpoznania, nagranie do transkrypcji. Własne ustawienie, bo bajty są parsowane albo wysyłane do silnika w obrębie jednego żądania, a nie zapisywane, więc limit dotyczy tego, ile może zająć pojedyncze synchroniczne wywołanie. Stoi na 25 MB klienta transkrypcji, najniższym limicie silnika za tą powierzchnią |
+| `EMBED_MAX_PENDING_UPLOAD_MB` | `100` | Łączny rozmiar w MiB plików oczekujących na wiadomość od wszystkich gości jednej strony. Jedna strona przyjmuje do 100 takich plików. |
+| `ML_MAX_UPLOAD_SIZE_MB` | `100` | MiB na plik dla [usługi ML](ml-services.md). Silnik może narzucać niższy limit |
 | `ML_MAX_CONCURRENT_PARSES` | `4` | Ile dokumentów jeden worker parsuje naraz na potrzeby [usług ML](ml-services.md). Limit tempa liczy starty i nie widzi tego, co wciąż trwa, więc bez tego minutowy przydział wywołań OCR to tyle samo rozpoznawań w locie. Powyżej tej liczby wywołujący dostaje odmowę z `Retry-After`, a nie miejsce w kolejce |
+| `DOCLING_MAX_RESULT_MB` | `256` | Największy wynik Doclinga, jaki worker czyta, co najmniej `1`. Przy włączonym opisie obrazów obrazy przychodzą w wyniku, a cały wynik jest parsowany w pamięci, przy około dwukrotności jego rozmiaru; 40-stronicowy dokument z 30 obrazami to około 90 MB. Większy wynik odrzuca dokument i podaje nazwę tego ustawienia. Zobacz [Opis obrazów](file-processing.md#image-description) |
 | `BROWSER_CDP_ALLOWED_HOSTS` | `[]` (empty) | Nazwy hostów, na których agent może prowadzić Chromium. `cdp_url` pochodzi ze speca agenta, który pisze każdy z uprawnieniem `edit` na tym agencie, więc adres jest kontrolowany przez tenanta, a żądanie wykonuje to wdrożenie — powód, dla którego jest to allowlista, a nie guard SSRF, przez który przechodzi każdy inny adres podany przez tenanta. Ten guard dopuszcza wyłącznie adresy _publiczne_, więc odrzuca izolowaną usługę przeglądarki w sieci samego wdrożenia, którą [capability](reference/capabilities.md#browser-automation) każe uruchomić, a przyjmuje debugger CDP wystawiony do internetu, co jest gorsze. Dopasowanie jest dokładne i niewrażliwe na wielkość liter, bez globów. Pusta wartość odrzuca automatyzację przeglądarki całkowicie |
 | `SMS_LINK_MAX_AGE_DAYS` | `90` | Jak długo numer telefonu pozostaje powiązany z kontem, zanim osoba musi go połączyć ponownie. Numer można przepisać lub przejąć, więc powiązanie SMS wygasa; `0` zostawia powiązania na zawsze. |
 | `MIRAGE_ALLOWED_HOSTS` | `[]` (empty) | Nazwy hostów, z którymi folder [wirtualnego terminala](reference/capabilities.md#mirage) może się połączyć, gdy autor wpisuje adres: serwer SSH, host w DSN Postgresa albo MongoDB, serwer IMAP. Adres pochodzi ze speca agenta albo z sekretu, który spec wskazuje, a połączenie nawiązuje to wdrożenie. Dopasowanie jest dokładne i niewrażliwe na wielkość liter. Publikacja sprawdza wpisany host, a każdy run sprawdza hosty w sekretach. Pusta wartość nie dopuszcza żadnego wpisanego adresu. Usługi ze stałym API, takie jak Dysk, GitHub i Notion, nie potrzebują wpisu |
+| `ODOO_ALLOWED_HOSTS` | `[]` | Dokładne hosty HTTPS Odoo, które mogą otrzymać klucze API baz; pusta lista blokuje wszystkie. Sprawdzane przy połączeniu i każdym żądaniu. |
 | `COMPUTER_DAEMON_ALLOWED_HOSTS` | `[]` (empty) | Nazwy hostów, na których agent z [obsługą komputera](reference/capabilities.md#computer-use) może prowadzić pulpit `computerd`. `daemon_url` jest w specu agenta, a run wysyła token daemona pod adres, który on wskazuje, więc to ta sama lista dozwolonych co `BROWSER_CDP_ALLOWED_HOSTS`: dokładne dopasowanie bez rozróżniania wielkości liter, bez globów. Sprawdzana przy publikacji i ponownie za każdym razem, gdy run otwiera daemona, więc usunięcie hosta zatrzymuje agentów już opublikowanych. Token nie jest ustawieniem: należy do organizacji i leży w jej vaulcie, więc każda organizacja może wskazać dozwolony host, a wejdzie tylko ta, która ma token tego pulpitu. Pusta odmawia backendu daemon; pulpit w sandboksie agenta nie potrzebuje wpisu |
 | `BROWSER_SIGN_IN_CDP_URL` | `""` (empty) | Przeglądarka, w której osoba loguje się do strony z **Ustawienia → Logowania**, gdzie żaden agent jej nie wskazuje - usługa `browser` z compose to `http://browser:9222`. Jej host musi być w `BROWSER_CDP_ALLOWED_HOSTS`. Strona musi mieć publiczny adres i oglądać ją może tylko osoba, która ją otworzyła. Puste ukrywa tę opcję |
 | `VISUAL_RENDER_CDP_URL` | `""` (puste) | Przeglądarka, którą [wizual](reference/capabilities.md#visuals) jest rysowany do obrazka tam, gdzie nie działa ramka - w odpowiedzi na Slacku, Telegramie czy Mattermoście i w miniaturze strony na dashboardzie. Serwis `browser` z compose to `http://browser:9222`; jego host musi być w `BROWSER_CDP_ALLOWED_HOSTS`. Rysunek niczego stamtąd nie osiąga: każde jego żądanie obsługuje wdrożenie albo je odrzuca. Puste wysyła do aplikacji czatu odpowiedź bez obrazka |
 | `BROWSER_EGRESS_PROXY` | `""` (empty); compose ustawia `http://browser-egress:3128` | Proxy, przez które przeglądarka wdrożenia łączy się z każdą stroną. Usługa `browser-egress` z compose to `http://browser-egress:3128` (`docker compose --profile browser up -d browser-egress`): sama rozwiązuje każdy host, odrzuca adresy prywatne, loopback, link-local i metadanych i łączy się z adresem, który sprawdziła, więc ani przekierowanie, ani DNS rebinding nie wprowadzi strony do wnętrza sieci. Używane przez każde przeglądanie bez proxy organizacji i nie na przeglądarce hostowanej. Wewnętrzne narzędzie, które agent ma przeglądać, wymaga wyjątku w `docker/browser-egress/squid.conf`. Puste wypuszcza przeglądarkę bezpośrednio: ustaw `BROWSER_EGRESS_PROXY=` w głównym `.env` tylko dla przeglądarki spoza compose, która nie dosięgnie proxy. Bez proxy każda strona jest sprawdzana przy pierwszym żądaniu w karcie, a potem przeglądarka sama rozwiązuje jej nazwę, więc nazwa, która później w tej samej karcie wskaże adres prywatny, nie zostanie wychwycona |
 | `OUTBOUND_PRIVATE_ALLOWLIST` | `[]` (empty) | Hosty i sieci z Twojej własnej sieci, do których żądanie może sięgnąć, choć rozwiązują się na adres prywatny, na przykład wiki, serwer Git albo serwer MCP: `["wiki", ".corp.example", "10.1.2.0/24"]`. Wpis to dokładny host (`wiki`, bez rozróżniania wielkości liter), sufiks z kropką na początku (`.corp.example` pasuje do `mcp.corp.example` i `a.b.corp.example`, ale nie do samego `corp.example`), adres IP (`10.0.0.5`, `fd00::1`) albo zakres CIDR (`10.1.2.0/24`). Jedna końcowa kropka jest pomijana, więc `wiki.` to `wiki`. Czytają ją kroki workflow `http.request`, `http.download` i `http.upload`, konektory `git`, `web` i `s3`, klient A2A oraz połączenia MCP. Łańcuch żądań dostaje listę tylko wtedy, gdy potrzebuje jej pierwszy URL, ten wpisany albo podpięty przez człowieka: łańcuch zaczynający się od hosta publicznego nigdy jej nie dostaje, więc przekierowanie, metadane OAuth, karta A2A ani crawl publicznej strony nie dosięgną hosta z listy. Każde konto każdej organizacji może sięgnąć do każdego portu dopuszczonego hosta, więc wpisuj tylko usługi, które same sprawdzają swoje poświadczenie: URL podpięty z publicznego wyzwalacza (webhooka, formularza, e-maila) albo z argumentów narzędzia agenta może wskazać dowolny host z listy. Adresy loopback, link-local, multicast i metadanych chmury są odrzucane niezależnie od listy: odrzucana jest nazwa z listy, która odpowiada takim adresem, wszędzie tam, gdzie nazwa jest rozwiązywana (kroki HTTP workflow, git, web, S3, A2A, przepływ OAuth MCP i własny URL połączenia MCP; nazwę z listy, która jeszcze się nie rozwiązuje, nadal można zapisać), a także nazwa z jedną odpowiedzią prywatną spoza listy, z podaniem tego adresu. Start odrzuca wpis błędnie zapisany, sięgający tych adresów (`localhost`, `.internal`, `169.254.169.254`, `127.0.0.0/8`, albo te same adresy zapisane przez dobrze znany prefiks NAT64 lub 6to4, jak `64:ff9b::/96` i `2002::/16`; własnego prefiksu NAT64 innej sieci nie da się rozpoznać, więc nie wpisuj go, jeśli tłumaczy na te adresy) albo wskazujący nazwą lub adresem hosta bazy danych, hosta Redis lub hosta samego API (sufiks obejmujący nazwę API jest dozwolony; zakres obejmujący rozwiązany adres któregoś z magazynów wychwytuje `doctor`). `agenticos cmd doctor` pokazuje ją jako `private network`: ostrzeżenie dla zakresu szerszego niż /16 (IPv4) albo /48 (IPv6), błąd, gdy zakres obejmuje bazę danych lub Redis. [Arkusz HIPAA](security.md#the-sheet) wymienia ją jako `private-network`. Pusta lista odrzuca każdy adres prywatny. Zobacz [Usługi we własnej sieci](deploy.md#services-on-your-own-network) i [połączenie](mcp.md#a-connection) |
+| `MCP_SERVER_POLICY_FILE` | — | [Opcjonalny plik JSON ograniczający korzystanie ze zdalnych serwerów MCP w całym wdrożeniu i poszczególnych organizacjach.](mcp.md#enforce-server-access) |
 | `MCP_ALLOWED_HOSTS` | `[]` (empty) | Hosty, na które może wskazywać wyłącznie URL połączenia MCP, choć rozwiązują się na adres prywatny, na przykład usługa compose: `["postgres-mcp"]`. Pochodzi sprzed `OUTBOUND_PRIVATE_ALLOWLIST`, które obejmuje też MCP, i nie jest jego aliasem: host wpisany tylko tutaj nie jest osiągalny dla kroków HTTP workflow, konektorów ani A2A. Użyj go, gdy do hosta ma sięgać tylko MCP. Czyta je ten sam parser, więc przyjmuje te same formy (sufiks, taki jak `.corp.example`, adres IP, zakres CIDR), jedna końcowa kropka jest pomijana (`name.` to `name`), a nazwa z listy, która odpowiada adresem loopback, link-local albo metadanych chmury, jest odrzucana wszędzie tam, gdzie jest rozwiązywana, także dla własnego URL-a połączenia MCP; nazwę z listy, która jeszcze się nie rozwiązuje, nadal można zapisać. Host z listy może rozwiązywać się na adres prywatny, ale odpowiedź loopback, link-local albo metadanych nadal jest odrzucana: URL nadal musi mieć `http` albo `https`. Do serwera z listy można logować się przez OAuth: jego wykrywanie, rejestracja i żądania tokenów mogą sięgać do hostów z listy, przypięte, a logowanie do serwera publicznego nie sięga do żadnego z nich. Każde konto we wdrożeniu może sięgnąć do każdego portu hosta z listy, więc wpisuj tylko serwer, który sprawdza token. Wpis sięgający metadanych chmury, adresów link-local albo loopback, takich jak `169.254.169.254` czy `localhost`, albo wskazujący nazwą lub adresem bazę danych, Redis lub samo API, jest odrzucany przy starcie. Pusta lista odrzuca każdy adres wewnętrzny. Zobacz [połączenie](mcp.md#a-connection) |
 | `FILE_IO_MAX_WORKERS` | `8` | Rozmiar dedykowanej puli wątków, która wykonuje blokującą pracę na plikach — parsowanie uploadu oraz odczyt i zapis jego bajtów. Trzymana poza domyślnym współdzielonym executorem `asyncio`, który obsługuje też `bcrypt` i DNS przypiętych hostów, żeby fala uploadów nie zostawiła logowania i wychodzących żądań w kolejce za nimi ([#1108](https://github.com/vstorm-co/agenticos/issues/1108)). Podnieś ją na hoście, który parsuje wiele uploadów naraz. Musi być dodatnią liczbą całkowitą — `0` lub wartość ujemna zostaje odrzucona przy starcie |
 | `CHAT_CONVERT_TIMEOUT_SECONDS` | `60` | Jak długo może trwać pojedyncza konwersja DOC na tekst przez LibreOffice, zanim zostanie zabita. Znacznie poniżej 600s bazy wiedzy, bo to interaktywny upload |
@@ -72,22 +85,34 @@ Konfiguracja odrzuca nieustawiony `VAULT_MASTER_KEY` poza `local`/`development`.
 | `CHAT_CONVERT_OUTPUT_MAX_BYTES` | `20971520` (20 MiB) | Limit pliku wyjściowego konwersji, sprawdzany przed odczytem |
 | `CHAT_TIFF_MAX_INLINE_PAGES` | `10` | Ile stron wielostronicowego TIFF jest konwertowanych na PNG i pokazywanych modelowi |
 | `CHAT_IMAGE_MAX_PIXELS` | `40000000` (~40 MP) | Limit pikseli na obraz sprawdzany przed dekodowaniem strony TIFF — ochrona przed bombą dekompresyjną |
-| `CHAT_ARCHIVE_MEMBER_MAX_BYTES` | `52428800` (50 MiB) | Limit rozmiaru po dekompresji na element pliku biurowego opartego na ZIP (ODF, PPTX) |
+| `CHAT_ARCHIVE_MEMBER_MAX_BYTES` | `104857600` (100 MiB) | Limit rozmiaru po dekompresji na element pliku biurowego opartego na ZIP (ODF, PPTX) |
 | `CHAT_ARCHIVE_TOTAL_MAX_BYTES` | `104857600` (100 MiB) | Limit całkowitego rozmiaru po dekompresji pliku biurowego opartego na ZIP |
 | `CHAT_ARCHIVE_MAX_MEMBERS` | `2000` | Limit liczby elementów pliku biurowego opartego na ZIP |
 | `WORKSPACE_ARCHIVE_MAX_ENTRIES` | `5000` | Najwięcej plików i folderów, jakie może zawierać załączony `.zip`/`.tar.gz`, i najwięcej plików w zipie folderu workspace'u |
 | `WORKSPACE_ARCHIVE_MAX_BYTES` | `209715200` (200 MiB) | Najwięcej, do ilu może się rozpakować załączone archiwum, i najwięcej, ile może nieść zip folderu workspace'u |
 | `WORKSPACE_ARCHIVE_MAX_RATIO` | `100` | Najwięcej, do ilu może się rozpakować załączone archiwum, jako wielokrotność rozmiaru skompresowanego — powyżej jest odrzucane jako bomba dekompresyjna |
-| `WORKSPACE_ARCHIVE_MAX_MEMBER_BYTES` | `52428800` (50 MiB) | Najwięcej, do ilu może się rozpakować jeden plik w załączonym archiwum — tyle rozpakowywanie trzyma naraz w pamięci |
+| `WORKSPACE_ARCHIVE_MAX_MEMBER_BYTES` | `104857600` (100 MiB) | Najwięcej, do ilu może się rozpakować jeden plik w załączonym archiwum — tyle rozpakowywanie trzyma naraz w pamięci |
 | `CHAT_PARSED_TEXT_MAX_CHARS` | `1000000` | Limit przechowywanego wyciągniętego tekstu, żeby małe ZIP/OLE nie rozdęło wiersza |
 | `CHAT_PROMPT_TEXT_MAX_CHARS` | `200000` | Limit na plik dla sparsowanego tekstu wklejanego do promptu bez workspace'u |
+| `CHAT_ATTACHMENT_READ_WAIT_SECONDS` | `120` | Jak długo tura czeka na załącznik, który połączenie parsera dokumentów jeszcze czyta, od 0 do 900. Po tym czasie tura idzie dalej, a agent dowiaduje się, że tekst jest jeszcze czytany. Krótko, bo tura trzyma swoją transakcję bazy danych, gdy czeka; konsola wstrzymuje Wyślij do końca odczytu, więc to oczekiwanie dotyczy API, kanałów i widżetów |
+| `CHAT_ATTACHMENT_READ_MAX_PAGES` | `300` | Ile stron jednego załącznika czatu czyta połączenie parsera dokumentów |
+| `CHAT_ATTACHMENT_READ_TIMEOUT_SECONDS` | `1800` | Jak długo zadanie w tle czeka na połączenie parsera dokumentów przy jednym załączniku czatu |
+| `CHAT_ATTACHMENT_READS_PER_MINUTE` | `20` | Ile załączników czatu jedna osoba może wysłać do połączenia parsera dokumentów na minutę. Kolejny nie jest czytany i kończy się błędem z powodem; następna wiadomość tej osoby o pliku go czyta |
+| `CHAT_ATTACHMENT_ORG_READS_PER_MINUTE` | `60` | Ile załączników czatu jedna organizacja może wysłać do swoich połączeń parsera dokumentów na minutę, niezależnie od tego, kto je przesyła, łącznie z gośćmi hostowanej strony. Kolejny nie jest czytany i kończy się błędem z powodem; następna wiadomość o pliku go czyta |
+| `CHAT_EXTRA_UPLOAD_EXTENSIONS` | puste | Rozszerzenia oddzielone przecinkami, które czat przyjmuje oprócz wbudowanych, np. `parquet,bin`. Taki plik jest zapisywany bez tekstu: agent z workspace'em dostaje plik, a agent bez niego dowiaduje się, że nie może go przeczytać. Wbudowane rozszerzenie wymienione tutaj zachowuje swój czytnik |
 | `CHAT_TURN_TEXT_MAX_CHARS` | `500000` | Zbiorczy limit tekstu załączników w jednej turze |
 | `DEFAULT_ORG_MONTHLY_BUDGET_USD` | `100` | Miesięczny sufit wydatków, z którym startuje **nowa** organizacja, w USD, żeby nie była o jednego rozbieganego agenta od zaskakującego rachunku. Obowiązuje tylko przy tworzeniu; istniejące organizacje pozostają nietknięte i każdej organizacji można później wyczyścić limit. Musi być dodatni; zostaw **pusty**, aby organizacje startowały bez limitu (starsza postawa opt-in) |
-| `STAV_NOK_PER_USD` | puste | Kurs NOK za USD utrzymywany przez operatora do kosztów naliczonych przez Stav. Skończony i dodatni; np. `10` dzieli NOK przez 10 (przykład, nie bieżący kurs). USD nie wymaga ustawienia. Kurs nie jest pobierany; bez przeliczenia używany jest katalog cen, a nieznane modele pozostają częściowo wycenione |
+| `STAV_NOK_PER_USD` | puste | Kurs NOK za USD utrzymywany przez operatora do kosztów naliczonych przez Stav. Skończony i dodatni; np. `10` dzieli NOK przez 10 (przykład, nie bieżący kurs). Kwoty w USD i rachunki na kwotę zero nie wymagają kursu. Prawidłowa niezerowa kwota bez dostępnego kursu zachowuje pierwotną kwotę i walutę, pozostaje niewyceniona i blokuje kolejne żądania z limitem; nie zastępuje jej cena katalogowa |
+| `DEFAULT_ORG_CURRENCY` | `USD` | Domyślna waluta organizacji, gdy ustawienia wdrożenia jej nie nadpisują. Domyślnie USD; waluta musi mieć kurs. Nie zmienia jednostek istniejących cen ani limitów USD. |
+| `CURRENCY_RATES` | `{"USD":"1"}` | Obiekt JSON jednostek waluty za USD, np. `{"USD":"1","EUR":"0.9","PLN":"4"}`. USD musi wynosić dokładnie 1; kursy muszą być skończone i dodatnie. Ustawienia administracyjne nadpisują ten dokument. |
 
 Aby wysyłać grafiki na kanały w produkcji, ustaw `VISUAL_RENDER_CDP_URL=http://visual-render:9222` i `BROWSER_CDP_ALLOWED_HOSTS=["visual-render"]` w `backend/.env`. `scripts/deploy.sh` włącza wtedy profil `visuals` w `docker-compose-prod.yml`; przy ręcznym uruchomieniu dodaj `--profile visuals`.
 
-Przeglądanie publicznych stron wymaga osobnej przeglądarki: ustaw `BROWSER_SIGN_IN_CDP_URL=http://browser:9222`, `BROWSER_EGRESS_PROXY=http://browser-egress:3128` i `BROWSER_CDP_ALLOWED_HOSTS=["browser","visual-render"]`. Wdrożenie włącza profil `browser`. Ustaw `browser_use.cdp_url` agenta na `http://browser:9222` i opublikuj jego szkic. Przeglądarka ma wyjście wyłącznie przez proxy; Squid odrzuca prywatne adresy i metadane. Do izolowanego rysowania zachowaj `VISUAL_RENDER_CDP_URL=http://visual-render:9222`. Brak ograniczenia domen agenta pozwala na publiczne strony; jawna lista domen nadal obowiązuje.
+Przeglądanie publicznych stron wymaga osobnej przeglądarki: ustaw `BROWSER_SIGN_IN_CDP_URL=http://browser:9222`, `BROWSER_EGRESS_PROXY=http://browser-egress:3128` i `BROWSER_CDP_ALLOWED_HOSTS=["browser","visual-render"]`. Wdrożenie włącza profil `browser`. Agenci z opcją **Built in** korzystają z `BROWSER_SIGN_IN_CDP_URL`, gdy ich własne `cdp_url` jest puste. Przeglądarka ma wyjście wyłącznie przez proxy; Squid odrzuca prywatne adresy i metadane. Do izolowanego rysowania zachowaj `VISUAL_RENDER_CDP_URL=http://visual-render:9222`. Brak ograniczenia domen agenta pozwala na publiczne strony; jawna lista domen nadal obowiązuje.
+
+Domyślny AgenticOS używa przeglądarki **Built in**, z limitem 100 kroków na wywołanie, oraz **Computer use → Docker / Sandbox** w środowisku `desktop`. To środowisko zawiera również narzędzia workbench do kodu i dokumentów. Bez połączenia z kontenerem pulpit i osobiste narzędzia codingowe w chmurze pozostają wyłączone. Brak adresu przeglądarki lub niedostępny kontener przeglądarki powoduje błąd tylko jej wywołań; agent nadal może zostać opublikowany i odpowiadać za pomocą pozostałych narzędzi. Skonfigurowane adresy nadal wymagają listy dozwolonych hostów operatora.
+
+AgenticOS pracuje samodzielnie, chyba że użytkownik wyraźnie poprosi o subagentów lub równoległą pracę agentów. W ustawieniach Delegates ma włączony dostęp do wszystkich dostępnych opublikowanych agentów w bieżącej organizacji. Nadal obowiązują uprawnienia, jawne przypięcia zachowują swoje wersje, a rutyny bez użytkownika nie otrzymują tego katalogu. Tworzenie dynamicznych specjalistów jest wyłączone.
 
 Renderer nie publikuje portu i nie ma dostępu do internetu, obsługuje API i worker oraz ma limit 1 CPU i 1 GiB RAM. Publikowane obrazy backendu zawierają dodatek `browser`; własny obraz wymaga `EXTRAS="--extra browser"`. Jeżeli renderowanie zawiedzie, odpowiedź na kanale wyraźnie informuje, że nie udało się dołączyć grafiki. Każde renderowanie dopuszcza najwyżej 256 żądań i 32 oczekujące odpowiedzi; kafelki map podlegają też wspólnemu limitowi `RATE_LIMIT_MAP_TILES_PER_MINUTE`.
 
@@ -108,12 +133,14 @@ odczytaniem treści. Limit całego żądania automatycznie podąża za tymi usta
 `Content-Length` podaje klient; żądania chunked go nie deklarują i podlegają
 limitom konkretnych tras mierzącym rzeczywiste bajty. Ustaw limit także na proxy,
 aby objąć nim te żądania. W Nginx jest to również konieczne, żeby przyjmować
-uploady powyżej domyślnego 1 MiB: szablon ma `client_max_body_size 55m;` na
+uploady powyżej domyślnego 1 MiB: szablon ma `client_max_body_size 105m;` na
 hoście API i w lokalizacjach uploadu multipart konsoli. Strony konsoli,
 uwierzytelnianie i zwykły JSON zachowują limit 1 MiB. Podnoś oba limity uploadu
 razem z największym ustawieniem.
 Zobacz [wdrożenie z Nginx](deploy.md#option-b-nginx). Pliki Compose uruchamiają
 uvicorn bez własnego limitu treści żądania.
+
+Uploady przenośnych pakietów ZIP mają osobny limit 512 MiB na obu hostach. Konsola przesyła `/api/portability/{id}/upload` do API strumieniowo, bez buforowania archiwum w Next.js. Żądania sterujące transferem mają limit 4 MiB, a import tekstu 25 MiB na opakowanie ciągu JSON; zdekodowany dokument nadal ma limit 4 MiB. Zachowaj te osobne lokalizacje przy zmianie konfiguracji proxy.
 
 ## Uwierzytelnianie { #authentication }
 
@@ -125,6 +152,7 @@ uvicorn bez własnego limitu treści żądania.
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Czas życia access tokena |
 | `REFRESH_TOKEN_EXPIRE_MINUTES` | `10080` | Czas życia refresh tokena (7 dni) |
 | `REFRESH_REUSE_GRACE_SECONDS` | `60` | Jak długo po rotacji zużyty refresh token nadal dostaje odpowiedź - za każdym razem z tym samym następcą - żeby utracona odpowiedź albo seria odświeżeń nie kończyły sesji; `0` to wyłącza |
+| `SESSION_MAX_LIFETIME_DAYS` | `30` | Najdłuższy czas życia sesji od logowania, niezależnie od liczby odświeżeń; potem urządzenie loguje się ponownie |
 | `ALGORITHM` | `HS256` | Algorytm podpisu JWT |
 
 Walidacja produkcyjna: `SECRET_KEY` musi mieć co najmniej 32 znaki i nie może
@@ -153,6 +181,12 @@ Szyfrogram jest więc bezużyteczny poza tenantem, dla którego go zapieczętowa
 Walidacja produkcyjna: `API_KEY` nie może używać wartości domyślnej przy
 `ENVIRONMENT=production`.
 
+Logowanie lokalne jest sterowane w **Admin → Wdrożenie → Dostęp i konta**,
+niezależnie od filtra przycisków dostawców. Zobacz
+[logowanie wyłącznie przez dostawcę](deployment.md#provider-only-sign-in):
+zasadę, jej egzekwowanie w API i awaryjne wymuszenie operatora
+`AUTH_PASSWORD_SIGN_IN_FORCE_ENABLED`.
+
 ### OAuth2 (Google) { #oauth2-google }
 
 | Zmienna | Domyślnie | Opis |
@@ -161,6 +195,8 @@ Walidacja produkcyjna: `API_KEY` nie może używać wartości domyślnej przy
 | `GOOGLE_CLIENT_SECRET` | (empty) | Client secret Google OAuth2 |
 | `GOOGLE_REDIRECT_URI` | `http://localhost:8000/api/v1/oauth/google/callback` | URL callbacku OAuth2 |
 | `FRONTEND_URL` | `http://localhost:3000` | URL frontendu dla przekierowań OAuth2 |
+| `OAUTH_BRIDGE_URL` | puste | Opcjonalny zaufany broker OAuth przez HTTPS dla kont natywnych; zobacz [Kontynuuj z AgenticOS](integrations.md#continue-with-agenticos). Pusta wartość oznacza własne credentials dostawcy. |
+| `OAUTH_BRIDGE_ACCESS_KEY` | puste | Klucz instancji wydany po weryfikacji; wnioski na dev@vstorm.co. Tylko dla backendu. Bez klucza wspólna opcja jest ukryta. |
 | `DESKTOP_DEEP_LINK_SCHEME` | `agenticos` | Schemat, który rejestruje shell desktopowy dla logowania przekazanego przeglądarce systemowej ([Desktop](desktop.md#signing-in)). Callback buduje z niego przekierowanie, więc to ustawienie, a nie coś, co wybiera wołający |
 
 Skąd wziąć tę parę: [konsola Google Cloud](https://console.cloud.google.com/) →
@@ -177,6 +213,23 @@ tokenami sesji: token w URL-u przekierowania trafia do paska adresu, do logu
 dostępu serwera frontendu i do `Referer` następnego żądania same-origin, a refresh
 token jest ważny przez tydzień. Frontend wymienia kod na parę tokenów
 serwer–serwer pod `POST /api/v1/oauth/exchange`, które realizuje go dokładnie raz.
+
+### Logowanie przez GitHub { #github-sign-in }
+
+Po skonfigurowaniu poświadczeń backendu dodaj `github` do `OAUTH_PROVIDERS`
+frontendu. Do logowania w konsoli użyj osobnej aplikacji GitHub OAuth App.
+Dostęp agentów do repozytoriów konfiguruje się osobno.
+
+| Ustawienie backendu | Przeznaczenie |
+| --- | --- |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | Poświadczenia GitHub OAuth App |
+| `GITHUB_REDIRECT_URI` | Domyślnie: `http://localhost:8000/api/v1/oauth/github/callback` |
+
+Zarejestruj dokładny adres callbacku w aplikacji GitHub OAuth App. Logowanie
+prosi o zakres `user:email` i odczytuje potwierdzony główny adres z
+`/user/emails`, także gdy adres jest prywatny. Obowiązują PKCE oraz dotychczasowe
+zasady zaproszeń, rejestracji i sesji. Po zalogowaniu backend odrzuca token
+dostawcy.
 
 ### Logowanie jednokrotne (generyczne OIDC) { #single-sign-on-generic-oidc }
 
@@ -195,6 +248,12 @@ dwa razy.
 | `OIDC_SCOPES` | `openid email profile` | Rozdzielone spacją. Dodaj własny scope dostawcy, jeśli potrzebuje go dla claimów |
 | `OIDC_VERIFIED_CLAIM` | (puste) | Trzeci claim akceptowany jako „ten adres jest potwierdzony”, dla dostawcy, który nazywa go po swojemu |
 | `OIDC_GROUPS_CLAIM` | (puste) | Claim z listą grup danej osoby, zwykle `groups`. Ustawiony sprawia, że każde logowanie stosuje [mapowania grup katalogowych](directory.md#directory-group-mappings); pusty zostawia członkostwa w spokoju. Odrzucany razem z `LDAP_URL` |
+| `MATRIX_OIDC_HOMESERVERS` | `{}` | Obiekt JSON z nazwy serwera Matrixa na adres URL klienta jego homeservera, `{"example.org": "https://matrix.example.org"}`, dla homeserverów, których konta to wyłącznie logowanie przez tego dostawcę. Nadawca stamtąd piszący do bota pod tym adresem jest łączony bez `link` z członkiem, którego logowanie niosło tę nazwę użytkownika - zob. [Matrix](channels.md#matrix). Ustawiony sprawia, że każde logowanie zapisuje `preferred_username`. Tylko dla dostawcy, który nigdy nie przydziela nazwy użytkownika ponownie ani nie pozwala nikomu zmienić własnej. Wymaga `OIDC_ISSUER` |
+| `OIDC_REQUIRED_ACR_VALUES` | (empty) | Rozdzielone spacją konteksty uwierzytelnienia potwierdzające MFA u tego dostawcy. AgenticOS żąda tych wartości i sprawdza `acr` w zweryfikowanym tokenie ID. |
+
+Aby wymagać MFA przez dostawcę tożsamości, włącz u niego politykę MFA dla klienta AgenticOS. Jeśli dostawca umieszcza claim `acr` w tokenie ID, ustaw `OIDC_REQUIRED_ACR_VALUES` na wartości, które dokumentuje dla MFA. Wartości zależą od dostawcy. Brak claimu lub wartość spoza listy blokuje logowanie. Odpowiedź UserInfo dostarcza pola profilu i nie bierze udziału w tym sprawdzeniu.
+
+Jeśli wdrożenie ma używać wyłącznie OIDC, wyłącz lokalne logowanie i skonfiguruj tylko wybranego dostawcę tożsamości. Wypróbuj politykę na koncie testowym przed wyłączeniem lokalnego dostępu. Unieważnij istniejące sesje, jeśli nowa polityka ma obowiązywać od razu.
 
 Issuer to jedyny URL. Authorization, token, userinfo i JWKS biorą się z
 `<issuer>/.well-known/openid-configuration`, który dostawca utrzymuje aktualny
@@ -210,7 +269,7 @@ Dwa przyciski po stronie frontendu, konfigurowane tam:
 
 | Zmienna | Domyślnie | Opis |
 | --- | --- | --- |
-| `OAUTH_PROVIDERS` | `google` | Dodaj `oidc`, żeby pokazać przycisk SSO; samo `oidc` daje wyłącznie SSO. `ldap` dodaje formularz katalogowy, a `kerberos` przycisk logowania Windows, opisane niżej |
+| `OAUTH_PROVIDERS` | `google,oidc,ldap,kerberos` | Kolejność i filtr dostawców skonfigurowanych w backendzie. Pusta wartość ukrywa przyciski. Hasła lokalne są sterowane osobno w Admin → Wdrożenie → Dostęp i konta. |
 | `OIDC_DISPLAY_NAME` | `SSO` | Jak przycisk nazywa dostawcę: `Acme SSO`, `Okta` |
 | `OIDC_ICON` | (puste) | `google`, `github` albo `microsoft` — znaki, które strona logowania już wozi. Cokolwiek innego rysuje zwykły klucz |
 
@@ -377,9 +436,10 @@ samym URL-u, zamiast zostawiać jedno i drugie domyślnym ustawieniom redis-py.
     jako użytkownik bez uprawnień roota i bez entrypointu, który mógłby go
     przebudować. asyncpg i libpq czytają plik CA wskazany przez `PGSSLROOTCERT`;
     redis-py ufa temu zestawowi, na który wskazuje OpenSSL, a nadpisuje go
-    `SSL_CERT_FILE`. Zamontuj CA raz i ustaw obie zmienne na ten plik —
-    `verify-ca` i `verify-full` bez pierwszej z nich zawodzą, bo asyncpg szuka
-    wtedy `~/.postgresql/root.crt` i niczego nie znajduje.
+    `SSL_CERT_FILE`. Ustaw `PGSSLROOTCERT` na plik CA, a `SSL_CERT_FILE` na
+    zestaw, który zawiera także publiczne certyfikaty główne (zobacz [Własne
+    CA](#custom-ca)) — `verify-ca` i `verify-full` bez pierwszej z nich zawodzą,
+    bo asyncpg szuka wtedy `~/.postgresql/root.crt` i niczego nie znajduje.
 
 !!! note "Każda usługa, która otwiera połączenie do magazynu, potrzebuje tej zmiany"
 
@@ -398,9 +458,10 @@ x-managed: &managed
     PGSSLROOTCERT: /run/tls/managed-ca.crt
     REDIS_HOST: redis.internal.example.com
     REDIS_SSL: "true"
-    SSL_CERT_FILE: /run/tls/managed-ca.crt
+    SSL_CERT_FILE: /run/tls/ca-bundle.pem
   volumes:
     - ./ca/managed-ca.crt:/run/tls/managed-ca.crt:ro
+    - ./ca/ca-bundle.pem:/run/tls/ca-bundle.pem:ro
 
 services:
   app: *managed
@@ -412,6 +473,17 @@ Dołączone usługi `db` i `redis` dalej się uruchamiają, nieużywane; `agenti
 doctor` pokazuje, do którego magazynu faktycznie dotarło każde połączenie i czy
 było szyfrowane (`postgres: tls=on/off`, `redis: tls=on/off`, z `pg_stat_ssl` i ze
 schematu URL).
+
+## Własne CA { #custom-ca }
+
+Backend działa w kontenerach, które nie widzą magazynu zaufania hosta, więc
+połączenia z serwerem modeli albo z innym endpointem, którego certyfikat wystawiło
+Twoje własne CA, kończą się błędem `CERTIFICATE_VERIFY_FAILED`. Zamontuj zestaw PEM
+w `app` i `worker` i ustaw `SSL_CERT_FILE` na jego ścieżkę: providery modeli,
+połączenia MCP, Redis i większość pozostałych klientów czytają z tego pliku zaufane
+CA, a S3 i Bedrock czytają `AWS_CA_BUNDLE`, źródła z Gita zaś `GIT_SSL_CAINFO`. Plik
+zastępuje domyślną listę, zamiast ją uzupełniać, więc zestaw musi zawierać także
+publiczne certyfikaty główne, nie tylko Twoje CA.
 
 ## E-mail (SMTP) { #email-smtp }
 
@@ -726,14 +798,17 @@ przypina tutaj każdy plik compose.
 
 Nic tutaj. Każda kolekcja sama wskazuje providera, przez którego embeduje,
 model, oraz albo klucz w vaulcie organizacji, który za to płaci, albo — dla
-bezkluczowego providera `ollama` — **usługę lokalną**, wiersz w
+bezkluczowego providera `ollama` — **połączenie usługi**, wiersz w
 Knowledge → Integrations mówiący, gdzie odpowiada Ollama wdrożenia albo
-organizacji. Zobacz [Przetwarzanie plików](file-processing.md#embeddings-the-model-whose-endpoint-answers-and-whose-key-pays).
+organizacji. Własny provider `openai_compatible` też bierze połączenie, z modelem wpisanym jako tekst
+i opcjonalnym kluczem z vaultu organizacji; klucz może mieć tylko połączenie należące do organizacji,
+połączenie, które go ma, nie może go stracić, a połączenie ogólnowdrożeniowe jest bezkluczowe. API to
+`/api/v1/service-connections`. Zobacz [Przetwarzanie plików](file-processing.md#embeddings-the-model-whose-endpoint-answers-and-whose-key-pays).
 
 Były tu kiedyś dwie zmienne. `EMBEDDING_MODEL` preselekcjonowała model dla nowych
 kolekcji i została usunięta: formularz oferuje modele, które serwuje wybrany
 provider. `EMBEDDING_OLLAMA_BASE_URL` wskazywała jedną Ollamę dla całego
-wdrożenia, a teraz jest usługą lokalną, per organizacja albo ogólnowdrożeniową.
+wdrożenia, a teraz jest połączeniem usługi, per organizacja albo ogólnowdrożeniową.
 
 ### Parsowanie dokumentów — konfigurowane per kolekcja, nie tutaj { #document-parsing-configured-per-collection-not-here }
 
@@ -754,14 +829,16 @@ Dwie rzeczy, które kiedyś tu zostawały, są teraz wierszami w produkcie. Kluc
 LlamaParse to wpis w vaulcie, wskazywany przez konfigurację ingestii kolekcji
 (`llamaparse_secret_id`), a kolekcja na LlamaParse bez niego jest odrzucana już
 przy formularzu — `LLAMAPARSE_API_KEY` zniknęła. Serwer OCR, do którego LiteParse
-wysyła strony, to usługa lokalna rodzaju `ocr` w Knowledge → Integrations,
+wysyła strony, to połączenie usługi rodzaju `ocr` w Knowledge → Integrations,
 wybierana per kolekcja (`ocr_endpoint_id`), zarejestrowana przez operatora
 organizacji albo — dla wszystkich organizacji — przez administratora wdrożenia;
 `LITEPARSE_OCR_SERVER_URL` też zniknęła. Żadna z nich nie była widoczna dla
 tenanta, o którego dokumentach decydowała.
 
-Załączniki w czacie są czytane PyMuPDF-em i nie są konfigurowalne: załącznik nie
-należy do żadnej kolekcji, więc nie ma zapisanej konfiguracji do odczytania.
+Załączniki czatu czyta czytnik wybrany przez organizację w jej ustawieniach,
+który spec agenta może nadpisać: czytniki wbudowane, połączenie parsera
+dokumentów albo brak czytnika. Zob.
+[Kto czyta załącznik](file-processing.md#who-reads-an-attachment).
 
 ### Synchronizacja Google Drive { #google-drive-sync }
 
@@ -911,6 +988,8 @@ Przypadki testowe, na których działają evale. Zobacz [Datasety](datasets.md).
 | Zmienna | Domyślnie | Opis |
 | --- | --- | --- |
 | `DATASET_MAX_VERSION_ROWS_PER_ORG` | `5000000` | Ile rewizji przypadków mogą łącznie przechowywać datasety jednej organizacji. Każdy dodany przypadek i każda edycja to rewizja, przechowywana dla wersji, które ją zawierają; wersja zapisuje tylko to, co zmieniła, więc dataset z 10 000 przypadków edytowany 500 razy przechowuje 10 500, a nie 5 milionów. Dodanie albo edycja ponad limit jest odrzucana z podaniem, ile jest przechowywane; usunięcie przypadku nic nie zapisuje i jest zawsze dozwolone, a usunięcie niepotrzebnych datasetów zwalnia ich rewizje. Nazwa jest starsza niż to znaczenie: liczyła każdy przypadek każdej wersji, dopóki wersje kopiowały swoje przypadki. Limit jest przybliżony: każda zmiana jest sprawdzana osobno, więc zmiany w różnych datasetach w tej samej chwili mogą go nieznacznie przekroczyć. Chroni miejsce w bazie, nie służy do rozliczeń |
+| `DATASET_IMPORT_MAX_BYTES` | `104857600` | Największy plik, jaki czyta jeden import datasetu (100 MiB). Większy plik jest czytany tylko o bajt ponad limit i odrzucany jako za duży, z nazwą pola pliku; podziel go na kilka importów |
+| `DATASET_IMPORT_MAX_ROWS` | `10000` | Ile wierszy może mieć jeden import datasetu. Plik jest czytany wiersz po wierszu i odrzucany przy pierwszym wierszu ponad limit, więc plik z wieloma drobnymi wierszami nie kosztuje więcej niż plik na granicy limitu. Własny sufit datasetu, 10 000 przypadków, nadal dotyczy tego, co import dodaje |
 
 ## Workspace'y agentów { #agent-workspaces }
 
@@ -920,8 +999,10 @@ poniżej dotyczą wyłącznie workspace'u opartego na kontenerze.
 
 | Zmienna | Domyślnie | Uwagi |
 | --- | --- | --- |
-| `SANDBOX_STATE_MAX_BYTES` | 32 MiB | Na **przechowywany** workspace. Po jego przekroczeniu zapis zostaje odrzucony komunikatem, który czyta model |
+| `SANDBOXD_MAX_READ_BYTES` | `104857600` | Limit odczytu lub zapisu pliku w bajtach na hoście sandboxd w dołączonych plikach Compose. Sprawdź oddzielnie hosty zdalne |
+| `SANDBOX_STATE_MAX_BYTES` | 160 MiB | Na **przechowywany** workspace. Po jego przekroczeniu zapis zostaje odrzucony komunikatem, który czyta model |
 | `SANDBOX_INLINE_IMAGE_MAX_BYTES` | 5 MiB | Powyżej tej wartości załączony obraz jest zapisywany do workspace'u i nie jest dodatkowo wysyłany inline |
+| `PROJECT_STALE_FILE_NOTICES` | `false` | Przed każdym żądaniem do modelu sprawdza pliki projektu odczytane przez run i wymienia te, które zmienił inny członek ([projekty](projects.md#when-a-shared-file-changes-during-a-run)). Sprawdzenie trwa do dwóch sekund. Domyślnie wyłączone: każde sprawdzenie dodaje 20-400 ms do żądania do modelu ([pomiar](projects.md#what-a-check-costs)) |
 
 **Procent w czacie to dwa różne sufity i mówi, który.** Przechowywany workspace
 zapełnia się względem `SANDBOX_STATE_MAX_BYTES` powyżej — bajty, a ich wyczerpanie
@@ -1336,13 +1417,13 @@ API powinno nosić sufit, to osobna decyzja, nie ta.
 | `RATE_LIMIT_HOSTED_PAGE_PER_MINUTE` | `240` | Config hostowanej strony, **na stronę** — oraz jej logo, na osobnym liczniku. [Formularz](workflows.md#from-a-form) workflow jest odczytywany na liczniku tej wielkości, na formularz. Zobacz niżej |
 | `RATE_LIMIT_FORM_SUBMISSIONS_PER_MINUTE` | `20` | Odpowiedzi, które przyjmuje jeden [formularz](workflows.md#from-a-form) workflow, **na formularz**: każda to run, za który płaci jego wydawca, a serwer konsoli przekazuje je wszystkie, więc adres nie liczyłby nikogo |
 | `RATE_LIMIT_WORKFLOW_WEBHOOK_PER_MINUTE` | `60` | Dostarczenia, które przyjmuje jeden [webhook](workflows.md) workflow albo wyzwalacz GitHub, **na webhook**, liczone, gdy podpis się zgadza, a dostarczenie uruchomiłoby run, więc obcy i pominięte dostarczenia nic z niego nie zużywają: każde to run |
-| `RATE_LIMIT_WORKFLOW_WEBHOOK_IP_PER_MINUTE` | `600` | Żądania, które jeden adres może wysłać pod adresy webhooków workflow i wyzwalaczy GitHub w ciągu minuty, niezależnie od treści, liczone zanim cokolwiek zostanie odczytane. Szeroki, bo nadawcy tacy jak GitHub dostarczają dla wielu hooków z kilku adresów |
+| `RATE_LIMIT_WORKFLOW_WEBHOOK_IP_PER_MINUTE` | `600` | Liczba żądań na minutę z jednego adresu IP, liczona łącznie dla webhooków workflow, wyzwalaczy GitHub w workflow i adresów URL źródeł zdarzeń wielokrotnego użytku. Limit obowiązuje przed odczytaniem treści żądania. Wartość domyślna uwzględnia dostawców takich jak GitHub, którzy obsługują wiele webhooków z kilku adresów |
 | `WORKFLOW_EMAIL_MAX_PER_PRINCIPAL_PER_HOUR` | `100` | Unikalni odbiorcy e-maili workflow na użytkownika, łącznie dla kluczy i organizacji; [email.send](reference/workflow-nodes.md#email-send) |
 | `WORKFLOW_EMAIL_MAX_PER_ORG_PER_HOUR` | `500` | Unikalni odbiorcy e-maili workflow na organizację; [email.send](reference/workflow-nodes.md#email-send) |
 | `WORKFLOW_EMAIL_MAX_PER_DEPLOYMENT_PER_HOUR` | `1000` | Unikalni odbiorcy e-maili workflow w całym deploymencie; [email.send](reference/workflow-nodes.md#email-send) |
 | `RATE_LIMIT_MAP_TILES_PER_MINUTE` | `600` | Kafelki map, które jeden adres może pobrać przez [ścieżkę kafelków](artifacts.md#visuals) deploymentu, **na adres**. Mapa to kilkadziesiąt kafelków, a przesuwanie dodaje kolejne; limit nie pozwala zrobić z deploymentu darmowego proxy do serwera kafelków |
 | `RATE_LIMIT_EMBED_UPLOAD_PER_MINUTE` | `5` | Pliki, które odwiedzający może zapisać na hostowanej stronie. Liczone **na adres i na klucz odwiedzającego**, a pozwolić muszą oba — klucz bije przeglądarka, więc liczenie tylko jego niczego nie ogranicza |
-| `RATE_LIMIT_ML_PER_MINUTE` | `30` | [Usługi ML](ml-services.md), na wywołującego. Te endpointy wykonują pracę synchronicznie, więc nieograniczony wywołujący zajmuje pulę parsowania, a nie budżet |
+| `RATE_LIMIT_ML_PER_MINUTE` | `30` | [Usługi ML](ml-services.md), na wywołującego. Te endpointy wykonują pracę synchronicznie, więc nieograniczony wywołujący zajmuje pulę parsowania, a nie budżet. **Test** połączenia z usługą liczy się do tego samego limitu, we własnym koszyku |
 | `RATE_LIMIT_DICTATION_PER_MINUTE` | `10` | [Dyktowanie w czacie](ml-services.md#dictation-in-chat), na osobę, na osobnym liczniku, żeby dyktowanie i integracja wywołująca usługi ML nie zużywały sobie nawzajem limitu. Każde dyktowanie to wywołanie płatnego providera organizacji |
 | `RATE_LIMIT_VOICE_PREVIEW_PER_MINUTE` | `6` | [Odsłuchanie głosu](voice.md#turn-it-on) w Builderze, na osobę. Każdy podgląd spoza cache to krótka płatna sesja u providera realtime agenta, poza wszystkimi budżetami modelu; raz odsłuchany głos jest trzymany w cache przez tydzień |
 | `RATE_LIMIT_EMBED_DICTATION_PER_MINUTE` | `6` | [Dyktowanie w widżecie lub na hostowanej stronie](channels.md#dictation-on-a-widget-or-a-hosted-page), na adres, a w widżecie `jwt` także na odwiedzającego. Każde dyktowanie to wywołanie płatnego providera organizacji, poza każdym budżetem modelu |
@@ -1351,7 +1432,7 @@ API powinno nosić sufit, to osobna decyzja, nie ta.
 | `RATE_LIMIT_EMBED_VOICE_PER_LINK_PER_MINUTE` | `6` | To samo, na stronę albo widżet, od wszystkich odwiedzających razem, zużywane dopiero po wpuszczeniu odwiedzającego. Razem z `VOICE_MAX_CALLS_PER_EMBED` wyżej — sufit tego, ile kosztuje wyciekły link |
 | `RATE_LIMIT_ARTIFACT_PUBLIC_DATA_PER_MINUTE` | `60` | Ile razy dane jednej strony mogą być czytane z jej tabel dla odwiedzających jej publiczny link albo embedy, **per strona dla wszystkich odwiedzających łącznie**. Ładowanie, które musi czytać z tabel, liczy się raz, a to obsłużone z 30-sekundowego [cache](artifacts.md#the-cache-and-the-cap) nie; po przekroczeniu limitu strona ładuje się bez tych danych |
 | `RATE_LIMIT_ARTIFACT_ACTIONS_PER_MINUTE` | `10` | Runy, które jeden członek może uruchomić z [akcji](artifacts.md#actions) jednej strony w ciągu minuty, **na członka, organizację i stronę**. Każdy run członek najpierw potwierdza; limit ogranicza stronę, która prosi w pętli. Po jego przekroczeniu wywołanie strony jest odrzucane jako `rate_limited` |
-| `RATE_LIMIT_TABLE_WRITES_PER_MINUTE` | `300` | Zapisy do [Virtual Tables](virtual-tables.md), **na członka i organizację**: create, update, upsert lub delete rekordu create, zmiana nazwy, archiwizacja lub zmiana schematu tabeli oraz zapisanie, zmiana lub usunięcie zapisanego widoku. Dotyczy konsoli tak samo jak skryptu. Odczyty nie są liczone |
+| `RATE_LIMIT_TABLE_WRITES_PER_MINUTE` | `300` | Zapisy do [Virtual Tables](virtual-tables.md), **na członka i organizację**: create, update, upsert lub delete rekordu create, zmiana nazwy, archiwizacja lub zmiana schematu tabeli zapisanie, zmiana lub usunięcie zapisanego widoku oraz uruchomienie lub zatrzymanie wypełniania kolumny. Dotyczy konsoli tak samo jak skryptu. Odczyty nie są liczone |
 | `RATE_LIMIT_TRUST_FORWARDED_FOR` | `false` | Czy `X-Forwarded-For` nazywa wołającego |
 
 **Co dostaje odrzucony wołający** to własna koperta błędu tego API z
@@ -1482,8 +1563,10 @@ kodem `QUOTA_EXCEEDED` (402) i wpisem audytu, który nazywa limit, nigdy treść
 | --- | --- | --- |
 | `TABLES_MAX_PER_ORGANIZATION` | `200` | Tabele na organizację. Zarchiwizowane się liczą, bo nic nie usuwa tabeli |
 | `TABLES_MAX_RECORDS_PER_TABLE` | `100000` | Rekordy w jednej tabeli |
+| `TABLES_MAX_IMPORT_BYTES` | `5368709120` | Rozmiar jednego pliku CSV importowanego do tabeli w tle, w bajtach |
+| `TABLES_MAX_STAGED_IMPORT_BYTES_PER_ORGANIZATION` | `10737418240` | Ile miejsca w magazynie plików mogą naraz zajmować importy w tle jednej organizacji, w bajtach: niedokończony import rezerwuje cały plik, zakończony to, co otrzymał, dopóki jego części nie zostaną usunięte |
 | `TABLES_MAX_RECORD_BYTES` | `1000000` | Rozmiar zserializowanych wartości jednego rekordu w bajtach. Minimum `1`. Ogranicza też to, co trzymają wiersz history przy create i delete oraz receipt; rekord już ponad limitem nadal się usuwa, zachowując znacznik z liczbą bajtów zamiast wartości |
-| `TABLES_MAX_STORAGE_BYTES_PER_ORGANIZATION` | `1073741824` | Bajty danych JSONB PostgreSQL na organizację łącznie dla rekordów, historii, potwierdzeń i outboxa; narzut tabel i indeksów jest osobny |
+| `TABLES_MAX_STORAGE_BYTES_PER_ORGANIZATION` | `1073741824` | Bajty danych JSONB PostgreSQL na organizację łącznie dla rekordów (ich wartości i tego, co wypełnienie agenta zapisało o każdej komórce), historii, potwierdzeń, outboxa i komentarzy do rekordów; narzut tabel i indeksów jest osobny |
 | `TABLES_RECEIPT_TTL_HOURS` | `24` | Jak długo idempotentny receipt odpowiada na ponowienie. Potem ten sam klucz to nowy zapis |
 | `TABLES_OUTBOX_RETENTION_DAYS` | `3` | Jak długo trzymany jest wysłany wiersz outbox |
 | `TABLES_OUTBOX_UNDISPATCHED_RETENTION_DAYS` | `30` | Jak długo trzymany jest niewysłany wiersz outbox. Heartbeat [wyzwalaczy tabel](virtual-tables.md#triggers) oznacza każdy oceniony wiersz, więc wiersz tak stary znaczy, że worker tyle nie działał. To dead-letter cutoff, a nie deklaracja, że zdarzenie zostało dostarczone - po tym czasie wiersz znika i dla tego rekordu żaden wyzwalacz nie wystartuje |
@@ -1646,6 +1729,13 @@ planowania i odzyskiwania. Aktualizacje wymagają świadomego włączenia: zains
 helper na pojedynczym hoście Linux/systemd z Compose i podłącz API oraz worker
 nakładką updatera. Zobacz [instrukcję operatora i odzyskiwania](https://github.com/vstorm-co/agenticos/tree/main/deploy/updater).
 
+Po instalacji helpera ustaw `UPDATE_STATE_DIR=/run/agenticos-updater` w
+`backend/.env`: `make prod` i `scripts/deploy.sh` zachowają wtedy nakładkę przy
+każdym wdrożeniu, więc wdrożenie z pipeline'u nie odłączy panelu. Przestrzeń,
+którą [aplikacja desktopowa](desktop.md) uruchamia na komputerze, aktualizuje się
+z menu aplikacji (**Update local workspace…**), a panel mówi o tym zamiast
+proponować helper serwerowy.
+
 Przygotowanie sprawdza konfigurację i miejsce na dysku, pobiera obrazy wydania,
 przypina ich skróty i wykonuje wstępny backup bez restartu aplikacji. Aktualizuj od
 razu albo zaplanuj termin w ciągu siedmiu dni. Helper zatrzymuje przyjmowanie pracy,
@@ -1659,3 +1749,47 @@ nie ma automatycznego cofania bazy. Backupy pozostają na hoście do ręcznego u
 i nie zastępują kopii poza serwerem. Najpierw przetestuj odzyskiwanie na środowisku
 jednorazowym. Wiele hostów, własne nakładki Compose i zewnętrzny magazyn plików
 obsługuj pipeline’em: `UPDATE_PIPELINE_URL` pokazuje link HTTPS bez uruchamiania wdrożenia.
+
+## Konta subskrypcyjne { #subscription-accounts }
+
+Usługa `subscription-gateway` obsługuje własne logowania osób do subskrypcji
+([Konta subskrypcyjne](models.md#subscription-accounts)). Używa obrazu backendu
+z poleceniem `python -m app.subscription_gateway`, nie publikuje portu i trzyma
+logowania w wolumenie `subscription_accounts`.
+
+| Zmienna | Czyta ją | Znaczenie |
+|---|---|---|
+| `SUBSCRIPTION_GATEWAY_URL` | API, worker | Adres bramy, w compose `http://subscription-gateway:8400`. Brak wartości wyłącza konta subskrypcyjne. |
+| `SUBSCRIPTION_GATEWAY_TOKEN` | API, worker, brama | Wspólny token, co najmniej 32 znaki. Brama odrzuca bez niego każde żądanie, a API nie wystartuje z adresem, ale bez takiego tokenu. |
+| `SUBSCRIPTION_GATEWAY_IDLE_SECONDS` | brama | Jak długo proces osoby może być bezczynny, zanim się zatrzyma. Domyślnie 600. |
+| `SUBSCRIPTION_GATEWAY_MAX_PROCESSES` | brama | Ile procesów osób może działać naraz. Domyślnie 64; powyżej tej liczby zatrzymuje się najdawniej używany bezczynny proces. |
+
+Token powstaje sam. `make dev` i `scripts/deploy.sh` przy pierwszym uruchomieniu
+zapisują losowy `SUBSCRIPTION_GATEWAY_TOKEN` w `backend/.env` i potem go
+zachowują; `make dev` przekazuje go do `docker-compose.yml`. Aby wybrać własny,
+wpisz go tam wcześniej (`openssl rand -hex 32`).
+
+W `docker-compose-prod.yml` i `docker-compose-dev.yml` usługa jest w profilu
+`subscriptions`. `scripts/deploy.sh` i aktualizator hosta włączają ten profil i
+ustawiają `SUBSCRIPTION_GATEWAY_URL`, gdy `backend/.env` zawiera token, więc
+serwer domyślnie uruchamia bramę. Aby ją wyłączyć, zostaw w `backend/.env` pustą
+linię: `SUBSCRIPTION_GATEWAY_TOKEN=`.
+
+`docker-compose.yml` uruchomiony samodzielnie, bez klonu repozytorium, używa
+stałego lokalnego tokenu. Dla każdego takiego wdrożenia, do którego dostęp mają
+inni, ustaw własny `SUBSCRIPTION_GATEWAY_TOKEN` w `.env`.
+
+## GitHub Copilot OAuth { #github-copilot-oauth }
+
+Ustaw `GITHUB_COPILOT_OAUTH_CLIENT_ID` (domyślnie puste) na identyfikator własnej aplikacji OAuth wdrożenia i włącz w niej device flow. Bez niego osobiste logowanie Copilot jest odrzucane. To ustawienie jest odrębne od GitHub Models i poświadczeń konektora GitHub. Autoryzacja GitHub nie ustala uprawnień Copilot; musi przejść także sprawdzenie modeli czatu dla konta. Wygasające zgody GitHub App i własne bramy Enterprise nie są obsługiwane. Zobacz [konta Copilot](models.md#github-copilot-accounts).
+
+## Środowiska prywatnego czatu { #conversation-environment-limits }
+
+| Ustawienie | Domyślnie | Znaczenie |
+| --- | --- | --- |
+| `CONVERSATION_ENVIRONMENT_MAX_IDLE_SECONDS` | `900` | Limit retencji bezczynności Browser use i Computer use: 60–86400 sekund. Panel pokazuje mniejszą wartość z tego limitu i `session_idle_seconds` capability. |
+| `CONVERSATION_ENVIRONMENTS_PER_USER` | `4` | Liczba środowisk członka organizacji: 1–100. Znane zdalne zasoby czekające na usunięcie liczą się aż do skutecznego sprzątania. |
+
+Bindingi wybierają `session_lifetime` (`run` lub `conversation`). Istniejące bindingi bez nowych pól zachowują czas życia run; nowe bindingi konsoli jawnie wybierają rozmowę i 900 sekund. Ręcznie otwarte środowisko run kończy się po runie, który faktycznie go użył. Zwiększając limit bezczynności, uwzględnij koszt zasobu u dostawcy. Otwarcie i oglądanie środowiska nie wymaga wywołania modelu.
+
+Worker musi działać dla provisioningu, kontroli wygasania i trwałego sprzątania. Stale podłączony właściciel przeglądarki w API/workerze egzekwuje politykę ruchu wychodzącego; utrata właściciela celowo usuwa izolowany kontekst. Restart może zatem zakończyć przeglądarkę przed upływem bezczynności, zamiast odtwarzać sesję bez ochrony lub kopiować jej stan. Zobacz [czas życia przeglądarki i pulpitu](sandbox.pl.md#conversation-environments).

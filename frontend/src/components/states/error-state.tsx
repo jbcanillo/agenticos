@@ -1,4 +1,5 @@
-import { AlertCircle } from "lucide-react";
+import { CircleAlert } from "lucide-react";
+import type { ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -10,9 +11,17 @@ interface ErrorStateProps {
   cta?: { label: string; onClick: () => void };
   secondaryCta?: { label: string; onClick: () => void };
   className?: string;
+  illustration?: ReactNode;
 }
 
-export function ErrorState({ title, description, cta, secondaryCta, className }: ErrorStateProps) {
+export function ErrorState({
+  title,
+  description,
+  cta,
+  secondaryCta,
+  className,
+  illustration,
+}: ErrorStateProps) {
   const t = useTranslations("ui");
   return (
     <div
@@ -22,9 +31,11 @@ export function ErrorState({ title, description, cta, secondaryCta, className }:
         className,
       )}
     >
-      <div className="bg-destructive/10 text-destructive mb-4 flex h-11 w-11 items-center justify-center rounded-full">
-        <AlertCircle className="h-5 w-5" aria-hidden />
-      </div>
+      {illustration ?? (
+        <div className="bg-destructive/10 text-destructive mb-4 flex h-10 w-11 items-center justify-center rounded-full">
+          <CircleAlert className="h-5 w-5" aria-hidden />
+        </div>
+      )}
       <h3 className="text-foreground text-base font-semibold">
         {title ?? t("somethingWentWrong")}
       </h3>
@@ -34,12 +45,12 @@ export function ErrorState({ title, description, cta, secondaryCta, className }:
       {(cta || secondaryCta) && (
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
           {cta && (
-            <Button variant="outline" type="button" onClick={cta.onClick}>
+            <Button size="sm" variant="outline" type="button" onClick={cta.onClick}>
               {cta.label}
             </Button>
           )}
           {secondaryCta && (
-            <Button variant="default" type="button" onClick={secondaryCta.onClick}>
+            <Button size="sm" variant="default" type="button" onClick={secondaryCta.onClick}>
               {secondaryCta.label}
             </Button>
           )}

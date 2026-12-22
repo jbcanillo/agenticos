@@ -41,16 +41,19 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
+from pydantic import JsonValue
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     func,
     select,
     text,
@@ -69,9 +72,7 @@ MIN_INTERVAL_SECONDS = 60
 
 # The event sources read from a connected account rather than posted to: no
 # inbound door, so no per-trigger secret (`ck_trigger_shape`).
-_POLLED = (
-    "'gmail', 'google_calendar', 'google_drive', 'microsoft_files', 'outlook', 'outlook_calendar'"
-)
+_POLLED = "'gmail', 'google_calendar', 'google_drive', 'microsoft_files', 'outlook', 'outlook_calendar', 'slack', 'teams', 'google_sheets', 'imap_mail', 'odoo'"
 
 
 class TriggerDeliveryStatus(enum.StrEnum):
@@ -80,6 +81,7 @@ class TriggerDeliveryStatus(enum.StrEnum):
     RUN_LOG = "run_log"
     NO_ANSWER = "no_answer"
     NOT_COMPLETED = "not_completed"
+    PENDING = "pending"
 
 
 class TriggerType(enum.StrEnum):
@@ -168,6 +170,11 @@ class EventSource(enum.StrEnum):
 
     GITHUB = "github"
     GMAIL = "gmail"
+    SLACK = "slack"
+    TEAMS = "teams"
+    GOOGLE_SHEETS = "google_sheets"
+    IMAP_MAIL = "imap_mail"
+    ODOO = "odoo"
     GOOGLE_CALENDAR = "google_calendar"
     GOOGLE_DRIVE = "google_drive"
     HUBSPOT = "hubspot"
@@ -183,6 +190,10 @@ class AgentTrigger(Base, TimestampMixin):
     """One schedule that fires one agent."""
 
     __tablename__ = "agent_triggers"
+
+    monetary_terms: Mapped[dict[str, JsonValue]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'")
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -244,6 +255,8 @@ class AgentTrigger(Base, TimestampMixin):
     # sandbox. Only with `runs_as_creator` - a fire nobody is behind reaches
     # nobody's computer - and cleared with it.
     local_target: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    # The routine's access review (`RoutineSourcePolicy`): the sources it may reach
+    # and a setting for each of its agent's tools (`docs/design/routine-access.md`).
     approved_sources: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
 
     @property
@@ -252,13 +265,19 @@ class AgentTrigger(Base, TimestampMixin):
         return (self.approved_sources or {}).get("pending_review") is True
 
     @property
+    def access_mode(self) -> str | None:
+        """How the access review treats the agent's changes; null before it is set up."""
+        mode = (self.approved_sources or {}).get("mode")
+        return None if self.setup_required or not isinstance(mode, str) else mode
+
+    @property
     def setup_issues(self) -> list[str]:
         """Safe source labels from initial setup, not provider error bodies."""
         value = (self.approved_sources or {}).get("unavailable_sources", [])
         return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
-    action_consents: Mapped[list[dict[str, object]]] = mapped_column(
-        JSONB, nullable=False, default=list, server_default="[]"
+    chat_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="shared", server_default="shared"
     )
 
     # A human label for this trigger, shown where it is listed away from a form.
@@ -332,6 +351,10 @@ class AgentTrigger(Base, TimestampMixin):
     )
 
     prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    event_prompt_template: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    source_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
 
     # When a *schedule* is next due. The heartbeat's claim query is
     # `is_active AND created_by_user_id IS NOT NULL AND next_fire_at <= now()`,
@@ -427,7 +450,7 @@ class AgentTrigger(Base, TimestampMixin):
     # "Paused - budget" and starts again on the first of the next month, with nothing to
     # resume by hand. Null is no limit of its own; the agent's and the organization's
     # limits apply either way, and this only ever narrows.
-    monthly_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
+    monthly_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(38, 6), nullable=True)
     # When a schedule stops by itself - "keep an eye on this until Friday". Null runs
     # until somebody stops it. The first fire due after this instant pauses it instead.
     ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -451,6 +474,7 @@ class AgentTrigger(Base, TimestampMixin):
         PG_UUID(as_uuid=True),
         ForeignKey("mcp_connections.id", ondelete="SET NULL"),
         nullable=True,
+        index=True,
     )
     delivery_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
     provider_webhook_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -464,6 +488,13 @@ class AgentTrigger(Base, TimestampMixin):
     # schema from the models, so a constraint stated only in the migration would
     # be absent from exactly the tests written to prove it rejects a row.
     __table_args__ = (
+        UniqueConstraint("id", "organization_id", name="uq_agent_trigger_tenant"),
+        ForeignKeyConstraint(
+            ["source_id", "organization_id"],
+            ["event_sources.id", "event_sources.organization_id"],
+            name="fk_agent_trigger_source_tenant",
+            ondelete="RESTRICT",
+        ),
         CheckConstraint("result_mode IN ('report', 'inbox')", name="ck_trigger_result_mode"),
         CheckConstraint(
             "max_failures IS NULL OR max_failures BETWEEN 1 AND 20", name="ck_routine_max_failures"
@@ -478,7 +509,8 @@ class AgentTrigger(Base, TimestampMixin):
             ),
         ),
         CheckConstraint(
-            "last_delivery_status IN ('delivered', 'unavailable', 'run_log', 'no_answer', 'not_completed')",
+            "last_delivery_status IN ('delivered', 'unavailable', 'run_log', 'no_answer', "
+            "'not_completed', 'pending')",
             name="ck_trigger_delivery_status",
         ),
         CheckConstraint(
@@ -490,14 +522,19 @@ class AgentTrigger(Base, TimestampMixin):
         CheckConstraint(
             "monthly_budget_usd IS NULL OR monthly_budget_usd > 0", name="ck_trigger_budget"
         ),
+        CheckConstraint("chat_mode IN ('per_run', 'shared')", name="ck_trigger_chat_mode"),
         CheckConstraint(
             "answer_to IN ('run_log', 'primary', 'conversation')", name="ck_trigger_answer_to"
         ),
         CheckConstraint(
             "event_source IS NULL OR event_source IN "
             "('github', 'gmail', 'google_calendar', 'google_drive', 'hubspot', "
-            "'linear', 'microsoft_files', 'outlook', 'outlook_calendar', 'webhook', 'zendesk')",
+            "'linear', 'microsoft_files', 'outlook', 'outlook_calendar', 'webhook', 'zendesk', 'slack', 'teams', 'google_sheets', 'imap_mail', 'odoo')",
             name="ck_trigger_event_source",
+        ),
+        CheckConstraint(
+            "NOT event_prompt_template OR trigger_type = 'event'",
+            name="ck_trigger_event_prompt_template",
         ),
         # The discriminator across both concepts, in one constraint so a row can
         # never be a half-schedule-half-event. A schedule carries a next fire, one
@@ -515,16 +552,18 @@ class AgentTrigger(Base, TimestampMixin):
         # webhook URL for a door that refuses it (#1068).
         CheckConstraint(
             "(trigger_type = 'schedule' AND (next_fire_at IS NOT NULL OR one_shot) "
-            "AND event_source IS NULL "
+            "AND event_source IS NULL AND source_id IS NULL "
             "AND ((schedule_kind = 'interval' AND interval_seconds IS NOT NULL "
             "AND cron_expression IS NULL) "
             "OR (schedule_kind = 'cron' AND cron_expression IS NOT NULL "
             "AND interval_seconds IS NULL))) "
             "OR (trigger_type = 'event' AND event_source IS NOT NULL "
-            f"AND ((event_source IN ({_POLLED}) AND event_secret_encrypted IS NULL "
+            f"AND ((source_id IS NULL AND event_source IN ({_POLLED}) AND event_secret_encrypted IS NULL "
             "AND secret_key_version IS NULL) "
-            f"OR (event_source NOT IN ({_POLLED}) AND event_secret_encrypted IS NOT NULL "
-            "AND secret_key_version IS NOT NULL)) "
+            f"OR (source_id IS NULL AND event_source NOT IN ({_POLLED}) AND event_secret_encrypted IS NOT NULL "
+            "AND secret_key_version IS NOT NULL) "
+            "OR (source_id IS NOT NULL AND event_source IN ('webhook', 'github', 'linear', 'hubspot', 'zendesk') "
+            "AND event_secret_encrypted IS NULL AND secret_key_version IS NULL)) "
             "AND next_fire_at IS NULL AND interval_seconds IS NULL "
             "AND cron_expression IS NULL)",
             name="ck_trigger_shape",

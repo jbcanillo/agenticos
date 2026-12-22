@@ -26,15 +26,20 @@ from uuid import uuid4
 import anyio
 import httpx
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import SecretStr, ValidationError
-from pydantic_ai import BinaryContent
+from pydantic_ai import Agent, BinaryContent
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 
 from app.agents.audience import RunAudience
-from app.agents.browser_events import BrowserCommand, BrowserEvent, BrowserKey
+from app.agents.browser_events import BrowserCommand, BrowserEvent, BrowserKey, OwnedEnvironmentView
 from app.agents.browser_sign_ins import SignIn
 from app.agents.capabilities import CapabilityBinding, CapabilityBuildContext, get
 from app.agents.capabilities.background_tools import BACKGROUND
@@ -44,6 +49,7 @@ from app.agents.capabilities.browser_use import (
     WebBrowserConfig,
     _endpoint,
     _loop,
+    _sessions,
     validate_cdp_url,
 )
 from app.agents.capabilities.browser_use import _route as _route_module
@@ -510,9 +516,9 @@ class TestWhichBrowsersTheOperatorAllows:
         with pytest.raises(UrlRefusedError, match="http, https, ws or wss"):
             validate_cdp_url(WebBrowserConfig(cdp_url=url))
 
-    def test_no_endpoint_at_all_is_refused_in_words(self):
-        with pytest.raises(UrlRefusedError, match="needs a cdp_url"):
-            validate_cdp_url(WebBrowserConfig())
+    def test_an_absent_builtin_endpoint_is_reported_at_tool_time(self, monkeypatch):
+        monkeypatch.setattr(settings, "BROWSER_SIGN_IN_CDP_URL", "")
+        validate_cdp_url(WebBrowserConfig())
 
     def test_an_empty_allowlist_refuses_browser_automation_outright(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1279,7 +1285,7 @@ class TestOnlyTheHolderDrives:
             kept.append(command)
             return None
 
-        monkeypatch.setattr(_loop, "_person_input", person_input)
+        monkeypatch.setattr(_loop, "person_input", person_input)
         own_click = BrowserCommand(type="click", x=2, y=2, by_user_id="u-ada")
         control = _Control(
             BrowserCommand(type="click", x=1, y=1, by_user_id="u-bob"),
@@ -1876,6 +1882,38 @@ class TestABrowseActingAsThePerson:
         assert opener.opened[0]["sign_ins"] == []
         assert published["meta"][2].remembers is False
         assert published["meta"][2].personal is False
+
+    @pytest.mark.security
+    async def test_the_browser_keeps_no_tab_across_turns(
+        self, published: dict[str, Any], kept: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ):
+        """A run that is its agent has no member to key a kept tab on: each browse starts
+        fresh and signed out, nothing is saved for the next turn and nothing is restored."""
+
+        async def no_load(*_args: Any) -> None:
+            raise AssertionError("a tab was looked up for a run with no member")
+
+        monkeypatch.setattr(_sessions, "load", no_load)
+        deps = AgentDeps(
+            organization_id=self.ORG,
+            user_id=None,
+            acts_as_agent=True,
+            agent_id=uuid4(),
+            conversation_id=uuid4(),
+            run_id=uuid4(),
+            audience=RunAudience(),
+        )
+        first, second = _Opener(), _Opener()
+
+        for opener in (first, second):
+            answer = await _call_as(deps, opener)
+            assert answer.startswith("Finished: find the price")
+
+        for opener in (first, second):
+            assert opener.opened[0]["sign_ins"] == []
+            assert "conversation_scope" not in opener.opened[0]
+        assert "loaded_for" not in kept
+        assert published["meta"][2].remembers is False
 
     @pytest.mark.security
     async def test_a_hosted_browser_is_never_handed_a_kept_sign_in(
@@ -2571,6 +2609,60 @@ class TestAFasterModelForEachStep:
         assert (field["x-widget"], field["x-advanced"]) == ("model-profile", True)
 
 
+class TestABrowseStepIsTracedTheWayItsRunIs:
+    """The step agent is an `Agent` of its own. Global instrumentation is on in a
+    deployment, content included, so the step takes the host's policy or leaks."""
+
+    @staticmethod
+    def _exporter() -> tuple[InMemorySpanExporter, TracerProvider]:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        return exporter, provider
+
+    @pytest.mark.security
+    @pytest.mark.parametrize("include_content", [False, True], ids=["content-none", "content-on"])
+    async def test_a_browse_step_goes_to_the_agents_project_under_its_content_mode(
+        self, include_content: bool
+    ):
+        global_spans, global_provider = self._exporter()
+        host_spans, host_provider = self._exporter()
+        host = Agent(TestModel())
+        host.instrument = InstrumentationSettings(
+            tracer_provider=host_provider, include_content=include_content
+        )
+        page = _FakePage(_snapshot(_element(0), text="PRIVATE-PAGE-TEXT"))
+        toolset = build_toolset(
+            cdp_url="http://browser:9222",
+            page_policy=PagePolicy(allowed_domains=None, candidate_cap=60, preview_width=1024),
+            loop_policy=_policy(),
+            page_factory=_Opener(page),
+        )
+        ctx = RunContext(
+            deps=AgentDeps(),
+            model=_browsing_model(DONE_ARGS),
+            usage=RunUsage(),
+            tool_call_id="call-42",
+            agent=host,
+        )
+        before = Agent._instrument_default
+        Agent.instrument_all(InstrumentationSettings(tracer_provider=global_provider))
+        try:
+            tools = await toolset.get_tools(ctx)
+            args = {"task": "find the PRIVATE-GOAL", "start_url": "https://example.test/"}
+            await toolset.call_tool("browse_web", args, ctx, tools["browse_web"])
+        finally:
+            Agent.instrument_all(before)
+
+        recorded = json.dumps(
+            [dict(span.attributes or {}) for span in host_spans.get_finished_spans()], default=str
+        )
+        assert global_spans.get_finished_spans() == ()
+        assert host_spans.get_finished_spans()
+        assert ("PRIVATE-GOAL" in recorded) is include_content
+        assert ("PRIVATE-PAGE-TEXT" in recorded) is include_content
+
+
 class TestAPlanIsWhatThePageShowed:
     """`_plans`: what a finished browse keeps, and when a later page still fits it."""
 
@@ -3218,3 +3310,41 @@ def test_regular_pages_are_not_load_error_pages(url):
 def test_chromium_network_errors_do_not_claim_the_domain_was_refused():
     with pytest.raises(_endpoint.EndpointError, match="could not load"):
         _endpoint.check_navigation("chrome-error://chromewebdata/")
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_managed_builtin_endpoint_is_optional_advanced_configuration(monkeypatch, managed):
+    monkeypatch.setattr(settings, "BROWSER_SANDBOX_ENABLED", managed)
+    schema = WebBrowserConfig.model_json_schema()["properties"]["cdp_url"]
+    assert schema.get("x-managed-browser", False) is managed
+    assert schema.get("x-advanced", False) is managed
+    assert schema["default"] == ""
+    assert schema["x-visible-when"]["equals"] == ["built_in", "proxy"]
+
+
+@pytest.mark.parametrize("direct", [True, False])
+async def test_owned_pointer_telemetry_reaches_adapter_from_both_browser_driving_modes(direct):
+    class OwnedPage(_FakePage, OwnedEnvironmentView):
+        def __init__(self) -> None:
+            _FakePage.__init__(self, _snapshot(_element(0)))
+            OwnedEnvironmentView.__init__(self, uuid4())
+            self.observed: list[BrowserEvent] = []
+
+        async def observe(self, event: BrowserEvent) -> None:
+            self.observed.append(event)
+
+    page = OwnedPage()
+    frames = _Frames()
+    if direct:
+        toolset = _toolset(_Opener(page), preview=True)
+        await _direct(toolset, "browser_open", {"url": "https://x.test/"}, sink=frames)
+        await _direct(toolset, "browser_click", {"element": 0}, sink=frames)
+        await toolset.close()
+    else:
+        await _watched(page, _decider(CLICK0, DONE), None, frames, preview=True)
+    pointer = next(event for event in page.observed if event.kind == "browser_pointer")
+    assert (pointer.x, pointer.y) == (0.25, 0.5)
+    assert any(event.kind == "browser_finished" for event in page.observed)
+    assert all(
+        event.environment_id == page.environment_id for event in frames.of("browser_pointer")
+    )

@@ -1,18 +1,16 @@
 "use client";
 
+import { ProjectFilter } from "@/components/projects/project-filter";
+
 import { CatalogLoading } from "@/components/states/catalog-loading";
 
-import { useWorkspaceFullscreen } from "@/hooks/use-workspace-fullscreen";
-import { WorkspaceFullscreenButton } from "@/components/ui/workspace-fullscreen-button";
 import { useMemo, useState } from "react";
 import { ListFilters } from "@/components/ui/list-filters";
-import { useRouter } from "next/navigation";
-import Link from "next/link";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 import { ArrowDownWideNarrow, Activity, Library, Plus, Upload } from "lucide-react";
 import { WorkflowIcon as Workflow } from "@/components/icons/product-icons";
 import { useTranslations } from "next-intl";
 
-import { ErrorState } from "@/components/states";
 import { PageHeader } from "@/components/dashboard/page-header";
 import {
   Button,
@@ -28,13 +26,15 @@ import {
   useListControls,
 } from "@/components/ui";
 import { WorkflowCard } from "@/components/workflows/workflow-card";
-import { ImportWorkflowDialog } from "@/components/workflows/import-dialog";
+import { WorkflowImportEntryDialog } from "@/components/workflows/bundle-import-dialog";
 import { WorkflowTemplateDialog } from "@/components/workflows/workflow-template-dialog";
 import { WorkflowCreateDialog } from "@/components/workflows/workflow-create-dialog";
 import type { WorkflowCreateChoice } from "@/components/workflows/workflow-create-dialog";
-import { useNodeCatalog, usePermissions, useWorkflowActions, useWorkflows } from "@/hooks";
+import { usePermissions, useWorkflowActions, useWorkflows } from "@/hooks";
 import { useUrlState } from "@/hooks/use-url-state";
+import { StatusDot } from "@/components/agents/status-badge";
 import { ROUTES } from "@/lib/constants";
+import { cn } from "@/lib/utils";
 import { Perm } from "@/types/permissions";
 import type { WorkflowRead, WorkflowStatus } from "@/lib/workflows/types";
 
@@ -43,6 +43,11 @@ type Sort = "edited" | "name" | "created";
 
 const FILTERS: readonly Filter[] = ["all", "draft", "published", "archived"];
 const SORTS: readonly Sort[] = ["edited", "name", "created"];
+const FILTER_DOT: Record<Exclude<Filter, "all">, string> = {
+  published: "bg-success",
+  draft: "bg-warning",
+  archived: "bg-muted-foreground/50",
+};
 const ALL_TAGS = "__all__";
 
 function parseFilter(value: string | null): Filter {
@@ -69,20 +74,15 @@ function compare(sort: Sort): (a: WorkflowRead, b: WorkflowRead) => number {
  * seed a new workflow's draft and route straight into the editor.
  */
 export default function WorkflowsPage() {
-  const {
-    ref: galleryRef,
-    expanded: galleryFullscreen,
-    toggle: toggleGalleryFullscreen,
-  } = useWorkspaceFullscreen();
   const t = useTranslations("pages.workflows");
   const router = useRouter();
-  const tc = useTranslations("common");
   const { can, isLoading: permissionsLoading } = usePermissions();
   const canCreate = can(Perm.workflowsCreate);
+  const [projectId, setProjectId] = useUrlState("project");
   // Gate the list query so a caller without workflows:view never hits the network
   // for a list a refusal would answer — not fetched, not a 403 in the log (#1787 F3).
-  const { nodes: catalog } = useNodeCatalog();
   const { workflows, isLoading, error, refetch, create, duplicate } = useWorkflows({
+    projectId,
     enabled: can(Perm.workflowsView),
   });
 
@@ -127,13 +127,15 @@ export default function WorkflowsPage() {
       (workflow.description ?? "").toLowerCase().includes(needle) ||
       workflow.tags.some((tag) => tag.includes(needle)),
   });
-  const filtersActive = filter !== "all" || tagParam !== null || (queryParam ?? "") !== "";
+  const filtersActive =
+    projectId !== null || filter !== "all" || tagParam !== null || (queryParam ?? "") !== "";
 
   const onFilter = (value: Filter) => {
     setFilterParam(value === "all" ? null : value);
     list.setPage(0);
   };
   const clearFilters = () => {
+    setProjectId(null);
     setFilterParam(null);
     setTagParam(null);
     setQueryParam(null);
@@ -155,9 +157,13 @@ export default function WorkflowsPage() {
     );
 
   const statusControls = (
-    <div data-tour="workflows-list" className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+    <div
+      data-phone-search
+      data-tour="workflows-list"
+      className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
+    >
       <SearchInput
-        className="min-w-0 flex-1 sm:flex-none"
+        className="min-w-0 flex-1 md:flex-none max-md:[&_input]:h-11"
         value={queryParam ?? ""}
         onChange={(next) => {
           setQueryParam(next === "" ? null : next);
@@ -167,6 +173,11 @@ export default function WorkflowsPage() {
       />
       <ListFilters
         compact
+        mobilePopover
+        desktopInline={{
+          controls: <ProjectFilter value={projectId} onChange={setProjectId} fullLabel />,
+          active: Number(projectId !== null),
+        }}
         active={Number(filter !== "all") + Number(tagParam !== null) + Number(sort !== "edited")}
       >
         <Select value={filter} onValueChange={(value) => onFilter(value as Filter)}>
@@ -176,7 +187,15 @@ export default function WorkflowsPage() {
           <SelectContent>
             {FILTERS.map((value) => (
               <SelectItem key={value} value={value}>
-                {t(`filter.${value}`)}
+                {value === "all" ? (
+                  t(`filter.${value}`)
+                ) : (
+                  // The colours of the cards' rings: the filter is their legend.
+                  <span className="inline-flex items-center gap-2">
+                    <StatusDot className={cn("size-2", FILTER_DOT[value])} />
+                    {t(`filter.${value}`)}
+                  </span>
+                )}
               </SelectItem>
             ))}
           </SelectContent>
@@ -231,35 +250,28 @@ export default function WorkflowsPage() {
       <PageHeader
         title={t("title")}
         description={t("description")}
-        secondaryActions={
-          <>
-            <Button variant="outline" asChild>
-              <Link href={ROUTES.WORKFLOW_ALL_RUNS}>
-                <Activity className="h-4 w-4" />
-                {t("allRuns")}
-              </Link>
-            </Button>
-            {canCreate && (
-              <Button variant="outline" onClick={() => setImportOpen(true)}>
-                <Upload className="h-4 w-4" />
-                {t("importWorkflow")}
-              </Button>
-            )}
-            {canCreate && (
-              <Button
-                variant="outline"
-                onClick={() => setTemplatesOpen(true)}
-                disabled={create.isPending}
-              >
-                <Library className="size-4" />
-                {t("templateLibrary")}
-              </Button>
-            )}
-          </>
-        }
+        // One action in the header; the rest wait behind the page menu, and the
+        // empty list offers a template beside a blank workflow itself.
+        menu={[
+          canCreate && {
+            kind: "item",
+            label: t("templateLibrary"),
+            icon: Library,
+            onSelect: () => setTemplatesOpen(true),
+            disabled: create.isPending,
+          },
+          canCreate && {
+            kind: "item",
+            label: t("importWorkflow"),
+            icon: Upload,
+            onSelect: () => setImportOpen(true),
+          },
+          { kind: "link", label: t("allRuns"), icon: Activity, href: ROUTES.WORKFLOW_ALL_RUNS },
+        ]}
         actions={
           canCreate && (
             <Button
+              data-phone-create
               onClick={() => {
                 setInitial(undefined);
                 setCreateOpen(true);
@@ -268,23 +280,15 @@ export default function WorkflowsPage() {
               data-tour="workflows-new"
             >
               <Plus className="h-4 w-4" />
-              {t("newWorkflow")}
+              <span className="max-md:sr-only">{t("newWorkflow")}</span>
             </Button>
           )
         }
       />
 
       <ListCard
-        ref={galleryRef}
         fill
-        role={galleryFullscreen ? "dialog" : undefined}
-        aria-modal={galleryFullscreen || undefined}
         aria-label={t("catalog")}
-        className={
-          galleryFullscreen
-            ? "bg-background fixed inset-0 z-40 overflow-y-auto rounded-none p-4 sm:p-6"
-            : undefined
-        }
         namedByPage
         layout="grid"
         title={t("catalog")}
@@ -295,20 +299,12 @@ export default function WorkflowsPage() {
               ? t("shownCount", { count: list.total })
               : t("shownOfTotal", { visible: list.matched, total: list.total })
         }
-        controls={
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {statusControls}
-            <WorkspaceFullscreenButton
-              expanded={galleryFullscreen}
-              onToggle={toggleGalleryFullscreen}
-            />
-          </div>
-        }
+        controls={<div className="flex min-w-0 flex-wrap items-center gap-2">{statusControls}</div>}
       >
         {loading ? (
           <CatalogLoading kind="resource" />
         ) : error && workflows.length === 0 ? (
-          <ErrorState cta={{ label: tc("retry"), onClick: () => void refetch() }} />
+          <ListCardEmpty error={error} onRetry={() => void refetch()} />
         ) : list.matched === 0 ? (
           <ListCardEmpty
             onClearFilters={filtersActive ? clearFilters : undefined}
@@ -321,30 +317,44 @@ export default function WorkflowsPage() {
                   ? t("createFirst")
                   : t("nobodyHasShared")
             }
+            alternative={
+              canCreate
+                ? {
+                    label: (
+                      <>
+                        <Library className="size-4" aria-hidden />
+                        {t("startFromTemplate")}
+                      </>
+                    ),
+                    onClick: () => setTemplatesOpen(true),
+                  }
+                : undefined
+            }
             cta={
-              filtersActive
-                ? { label: t("clearFilter"), onClick: clearFilters }
-                : canCreate
-                  ? {
-                      label: t("newWorkflow"),
-                      onClick: () => {
-                        setInitial(undefined);
-                        setCreateOpen(true);
-                      },
-                    }
-                  : undefined
+              canCreate
+                ? {
+                    repeatsPageCreate: true,
+                    label: (
+                      <>
+                        <Plus className="size-4" aria-hidden />
+                        {t("newWorkflow")}
+                      </>
+                    ),
+                    onClick: () => {
+                      setInitial(undefined);
+                      setCreateOpen(true);
+                    },
+                  }
+                : undefined
             }
           />
         ) : (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <div className="phone-catalog grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
               {list.visible.map((workflow) => (
                 <WorkflowCard
                   key={workflow.id}
                   workflow={workflow}
-                  startsFrom={
-                    catalog.find((entry) => entry.id === workflow.entry_node)?.name ?? null
-                  }
                   canCreate={canCreate}
                   canEdit={canEdit}
                   busy={duplicate.isPending && duplicate.variables?.sourceId === workflow.id}
@@ -369,7 +379,7 @@ export default function WorkflowsPage() {
         )}
       </ListCard>
 
-      <ImportWorkflowDialog open={importOpen} onOpenChange={setImportOpen} />
+      <WorkflowImportEntryDialog open={importOpen} onOpenChange={setImportOpen} />
       <WorkflowTemplateDialog
         open={templatesOpen}
         onOpenChange={setTemplatesOpen}

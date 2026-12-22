@@ -1,4 +1,4 @@
-<!-- source_sha: 471d6c338ae3 -->
+<!-- source_sha: 81a61c63230a -->
 
 # Bezpieczeństwo
 
@@ -10,7 +10,7 @@
 
 ## Zgłaszanie podatności
 
-E-mail: **kacper.wlodarczyk@vstorm.co** (albo załóż prywatne security advisory w repozytorium). Dołącz:
+Zgłaszaj podatności przez [prywatne security advisory](https://github.com/vstorm-co/agenticos/security/advisories/new). Nie publikuj szczegółów exploita w publicznym issue. Dołącz:
 
 - Wersję / commit, którego to dotyczy
 - Kroki do odtworzenia
@@ -41,7 +41,9 @@ obrazy, i ich licencje — [Licencje](docs/licenses.pl.md).
 - [ ] Przejrzyj limity zapytań na każdej publicznej powierzchni — limit
       wiadomości na odwiedzającego w widgecie embed oraz `rate_limit_rpm` na
       nadawcę w każdym bocie kanału. Własne route'y konsoli nie są mierzone, z wyjątkiem
-      zapisów do Virtual Tables, które liczą się do `RATE_LIMIT_TABLE_WRITES_PER_MINUTE`.
+      zapisów do Virtual Tables, które liczą się do `RATE_LIMIT_TABLE_WRITES_PER_MINUTE`,
+      oraz komentarzy do rekordów i twierdzeń oraz notatek w pamięci, ograniczonych do
+      20 i 30 na minutę na członka.
 - [ ] Przejrzyj limity Virtual Tables (`TABLES_MAX_PER_ORGANIZATION`,
       `TABLES_MAX_RECORDS_PER_TABLE`, `TABLES_MAX_RECORD_BYTES`) oraz retencję ich
       receipts, outboxa i history (`TABLES_RECEIPT_TTL_HOURS`,
@@ -58,6 +60,6 @@ obrazy, i ich licencje — [Licencje](docs/licenses.pl.md).
 
 ## Znane ograniczenia
 
-- **Brak 2FA / MFA** od ręki.
-- **Brak SAML / OIDC** poza Google OAuth. Enterprise SSO wymaga własnej integracji z IdP.
+- **MFA:** logowanie lokalnym hasłem nie ma wbudowanego drugiego składnika. Przy SSO przez generic OIDC wymuś MFA u dostawcy tożsamości.
+- **SSO:** obsługujemy generic OIDC discovery (authorization code z PKCE), Google OAuth, LDAP i Kerberos. Brak natywnego SAML i SCIM; zobacz [Directory](docs/directory.pl.md).
 - **Brak automatycznego maskowania PII** w logach — uważaj, co logujesz.

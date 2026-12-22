@@ -12,6 +12,7 @@ import {
   openAgent,
   pageHeading,
   pageStatus,
+  permissionRow,
   SEEDED_AGENT_HANDLE,
   SEEDED_AGENT_NAME,
   SEEDED_KB_NAME,
@@ -53,7 +54,9 @@ const DASHBOARD_PAGES: {
     proof: (page) => agentCard(page, SEEDED_AGENT_HANDLE),
   },
   {
-    path: "/skills",
+    // The plain grid: arranged into sections, the seeded skill may sit behind
+    // its section's "show all", and the proof is that the listing loaded.
+    path: "/skills?arrange=none",
     heading: "Skills",
     proof: (page) => skillCard(page, SEEDED_SKILL_NAME),
   },
@@ -118,9 +121,12 @@ test.describe("Dashboard navigation", () => {
     await openAgent(page, SEEDED_AGENT_NAME);
 
     // The builder's title is the agent, and beside it its publish state — the one
-    // piece of context that decides what every tab below it is allowed to do.
+    // piece of context that decides what every tab below it is allowed to do. The
+    // state is the ring round the avatar: green, with the word for a screen reader.
     await expect(pageHeading(page)).toContainText(SEEDED_AGENT_NAME);
-    await expect(pageStatus(page)).toContainText("published");
+    const state = pageStatus(page);
+    await expect(state).toHaveAttribute("data-status-ring", "live");
+    await expect(state).toContainText("published");
     await expect(page.getByRole("tab", { name: "Build" })).toBeVisible();
   });
 
@@ -158,13 +164,24 @@ test.describe("Dashboard navigation", () => {
 
     // The matrix is served by the backend, so a row from the real catalog is
     // what separates "the table rendered" from "the table rendered empty".
-    await expect(page.getByRole("rowheader", { name: /^agents:edit/ })).toBeVisible();
+    const edit = permissionRow(page, "agents:edit");
+    await expect(edit.getByRole("rowheader")).toBeVisible();
+    await expect(edit.getByRole("rowheader")).toContainText("Agents · Edit");
     await expect(page.getByRole("columnheader", { name: "owner" })).toBeVisible();
+    // The console's select, not a native one: it shows the role it filters by
+    // and offers the others as options.
+    const roleFilter = page.getByRole("combobox", { name: "Filter by role", exact: true });
+    await expect(roleFilter).toHaveText("owner");
+    expect(await scopeInMatrix(page, "owner", "agents:edit")).toBe("all");
+    await roleFilter.click();
+    await page.getByRole("option", { name: "All roles", exact: true }).click();
+    await expect(roleFilter).toHaveText("All roles");
+    await expect(page.getByRole("columnheader", { name: "member", exact: true })).toBeVisible();
 
     // The scopes are the catalog's, not the component's: `member` may edit what
     // it owns and nothing wider. A table rendered from an empty response has the
     // headers and none of this.
-    await expect(page.getByRole("row", { name: /^agents:edit/ })).toContainText("own");
+    await expect(edit).toContainText("own");
     expect(await scopeInMatrix(page, "member", "agents:edit")).toBe("own");
     expect(await scopeInMatrix(page, "viewer", "agents:edit")).toBe("-");
   });

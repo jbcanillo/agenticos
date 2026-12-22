@@ -1,5 +1,5 @@
 ---
-source_sha: "0a32b884bf8a"
+source_sha: "115f2cce8a93"
 ---
 
 # Arquitectura { #architecture }
@@ -220,6 +220,8 @@ del worker `get_worker_db_context()`; los tres pasan por el mismo
 `async with` y arrancan ahí mismo su trabajo aplazado — lo cual no tiene nada que
 ver con una respuesta.
 
+Los contadores de intentos MFA usan `get_independent_db_context()` y una fila independiente vinculada a la cuenta. Su transacción, limitada a cinco segundos, confirma solo contadores de seguridad y auditoría de cambios de bloqueo antes de rechazar la verificación. Nunca confirma escrituras pendientes ni enviadas mediante flush por la petición. El bloqueo existente `NO KEY UPDATE` del usuario serializa el consumo del factor; una conexión NullPool independiente evita el bloqueo por falta de recursos cuando la petición ocupa la última conexión del pool de la aplicación. La cancelación o un fallo de escritura de seguridad rechaza la verificación y cierra la conexión propia.
+
 ### Los dos commits del camino de un run { #the-run-paths-two-commits }
 
 Un camino hace commit deliberadamente antes que «a la salida»: **el run de un
@@ -434,6 +436,25 @@ Dos entradas de ese dict son costuras hacia otros subsistemas y no datos sin má
 | --------------------------- | -------------------------------------------------------------------- | --------------------------------------------------------- |
 | `WORKSPACE_RESOURCE`        | el workspace abierto, que el run también recibe como `ctx.workspace` | `tool_output_limits` y un delegado que comparte `sandbox` |
 | `SUBAGENT_RUNTIME_RESOURCE` | el árbol de delegación resuelto                                      | la capability `subagents`                                 |
+
+Los montajes en vivo usan una segunda frontera de servicio deliberadamente limitada.
+El runner inyecta un puerto de selección de proyecto; las capabilities no leen la
+base directamente. El gateway del sistema de archivos comprueba membresía, grants,
+concesión y generación del workspace en cada RPC, con su propia transacción. Una
+credencial de binding identifica un workspace privado del agente; los directorios
+inmutables de concesión identifican acceso autorizado al proyecto por ejecución.
+Las concesiones caducan a los 90 segundos, se renuevan cada 30 y se revocan al
+terminar, pausar o cambiar la selección.
+
+El broker de confianza del SDK verifica la identidad del binding antes de abrir o
+ejecutar una sesión, mantiene el exportador en un puente privado y monta solo un
+volumen NFS con nombre dentro del contenedor existente. El proveedor del proyecto
+sigue siendo la autoridad sobre archivos. State ofrece verificación transaccional
+de creación exclusiva; el almacenamiento nativo requiere atributos extendidos
+duraderos y enlaces duros atómicos. Proveedores y scopes incompatibles rechazan la
+admisión. La época del exportador es inmutable para los handles montados: cambiarla
+detiene al agente retenido hasta una recuperación explícita, sin reemplazos vacíos
+ni repetición automática de comandos interrumpidos.
 
 La delegación es el caso más afilado para la regla. Un delegado es una fila, y
 también lo son su versión fijada, sus colecciones, sus skills y sus secretos:
@@ -939,10 +960,12 @@ Upload (POST /files/upload)
 
 ### Elección del parser { #parser-selection }
 
-Los adjuntos del chat se leen con PyMuPDF y no son configurables: un adjunto no
-pertenece a ninguna colección, así que no hay configuración guardada de la que leer
-una elección de parser. La elección del parser aplica a las colecciones de
-conocimiento, donde es un ajuste por colección.
+Un adjunto del chat lo lee el lector que eligió su organización, salvo que la
+spec del agent indique otro: los lectores integrados, una conexión de parser de
+documentos (Docling Serve, un modelo de visión o un servidor Markdown) o ninguno.
+Una conexión lee en una tarea en segundo plano y el turno la espera. Una colección
+de conocimiento elige su parser en su propia configuración de ingesta. Ver
+[Quién lee un adjunto](file-processing.md#who-reads-an-attachment).
 
 ### Almacenamiento { #storage }
 
@@ -953,8 +976,8 @@ acceder a sus archivos.
 
 ### Límites de tamaño { #size-limits }
 
-Hay dos, porque hay dos superficies. `MAX_UPLOAD_SIZE_MB` (50MB por defecto) es el
-tope de un documento de la base de conocimiento; `CHAT_MAX_UPLOAD_SIZE_MB` (10MB
+Hay dos, porque hay dos superficies. `MAX_UPLOAD_SIZE_MB` (100 MiB por defecto) es el
+tope de un documento de la base de conocimiento; `CHAT_MAX_UPLOAD_SIZE_MB` (100 MiB
 por defecto) es lo que se puede adjuntar en el chat. Son ajustes separados en lugar
 de uno solo, porque un documento se trocea y se lee de vuelta por recuperación
 mientras que un adjunto a un agent sin workspace se pega entero en el prompt — el
@@ -1060,4 +1083,7 @@ dice cómo encontrar los documentos, publicado al asistente como JSON Schema.
 Los efectos telefónicos también requieren una frontera duradera: `telephony.runtime.dial`, la admisión entrante, transferencia y finalización confirman su intención antes de llamar al proveedor. La aceptación incierta conserva esa intención para callbacks firmados y limpieza, sin volver a marcar. La admisión de audio confirma su reserva de un solo uso antes de abrir la sesión del modelo.
 
 
-La admisión del canal también confirma su transacción antes de preparar el run: `ChannelMessageRouter._route_inner` guarda la identidad, la sesión y la conversación después de comprobar el acceso y los límites. La credencial MCP de la plataforma se crea en una transacción independiente y referencia esa conversación; un flush no la hace visible allí. Si falla el commit, la preparación no comienza.
+La admisión del canal también confirma su transacción antes de preparar el run: `ChannelMessageRouter._route_inner` guarda la identidad, la sesión y la conversación después de comprobar el acceso y los límites. La credencial MCP de la plataforma se crea en una transacción independiente y referencia esa conversación; un flush no la hace visible allí. Si falla el commit, la preparación no comienza. Los adjuntos guardados del mensaje se confirman de nuevo antes del run, porque el turno los lee en sesiones propias mientras un parser de documentos los lee en segundo plano.
+
+
+Las sesiones personales de coding también cruzan límites de efectos externos: `PersonalCodingSessionFactory` confirma la propiedad del espacio privado antes de usar credenciales, y después el código inicial y la auditoría antes de la tarea nativa. La limpieza final protegida de cancelación confirma la conservación o la limpieza remota en cola incluso si la tarea falla o se cancela. Cambiar el consentimiento o eliminar al propietario encola la limpieza en su propia transacción antes del borrado en cascada de cuenta y espacio. Un rollback conserva los metadatos y la obligación de limpieza.

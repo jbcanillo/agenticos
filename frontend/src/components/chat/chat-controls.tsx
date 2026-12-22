@@ -2,15 +2,17 @@
 
 import Link from "next/link";
 import type { ApprovalMode } from "@/stores/chat-controls-store";
-import { useSavedChatControls } from "@/hooks/use-saved-chat-controls";
+import { locksAskAll, useSavedChatControls } from "@/hooks/use-saved-chat-controls";
 import { useId, useMemo, useRef, useState, useEffect, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
-import { Check, Cpu, HelpCircle, Settings2, SlidersHorizontal, Wrench, X } from "lucide-react";
+import { Check, Cpu, CircleHelp, Settings2, SlidersHorizontal, Wrench, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PersonalCodingAccount } from "@/components/settings/coding-accounts";
 import { RememberedApprovals } from "./remembered-approvals";
+import { ChatComposerControls, type ConversationMenu } from "./chat-layout";
+import { useMinimalComposer } from "./main-chat-context";
 import { ChatModelPicker } from "./chat-model-picker";
 import { WorkOn, ConversationNotifications } from "./work-on";
 import { YourConnections } from "./your-connections";
@@ -20,23 +22,36 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { useModelProviders, useOrganizationList, usePermissions } from "@/hooks";
 import { useAgentSelectionStore, useOrgStore } from "@/stores";
 import { useAgents } from "@/hooks/use-agents";
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
 import { useOnboardingStore } from "@/stores/onboarding-store";
 import type { PublishedModel } from "@/types/agents";
 import { Perm } from "@/types/permissions";
 import { stripLocale } from "@/lib/active-route";
 import { pageHasSteps } from "@/lib/onboarding/tour";
 import { cn } from "@/lib/utils";
+import { MENU_BUTTON_HOVER } from "@/components/ui/control-styles";
 import { useShell } from "@/hooks/use-shell";
 import { isDesktopShell } from "@/lib/desktop/shell";
 
 /** Offered in this order: what the agent says, then looser, then tighter. */
-const APPROVAL_MODES: readonly ApprovalMode[] = ["follow_agent", "approve_all", "ask_all"];
+const APPROVAL_MODES: readonly ApprovalMode[] = ["follow_agent", "approve_everything", "ask_all"];
 
 /** The three answers to "how much do I want to be asked", server-side names. */
 export type { ApprovalMode } from "@/stores/chat-controls-store";
 
 interface ChatControlsProps {
+  /** One compact entry point above a narrow main chat. */
+  floating?: boolean;
+  /** The main chat's readings of what this conversation has used. */
   usageSlot?: ReactNode;
+  /** The readings in a few characters, beside the closed Usage row. */
+  usageSummary?: ReactNode;
+  /** The main chat's open conversation, heading the ⋯ panel with its actions. */
+  conversation?: ConversationMenu;
+  /** Opens the chat's workspace from the ⋯ on a phone. */
+  onOpenWorkspace?: () => void;
+  /** A reading is near its limit. */
+  attention?: boolean;
   agentCapabilities?: readonly string[] | null;
   /** The model profile this conversation runs on, or null for the agent's own. */
   onModelProfileChange?: (profileId: string | null) => void;
@@ -80,16 +95,23 @@ interface ChatControlsProps {
  *   permission and no ceiling.
  */
 export function ChatControls({
+  floating = false,
   usageSlot,
+  usageSummary,
+  conversation,
+  onOpenWorkspace,
+  attention = false,
   onModelProfileChange,
   onApprovalModeChange,
   agentModel = null,
   agentCapabilities = null,
 }: ChatControlsProps) {
   const t = useTranslations("chat.controls");
+  const minimalComposer = useMinimalComposer();
   const panel = useRef<HTMLDivElement>(null);
   const tCommon = useTranslations("common");
   const waiverHintId = useId();
+  const phone = usePhoneLayout();
   const tOnboarding = useTranslations("onboarding");
   const pathname = usePathname();
   const openPage = useOnboardingStore((state) => state.openPage);
@@ -99,6 +121,7 @@ export function ChatControls({
   const selectedAgentId = useAgentSelectionStore((state) => state.selectedAgentId);
   const { agents } = useAgents();
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId);
+  const askAllLocked = locksAskAll(selectedAgent);
   const personalModel = selectedAgent?.personal_model_key === true;
   const personalHarness = selectedAgent?.personal_coding_harness ?? null;
   // What the agent reaches, kept apart from the model it runs on: the folder,
@@ -108,11 +131,7 @@ export function ChatControls({
   // has no coding binding itself. Keep both connection doors in that case.
   const delegates =
     (agentCapabilities ?? selectedAgent?.published_capabilities)?.includes("subagents") === true;
-  const harnesses = delegates
-    ? (["claude_code", "codex"] as const)
-    : personalHarness
-      ? [personalHarness]
-      : [];
+  const harnesses = delegates || personalHarness ? (["claude_code", "codex"] as const) : [];
   const tools = desktop || harnesses.length > 0;
   const selectedTab = !tools && tab === "tools" ? "model" : tab;
   const { profiles } = useModelProviders();
@@ -129,7 +148,7 @@ export function ChatControls({
     modelProfileId: profileId,
     approvalMode,
     update: savePreferences,
-  } = useSavedChatControls(mayWaive);
+  } = useSavedChatControls(mayWaive, askAllLocked);
   const setProfileId = (modelProfileId: string | null) => savePreferences({ modelProfileId });
   const setApprovalMode = (approvalMode: ApprovalMode) => savePreferences({ approvalMode });
   useEffect(() => {
@@ -147,6 +166,21 @@ export function ChatControls({
     return model === null ? t("label") : t("modelTitle", { model });
   }, [selectedProfile, agentModel, t]);
   const hasOverride = profileId !== null || approvalMode !== "follow_agent";
+
+  if (minimalComposer)
+    return (
+      <ChatComposerControls
+        floating={floating}
+        usageSlot={usageSlot}
+        usageSummary={usageSummary}
+        conversation={conversation}
+        onOpenWorkspace={onOpenWorkspace}
+        attention={attention}
+        desktop={desktop}
+        harnesses={harnesses}
+        agentCapabilities={agentCapabilities}
+      />
+    );
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -184,14 +218,14 @@ export function ChatControls({
         aria-label={t("label")}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
-          panel.current?.focus();
+          panel.current?.focus({ preventScroll: true });
         }}
         side="top"
         align="end"
         sideOffset={12}
         collisionPadding={12}
         tabIndex={-1}
-        className="bg-card flex max-h-[min(680px,var(--radix-popover-content-available-height))] w-[480px] flex-col overflow-hidden rounded-2xl p-0"
+        className="bg-card flex max-h-[min(680px,var(--radix-popover-content-available-height))] w-[min(25rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-2xl p-0"
         // The page tour walks through these settings sections. Its caption takes
         // focus and its overlay takes the pointer - both outside - and closing on
         // either left the next stop pinned to a section that had gone.
@@ -204,8 +238,8 @@ export function ChatControls({
             event.preventDefault();
         }}
       >
-        <div className="flex shrink-0 items-center justify-between px-5 pt-4 pb-3">
-          <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
+        <div className="border-border flex shrink-0 items-center justify-between border-b px-4 py-3">
+          <h2 className="flex items-center gap-2 text-sm font-medium">
             <SlidersHorizontal className="text-muted-foreground size-4" aria-hidden />
             {t("label")}
           </h2>
@@ -213,13 +247,13 @@ export function ChatControls({
             type="button"
             aria-label={tCommon("close")}
             onClick={() => setOpen(false)}
-            className="pressable-icon text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring touch:min-h-11 touch:min-w-11 flex size-8 items-center justify-center rounded-lg outline-none focus-visible:ring-2"
+            className="pressable-icon text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring touch-hit flex size-8 items-center justify-center rounded-lg outline-none focus-visible:ring-2"
           >
             <X className="size-4" aria-hidden />
           </button>
         </div>
         <Tabs value={selectedTab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
-          <TabsList className="mx-5 shrink-0 gap-1 sm:gap-1">
+          <TabsList className="mx-4 mt-3 shrink-0 gap-1 sm:gap-1">
             <TabsTrigger value="model" data-tour="chat-settings-model" className="flex-1 px-2">
               <Cpu className="size-3.5" aria-hidden />
               {t("modelSection")}
@@ -239,9 +273,9 @@ export function ChatControls({
               {t("preferencesTab")}
             </TabsTrigger>
           </TabsList>
-          <div className="min-h-0 flex-1 scrollbar-thin overflow-y-auto overscroll-contain px-5 py-5">
+          <div className="min-h-0 flex-1 scrollbar-thin overflow-y-auto overscroll-contain px-4 py-4">
             <TabsContent value="model" forceMount hidden={selectedTab !== "model"} className="mt-0">
-              <p className="text-muted-foreground mb-4 text-[13px] leading-5">
+              <p className="text-muted-foreground mb-3 text-xs leading-5">
                 {t("whichModelRunsHere")}
               </p>
               {personalModel ? (
@@ -319,7 +353,9 @@ export function ChatControls({
                     // approvals here" is a fact worth reading, where a menu that is
                     // one item shorter for some people is a menu nobody can reason
                     // about. The reason is said beneath it.
-                    const offered = mode !== "approve_all" || mayWaive;
+                    const offered =
+                      (mode !== "approve_everything" || mayWaive) &&
+                      (mode !== "ask_all" || !askAllLocked);
                     return (
                       <button
                         key={mode}
@@ -329,15 +365,16 @@ export function ChatControls({
                         aria-label={t(`mode.${mode}`)}
                         aria-describedby={`${waiverHintId}-${mode}`}
                         disabled={!offered}
+                        title={mode === "ask_all" && askAllLocked ? t("askAllLocked") : undefined}
                         onClick={() => {
                           setApprovalMode(mode);
                           onApprovalModeChange?.(mode);
                         }}
                         className={cn(
-                          "focus-visible:ring-ring flex w-full items-start justify-between gap-4 rounded-lg border px-3.5 py-3 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset",
+                          "focus-visible:ring-ring flex w-full items-start justify-between gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset",
                           approvalMode === mode
-                            ? "border-foreground/15 bg-foreground/[0.06] text-foreground"
-                            : "text-foreground/80 hover:bg-foreground/[0.035] border-transparent",
+                            ? "border-border bg-control text-foreground"
+                            : cn("text-foreground border-transparent", MENU_BUTTON_HOVER),
                           !offered && "text-muted-foreground cursor-not-allowed border-dashed",
                         )}
                       >
@@ -365,6 +402,11 @@ export function ChatControls({
                     );
                   })}
                 </div>
+                {askAllLocked && (
+                  <p className="text-muted-foreground mt-2 text-xs leading-relaxed">
+                    {t("askAllLocked")}
+                  </p>
+                )}
                 {can(Perm.approvalsDecide) && <RememberedApprovals />}
                 {!mayWaive && (
                   <div className="text-muted-foreground mt-2 space-y-2 text-xs leading-relaxed">
@@ -381,7 +423,7 @@ export function ChatControls({
                       <Link
                         href={`/orgs/${activeOrg.id}/members?tab=governance`}
                         onClick={() => setOpen(false)}
-                        className="text-foreground underline underline-offset-4"
+                        className="text-brand underline underline-offset-4"
                       >
                         {t("waiverSettings")}
                       </Link>
@@ -394,7 +436,7 @@ export function ChatControls({
               {/* Chat has no PageHeader, so its tips are replayed from here - beside
               the other controls, rather than under the composer (#2301). Closed
               first: the tour walks through these settings. */}
-              {pageHasSteps(stripLocale(pathname ?? "/")) && (
+              {!phone && pageHasSteps(stripLocale(pathname ?? "/")) && (
                 <div className="border-foreground/10 mt-4 border-t pt-3">
                   <button
                     type="button"
@@ -404,7 +446,7 @@ export function ChatControls({
                     }}
                     className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5 text-xs transition-colors"
                   >
-                    <HelpCircle className="h-3.5 w-3.5" aria-hidden />
+                    <CircleHelp className="h-3.5 w-3.5" aria-hidden />
                     {tOnboarding("pageHelp")}
                   </button>
                 </div>
@@ -413,11 +455,11 @@ export function ChatControls({
           </div>
         </Tabs>
 
-        <div className="text-muted-foreground border-border flex shrink-0 items-center justify-between border-t px-5 py-3 text-[11px]">
+        <div className="text-muted-foreground border-border flex shrink-0 items-center justify-between border-t px-4 py-2 text-[11px]">
           <span className="inline-flex items-center gap-1.5">{t("savedAutomatically")}</span>
           <span>{t("escToClose")}</span>
         </div>
-        {usageSlot && <div className="border-border shrink-0 border-t px-5 py-3">{usageSlot}</div>}
+        {usageSlot && <div className="border-border shrink-0 border-t px-4 py-3">{usageSlot}</div>}
       </PopoverContent>
     </Popover>
   );

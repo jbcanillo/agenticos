@@ -6,8 +6,8 @@ import { Camera } from "lucide-react";
 import { toast } from "sonner";
 
 import { ApiError, getErrorMessage } from "@/lib/api-error";
-import { AvatarColorPicker, Button, FormField, Input, MoreOptions } from "@/components/ui";
-import { AvatarFace } from "@/components/ui/avatar-face";
+import { AvatarColorPicker, Button, FormField, Input } from "@/components/ui";
+import { EntityAvatar } from "@/components/ui/entity-avatar";
 import { AgentContextSettings } from "@/components/settings/agent-context-settings";
 import { SectionCard } from "@/components/settings/settings-section";
 import { useAuth } from "@/hooks";
@@ -24,12 +24,14 @@ export function ProfileIdentitySettings({
   onContinue,
   saveLabel,
   secondaryAction,
+  renderActions,
   section = "all",
   unifiedSave = false,
 }: {
   onContinue?: () => void;
   saveLabel?: string;
   secondaryAction?: ReactNode;
+  renderActions?: (actions: ReactNode) => ReactNode;
   section?: "all" | "identity" | "context";
   unifiedSave?: boolean;
 }) {
@@ -51,6 +53,7 @@ export function ProfileIdentitySettings({
   const [contextSaving, setContextSaving] = useState(false);
   const identityBusy = saving || avatarUploading || colorSaving;
   const busy = identityBusy || contextSaving;
+  const identityFieldsBusy = saving || avatarUploading || contextSaving;
   const avatarInputRef = useRef<HTMLInputElement>(null);
 
   // Re-seeded when the stored profile moves - a save coming back, or another
@@ -68,7 +71,7 @@ export function ProfileIdentitySettings({
       if (email !== user.email) payload.email = email;
       if (name !== (user.full_name ?? "")) payload.full_name = name || null;
       if (Object.keys(payload).length === 0) {
-        toast.info(t("nothingChanged"));
+        if (!onContinue) toast.info(t("nothingChanged"));
         setSaving(false);
         return true;
       }
@@ -157,19 +160,39 @@ export function ProfileIdentitySettings({
 
   const avatarSrc = `/api/users/avatar/${user.id}?v=${avatarVersion}`;
 
+  const identityActions = (
+    <>
+      {secondaryAction}
+      <Button
+        type="submit"
+        form={sharedFormId}
+        loading={saving}
+        disabled={busy || (!onContinue && !profileChanged)}
+        className={renderActions ? undefined : "w-full sm:w-auto"}
+      >
+        {saveLabel ?? t("saveChanges")}
+      </Button>
+    </>
+  );
+
   return (
     <div
       className={cn(
-        unifiedSave ? styles.overview : "flex flex-1 flex-col space-y-4",
+        // Side by side once the page is wide: who you are beside what agents know.
+        unifiedSave
+          ? "grid min-w-0 gap-4 @4xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]"
+          : "flex flex-1 flex-col space-y-4",
         onContinue && section === "identity" && styles.guided,
       )}
     >
       {section !== "context" && (
         <SectionCard
+          framed={unifiedSave}
           title={t("personalInfo")}
           description={t("visibleTeammatesSharedOrganizations")}
         >
           <IdentityContainer
+            id={unifiedSave ? undefined : sharedFormId}
             aria-label={t("personalInfo")}
             onSubmit={async (event) => {
               event.preventDefault();
@@ -177,7 +200,7 @@ export function ProfileIdentitySettings({
               if (await handleSaveProfile()) onContinue?.();
             }}
           >
-            <fieldset disabled={busy} className="min-w-0 space-y-5">
+            <fieldset disabled={identityFieldsBusy} className="min-w-0 space-y-5">
               <legend className="sr-only">{t("personalInfo")}</legend>
               <div className={cn("space-y-4", onContinue && styles.avatarEditor)}>
                 <div
@@ -205,9 +228,16 @@ export function ProfileIdentitySettings({
                         unoptimized
                       />
                     ) : (
-                      <AvatarFace seed={user.id} colorSlot={user.avatar_color} />
+                      <EntityAvatar
+                        seed={user.id}
+                        name={user.full_name || user.email}
+                        colorSlot={user.avatar_color}
+                        size="xl"
+                        className="size-full text-xl"
+                        ariaHidden
+                      />
                     )}
-                    <span className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 transition-opacity group-hover:opacity-100">
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
                       <Camera className="size-5 text-white" aria-hidden />
                     </span>
                   </button>
@@ -219,43 +249,44 @@ export function ProfileIdentitySettings({
                     disabled={busy}
                     className="hidden"
                   />
-                  <div className="min-w-0">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => avatarInputRef.current?.click()}
-                      disabled={busy}
-                      data-guidance={
-                        (!!onContinue && !user.avatar_url && user.avatar_color == null) || undefined
-                      }
-                    >
-                      {avatarUploading
-                        ? t("uploading3")
-                        : user.avatar_url
-                          ? t("replaceAvatar4")
-                          : t("uploadAvatar4")}
-                    </Button>
-                    <p className="text-muted-foreground mt-2 text-xs">
-                      {isAppAdmin(user) ? t("admin") : ""}
-                      {t("memberSince", { date: formatDate(user.created_at, locale) })}
-                    </p>
-                    <p className="text-muted-foreground mt-1 text-xs">
-                      {t("squareImagesLookBest")}
-                    </p>
-                  </div>
+                  {!onContinue && (
+                    <div className="min-w-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => avatarInputRef.current?.click()}
+                        disabled={busy}
+                        className={colorSaving ? "disabled:opacity-100" : undefined}
+                      >
+                        {avatarUploading
+                          ? t("uploading3")
+                          : user.avatar_url
+                            ? t("replaceAvatar4")
+                            : t("uploadAvatar4")}
+                      </Button>
+                      <p className="text-muted-foreground mt-2 text-xs">
+                        {isAppAdmin(user) ? t("admin") : ""}
+                        {t("memberSince", { date: formatDate(user.created_at, locale) })}
+                      </p>
+                    </div>
+                  )}
                 </div>
-                <MoreOptions label={t("avatarColour")}>
-                  <p className="text-muted-foreground text-xs">{t("avatarColourHint")}</p>
+                {onContinue && !user.avatar_url && (
                   <AvatarColorPicker
                     value={user.avatar_color ?? null}
                     disabled={busy}
                     onChange={handleColorChange}
-                    className={onContinue ? "justify-center" : undefined}
+                    className="max-w-full justify-center"
                   />
-                </MoreOptions>
+                )}
               </div>
-              <div className={cn("grid items-start gap-4", !unifiedSave && "md:grid-cols-2")}>
+              <div
+                className={cn(
+                  "grid items-start gap-4",
+                  unifiedSave ? "@xl:grid-cols-2 @4xl:grid-cols-1" : "md:grid-cols-2",
+                )}
+              >
                 <FormField label={t("displayName")} htmlFor="profile-name">
                   <Input
                     id="profile-name"
@@ -279,8 +310,9 @@ export function ProfileIdentitySettings({
                   description={
                     user.pending_email
                       ? t("emailChangePending", { email: user.pending_email })
-                      : t("changingEmailMayRequire")
+                      : undefined
                   }
+                  help={t("changingEmailMayRequire")}
                 >
                   <Input
                     id="profile-email"
@@ -294,22 +326,17 @@ export function ProfileIdentitySettings({
                   />
                 </FormField>
               </div>
-              {!unifiedSave && (
-                <div
-                  data-profile-actions
-                  className="flex flex-wrap items-center justify-end gap-3 border-t pt-4"
-                >
-                  <Button
-                    type="submit"
-                    loading={saving}
-                    disabled={busy || (!onContinue && !profileChanged)}
-                    className="w-full sm:w-auto"
+              {!unifiedSave &&
+                (renderActions ? (
+                  renderActions(identityActions)
+                ) : (
+                  <div
+                    data-profile-actions
+                    className="flex flex-wrap items-center justify-end gap-3 border-t pt-4"
                   >
-                    {saveLabel ?? t("saveChanges")}
-                  </Button>
-                  {secondaryAction}
-                </div>
-              )}
+                    {identityActions}
+                  </div>
+                ))}
             </fieldset>
           </IdentityContainer>
         </SectionCard>
@@ -320,12 +347,21 @@ export function ProfileIdentitySettings({
           formId={unifiedSave ? sharedFormId : undefined}
           onSave={unifiedSave ? saveProfileTab : undefined}
           identityChanged={unifiedSave ? profileChanged : undefined}
+          onDiscard={
+            unifiedSave
+              ? () => {
+                  setName(user.full_name ?? "");
+                  setEmail(user.email);
+                }
+              : undefined
+          }
           disabled={identityBusy}
           onSavingChange={setContextSaving}
           beforeSave={onContinue && section !== "context" ? handleSaveProfile : undefined}
           onSaved={onContinue}
           saveLabel={saveLabel}
           secondaryAction={secondaryAction}
+          renderActions={renderActions}
         />
       )}
     </div>

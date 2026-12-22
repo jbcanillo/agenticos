@@ -3,8 +3,10 @@
 import json
 import logging
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import anyio
+from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.capabilities.channel_tools._directory import ChannelDestination
@@ -13,9 +15,26 @@ from app.services import generated_media
 from app.services.channels.base import IncomingMessage, OutgoingAttachment
 from app.services.channels.continuation import ChatDelivery, deliver_in_chat
 from app.services.channels.discord_roles import sweep_discord_roles
+from app.services.channels.exceptions import PartlyDelivered
 from app.services.channels.handback import ChatNotice, ensure_channel_adapters, send_notice
+from app.services.channels.routine_answer import (
+    send_routine_answer,
+)
+from app.services.channels.routine_answer import (
+    settle_lost_routine_answer as settle_unsent_answer,
+)
+from app.services.channels.whatsapp_nudge import send_due_nudges
 from app.services.transcript import RecordedToolCall
-from app.worker.jobs import ChannelDelivery, ChannelHandback, ChannelMessage, EmailDelivery
+from app.worker.jobs import (
+    ChannelDelivery,
+    ChannelHandback,
+    ChannelMessage,
+    ChannelPress,
+    EmailDelivery,
+    RoutineChatAnswer,
+    WhatsAppDelivery,
+    WhatsAppWindowRefusal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,42 +48,61 @@ async def deliver_handback(job: ChannelHandback) -> bool:
         message_id=job.message_id,
     )
     if job.notice:
-        await send_notice(ChatNotice(job.organization_id, job.run_id, destination, job.output))
+        try:
+            await send_notice(ChatNotice(job.organization_id, job.run_id, destination, job.output))
+        except PartlyDelivered:
+            # A retry would post the pieces already in the chat a second time.
+            logger.warning("channel_handback_partly_delivered", extra={"run_id": str(job.run_id)})
     else:
-        return await deliver_in_chat(
-            organization_id=job.organization_id,
-            run_id=job.run_id,
-            destination=destination,
-            said=ChatDelivery(
-                output=job.output,
-                tool_calls=tuple(
-                    RecordedToolCall(
-                        call.tool_call_id,
-                        call.tool_name,
-                        dict(call.args),
-                        call.result,
-                        call.tool_id,
-                        call.presentation_kind,
-                    )
-                    for call in job.tool_calls
-                ),
-                generated_files=job.generated_files,
-                outbound=tuple(
-                    [
-                        OutgoingAttachment(
-                            filename=file.filename,
-                            mime_type=file.mime_type,
-                            content=await generated_media.load_generated_media(
-                                job.organization_id, file.stored_leaf
-                            ),
+        try:
+            return await deliver_in_chat(
+                organization_id=job.organization_id,
+                run_id=job.run_id,
+                destination=destination,
+                said=ChatDelivery(
+                    output=job.output,
+                    tool_calls=tuple(
+                        RecordedToolCall(
+                            call.tool_call_id,
+                            call.tool_name,
+                            dict(call.args),
+                            call.result,
+                            call.tool_id,
+                            call.presentation_kind,
+                            ui_visibility=call.ui_visibility,
                         )
-                        for file in job.attachments
-                    ]
+                        for call in job.tool_calls
+                    ),
+                    generated_files=job.generated_files,
+                    outbound=tuple(
+                        [
+                            OutgoingAttachment(
+                                filename=file.filename,
+                                mime_type=file.mime_type,
+                                content=await generated_media.load_generated_media(
+                                    job.organization_id, file.stored_leaf
+                                ),
+                            )
+                            for file in job.attachments
+                        ]
+                    ),
                 ),
-            ),
-        )
+            )
+        except PartlyDelivered:
+            # Part of the answer is in the chat: not confirmed, and not retried.
+            logger.warning("channel_handback_partly_delivered", extra={"run_id": str(job.run_id)})
+            return False
 
     return True
+
+
+async def deliver_routine_answer(job: RoutineChatAnswer) -> None:
+    ensure_channel_adapters()
+    await send_routine_answer(job)
+
+
+async def settle_lost_routine_answer(job: RoutineChatAnswer, why: str) -> None:
+    await settle_unsent_answer(job, why)
 
 
 async def sync_discord_roles() -> dict[str, int]:
@@ -180,7 +218,9 @@ async def _route_inbound(incoming: IncomingMessage, db: AsyncSession) -> None:
         if said is not None:
             await ChannelMessageRouter().route(said, db)
     else:
-        await ChannelPrompts(db).press(press)
+        # A numbered answer arrived as a message, in the delivery the chat's
+        # queue is running now: continue it here, ahead of what was sent after.
+        await ChannelPrompts(db).press(press, in_chat_queue=True)
 
 
 async def process_channel_message(job: ChannelMessage) -> None:
@@ -216,6 +256,15 @@ async def process_channel_message(job: ChannelMessage) -> None:
                 await _route_inbound(incoming, db)
 
 
+async def process_channel_press(job: ChannelPress) -> None:
+    """Continue the run a press decided or answered, in its chat's queue (#3934)."""
+    from app.services.channels.prompts import ChannelPrompts
+
+    ensure_channel_adapters()
+    async with get_db_context() as db:
+        await ChannelPrompts(db).continue_press(job)
+
+
 async def deliver_initial_reply(job: ChannelHandback) -> None:
     from app.core.exceptions import BadRequestError
     from app.repositories import background_job as job_repo
@@ -234,3 +283,70 @@ async def deliver_initial_reply(job: ChannelHandback) -> None:
         raise BadRequestError(
             message="The final answer delivery was not confirmed; do not repeat the agent's actions"
         )
+
+
+async def send_whatsapp_nudges() -> int:
+    """Nudge the WhatsApp customers whose window is about to close while a run waits on them."""
+    ensure_channel_adapters()
+    return await send_due_nudges(datetime.now(UTC))
+
+
+async def process_whatsapp_delivery(job: WhatsAppDelivery) -> None:
+    from app.core.exceptions import BadRequestError
+    from app.repositories import channel_bot_repo
+    from app.services.channels.whatsapp_inbound import handle_customer
+    from app.services.channels.whatsapp_payload import WhatsAppMessage
+
+    ensure_channel_adapters()
+    async with get_db_context() as db:
+        bot = await channel_bot_repo.get_for_inbound(db, job.bot_id)
+        if (
+            bot is None
+            or not bot.is_active
+            or bot.organization_id != job.organization_id
+            or bot.platform != "whatsapp"
+        ):
+            return
+        if job.authorization_generation != bot.authorization_generation:
+            raise BadRequestError(
+                message="The WhatsApp connection changed after this message was received. Send a new message."
+            )
+    messages = TypeAdapter(list[WhatsAppMessage]).validate_json(job.messages_json)
+    if not messages or any(message.bsuid != job.chat_id for message in messages):
+        raise ValueError("Stored WhatsApp delivery has mismatched customer identifiers")
+    await handle_customer(
+        str(job.bot_id),
+        job.organization_id,
+        job.chat_id,
+        messages,
+        authorization_generation=bot.authorization_generation,
+    )
+
+
+async def process_whatsapp_window_refusal(job: WhatsAppWindowRefusal) -> None:
+    from app.core.exceptions import BadRequestError
+    from app.repositories import channel_bot_repo
+    from app.services.channels.whatsapp_inbound import reclaim_after_refusal
+
+    ensure_channel_adapters()
+    async with get_db_context() as db:
+        bot = await channel_bot_repo.get_for_inbound(db, job.bot_id)
+        if (
+            bot is None
+            or not bot.is_active
+            or bot.organization_id != job.organization_id
+            or bot.platform != "whatsapp"
+        ):
+            return
+        if job.authorization_generation != bot.authorization_generation:
+            raise BadRequestError(
+                message="The WhatsApp connection changed after this delivery status was received."
+            )
+    await reclaim_after_refusal(
+        str(job.bot_id),
+        job.organization_id,
+        job.chat_id,
+        job.run_id,
+        job.at,
+        authorization_generation=bot.authorization_generation,
+    )

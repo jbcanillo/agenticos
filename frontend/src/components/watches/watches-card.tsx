@@ -1,10 +1,9 @@
 "use client";
 
 import { RoutineAutoPause } from "@/components/triggers/failure-policy-field";
-import { RoutineActionTooltip } from "@/components/triggers/routine-action-tooltip";
 import { useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 import { Pencil, Radar, Trash2 } from "lucide-react";
 import { InboxIcon as Inbox } from "@/components/icons/product-icons";
 import { useLocale, useTranslations } from "next-intl";
@@ -12,9 +11,17 @@ import { toast } from "sonner";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { ErrorState } from "@/components/states";
-import { Badge, Button, ListCard, ListCardEmpty, Switch, TooltipProvider } from "@/components/ui";
+import {
+  Badge,
+  Button,
+  ListCard,
+  ListCardEmpty,
+  Switch,
+  ActionTooltip,
+  TooltipProvider,
+} from "@/components/ui";
 import { useAgents, useMcpConnections, useOrganizations } from "@/hooks";
-import { useWatches } from "@/hooks/use-watches";
+import { useWatchConnections, useWatches } from "@/hooks/use-watches";
 import { getErrorMessage } from "@/lib/api-error";
 import { ROUTES } from "@/lib/constants";
 import { cn, timeAgo } from "@/lib/utils";
@@ -29,7 +36,7 @@ export const WATCH_FINDINGS = `${ROUTES.INBOX}?filter=watches`;
 /** Whether the person may start a watch here: the organization allows it and they have an account. */
 export function useCanWatch(): boolean {
   const { activeOrg } = useOrganizations();
-  const { connections } = useMcpConnections();
+  const { connections } = useWatchConnections();
   return activeOrg?.proactive_watches_enabled === true && connections.length > 0;
 }
 
@@ -55,6 +62,7 @@ export function WatchesCard({
   const router = useRouter();
   const { activeOrg } = useOrganizations();
   const { connections } = useMcpConnections();
+  const { connections: watchableAccounts } = useWatchConnections();
   const { watches: allWatches, isLoading, error, refetch, update, remove } = useWatches();
   const watches = allWatches.filter(
     (watch) => (!agentId || watch.agent_id === agentId) && (!watchId || watch.id === watchId),
@@ -133,7 +141,7 @@ export function WatchesCard({
         <ListCardEmpty icon={Radar} title={t("watchUnavailable")} />
       ) : !allowed ? (
         <ListCardEmpty icon={Radar} title={t("offTitle")} description={t("orgOff")} />
-      ) : connections.length === 0 ? (
+      ) : watchableAccounts.length === 0 ? (
         <ListCardEmpty
           icon={Radar}
           title={t("noConnectionsTitle")}
@@ -271,14 +279,14 @@ export function WatchRow({
       )}
       <TooltipProvider>
         <div className="flex items-center gap-1">
-          <RoutineActionTooltip label={tTriggers(watch.is_active ? "pause" : "resume")}>
+          <ActionTooltip label={tTriggers(watch.is_active ? "pause" : "resume")}>
             <Switch
               checked={watch.is_active}
               onCheckedChange={onToggle}
               aria-label={t("activeLabel", { title: watch.title })}
             />
-          </RoutineActionTooltip>
-          <RoutineActionTooltip label={t("editLabel", { title: watch.title })}>
+          </ActionTooltip>
+          <ActionTooltip label={t("editLabel", { title: watch.title })}>
             <Button
               variant="ghost"
               size="icon"
@@ -287,17 +295,17 @@ export function WatchRow({
             >
               <Pencil className="h-4 w-4" />
             </Button>
-          </RoutineActionTooltip>
-          <RoutineActionTooltip label={t("removeLabel", { title: watch.title })}>
+          </ActionTooltip>
+          <ActionTooltip label={t("removeLabel", { title: watch.title })}>
             <Button
-              variant="ghost"
+              variant="destructive-ghost"
               size="icon"
               onClick={onRemove}
               aria-label={t("removeLabel", { title: watch.title })}
             >
               <Trash2 className="h-4 w-4" />
             </Button>
-          </RoutineActionTooltip>
+          </ActionTooltip>
         </div>
       </TooltipProvider>
     </li>

@@ -10,12 +10,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import AuthorizationError, NotFoundError
 from app.core.permissions import AuthContext, OrgRoleName, Perm
 from app.db.models.dataset import Dataset
 from app.db.models.improvement import ImprovementRun
 from app.db.models.skill import Skill
 from app.services import criterion_access, improvement_pipeline
+from app.services.authz import PrincipalService
 from app.services.improvement_pipeline import ImprovementPipelineService
 from app.services.improvement_states import (
     NOISE_EXAMPLES,
@@ -186,6 +187,7 @@ def _iteration(number: int, *, verdict="no_change", runs=("run",)) -> SimpleName
         ended_at=None,
         included_hunk_ids=None,
         previous_eval_run_ids=[],
+        search=None,
     )
 
 
@@ -198,6 +200,7 @@ def _session(status: str) -> SimpleNamespace:
         created_by_api_key_id=None,
         improver_agent_id=None,
         status=status,
+        mode="steps",
         stage="judging",
         iteration=2,
         max_iterations=2,
@@ -207,6 +210,7 @@ def _session(status: str) -> SimpleNamespace:
         suite_id=None,
         estimate_usd=Decimal(1),
         budget_usd=Decimal(1),
+        monetary_terms={},
         spent_usd=Decimal(0),
         best_iteration_id=None,
         stop_reason="no_change",
@@ -275,7 +279,8 @@ async def test_a_check_the_reader_can_no_longer_open_is_left_out(service):
     assert [a.number for a in read.measurement_noise.by_attempt] == [2]
 
 
-async def test_a_working_session_and_a_reader_without_runs_view_get_no_signal(service):
+@pytest.mark.security
+async def test_a_working_session_has_no_signal_and_a_reader_without_runs_view_is_refused(service):
     pipeline, compare, _ = service
     working = await pipeline._read(OWNER, _session("running"))  # type: ignore[arg-type]
     assert working.measurement_noise is None
@@ -285,8 +290,8 @@ async def test_a_working_session_and_a_reader_without_runs_view_get_no_signal(se
         role=OrgRoleName.OWNER.value,
         key_scopes=frozenset({Perm.AGENTS_VIEW}),
     )
-    hidden = await pipeline._read(narrowed, _session("stopped"))  # type: ignore[arg-type]
-    assert hidden.measurement_noise is None
+    with pytest.raises(AuthorizationError, match="runs:view"):
+        await pipeline._read(narrowed, _session("stopped"))  # type: ignore[arg-type]
     compare.assert_not_awaited()
 
 
@@ -380,16 +385,20 @@ async def test_criterion_metadata_needs_its_dataset_and_named_skill(service, mon
     )
     ctx = replace(OWNER, key_scopes=frozenset({Perm.AGENTS_VIEW})) if denied == "runs" else OWNER
 
-    read = await pipeline._read(ctx, run, noise=False)
+    if denied == "runs":
+        with pytest.raises(AuthorizationError, match="runs:view"):
+            await pipeline._read(ctx, run, noise=False)
+        improvement_pipeline.improvement_repo.list_iterations.assert_not_awaited()
+        criterion_access.eval_run_repo.datasets.assert_not_awaited()
+        return
 
+    read = await pipeline._read(ctx, run, noise=False)
     returned = read.iterations[0].verdict_detail
     assert returned is not None and returned["fixed"] == 0
     assert ("criteria" in returned) is (denied in {None, "id_only_readable"})
     assert ("criterion_change" in returned) is (denied in {None, "id_only_readable"})
     assert attempt.verdict_detail == detail
     assert "private rubric" in str(detail)
-    if denied == "runs":
-        criterion_access.eval_run_repo.datasets.assert_not_awaited()
     if denied not in {None, "id_only_readable"}:
         assert "private rubric" not in read.model_dump_json()
         assert "private skill" not in read.model_dump_json()
@@ -464,8 +473,8 @@ async def test_result_notifications_filter_criterion_evidence_for_the_current_re
     )
     reader = replace(OWNER, key_scopes=frozenset({Perm.AGENTS_VIEW})) if denied == "runs" else OWNER
     monkeypatch.setattr(
-        improvement_pipeline,
-        "member_context",
+        PrincipalService,
+        "for_member",
         AsyncMock(return_value=None if denied == "membership" else reader),
     )
     dataset = Dataset(id=run.dataset_id, organization_id=ORG, name="private")

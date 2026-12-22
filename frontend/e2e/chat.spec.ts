@@ -36,7 +36,7 @@ async function readyComposer(page: Page) {
   await page.goto("/chat");
   await expect(page.getByText("Live")).toBeVisible();
 
-  const input = page.getByRole("textbox", { name: "Type a message..." });
+  const input = page.getByRole("textbox", { name: /^Message / });
   await expect(input).toBeEnabled();
   return input;
 }
@@ -44,15 +44,27 @@ async function readyComposer(page: Page) {
 test.describe("Chat", () => {
   test("the composer is live, not merely rendered", async ({ page }) => {
     const input = await readyComposer(page);
+    await expect(
+      page.getByRole("button", { name: `Agent: ${SEEDED_AGENT_NAME}`, exact: true }),
+    ).toBeVisible();
+    await input.focus();
+    const composer = page.locator(".composer-box");
+    const before = await composer.boundingBox();
+    if (!before) throw new Error("Expected the live composer on screen");
 
-    // Nothing to send yet, so the call stands where Send is - an empty message
-    // would open a conversation with nothing in it (#2301).
-    await expect(page.getByRole("button", { name: "Start a voice call" })).toBeVisible();
+    // Dictation stays available before a first message; Send appears for a draft.
+    await expect(page.getByRole("button", { name: "Voice input" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Send message" })).toHaveCount(0);
 
     await input.fill("Hello, AI assistant!");
     await expect(input).toHaveText("Hello, AI assistant!");
     await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled();
+    await expect(page.locator("[data-chat-welcome-hints]")).toBeHidden();
+    expect((await composer.boundingBox())?.y).toBeCloseTo(before.y, 0);
+    await input.press("ControlOrMeta+A");
+    await input.press("Backspace");
+    await expect(page.locator("[data-chat-welcome-hints]")).toBeVisible();
+    expect((await composer.boundingBox())?.y).toBeCloseTo(before.y, 0);
   });
 
   test("a file picked through the paperclip is attached, not silently dropped", async ({

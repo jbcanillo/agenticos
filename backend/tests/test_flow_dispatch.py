@@ -21,12 +21,12 @@ from uuid import uuid4
 import pytest
 
 from app.core.config import settings
-from app.core.exceptions import AlreadyExistsError, BadRequestError
+from app.core.exceptions import AlreadyExistsError, BadRequestError, NotFoundError
 from app.core.permissions import AuthContext
 from app.repositories import rag_document_repo
 from app.repositories import sync_log as sync_log_repo
 from app.repositories import sync_source as sync_source_repo
-from app.services.ingestion_config import IngestionConfig, IngestionConfigService
+from app.services.ingestion_config import IngestionConfig, IngestionConfigService, IngestionOverride
 from app.services.rag_document import RAGDocumentService
 from app.services.rag_sync import RAGSyncService
 from app.services.sync_source import SyncSourceService
@@ -46,6 +46,12 @@ def session(monkeypatch):
     )
     monkeypatch.setattr(
         "app.services.rag_sync.knowledge_base_repo.get_by_id",
+        AsyncMock(return_value=None),
+    )
+    # A retry reads its base's current settings; a base that is gone keeps the
+    # document's own, which is what the retry tests below assume unless they set one.
+    monkeypatch.setattr(
+        "app.services.rag_document.knowledge_base_repo.get_by_id",
         AsyncMock(return_value=None),
     )
     return AsyncSession()
@@ -192,7 +198,7 @@ async def test_a_sync_asked_for_while_one_is_queued_answers_with_that_one(
 ) -> None:
     """No log for a sync no job will ever run: it would read `running` for good."""
     source = _source()
-    queued_log = SimpleNamespace(id=uuid4())
+    queued_log = SimpleNamespace(id=uuid4(), status="running")
     savepoint = _dropping(
         monkeypatch,
         session,
@@ -280,6 +286,9 @@ async def test_an_uploaded_document_is_queued_for_parsing_on_the_session_that_wr
     collection = SimpleNamespace(
         collection_name="handbooks",
         embedding_model="text-embedding-3-small",
+        embedding_provider="openai",
+        scope="org",
+        embedding_dim=1536,
         ingestion_config=IngestionConfig().model_dump(mode="json"),
     )
 
@@ -294,6 +303,7 @@ async def test_an_uploaded_document_is_queued_for_parsing_on_the_session_that_wr
     storage = SimpleNamespace(save=AsyncMock(return_value="rag/handbooks/policy.txt"))
     monkeypatch.setattr("app.services.rag_document.get_file_storage", lambda: storage)
 
+    monkeypatch.setattr(session, "scalar", AsyncMock(return_value=None))
     accepted = await RAGDocumentService(session).dispatch_upload(
         ctx=AuthContext(user_id=uuid4(), organization_id=uuid4(), role="owner"),
         collection=collection,
@@ -324,6 +334,9 @@ async def test_an_upload_to_a_name_mid_teardown_is_refused(session, monkeypatch)
     collection = SimpleNamespace(
         collection_name="handbooks",
         embedding_model="text-embedding-3-small",
+        embedding_provider="openai",
+        scope="org",
+        embedding_dim=1536,
         ingestion_config=IngestionConfig().model_dump(mode="json"),
     )
     monkeypatch.setattr(
@@ -356,9 +369,161 @@ def _failed_document() -> SimpleNamespace:
         collection_name="handbooks",
         filename="policy.txt",
         ingestion_attempt=1,
+        parse_state=None,
         organization_id=uuid4(),
         knowledge_base_id=uuid4(),
+        filetype="txt",
+        ingestion_config={"pdf_parser": "pymupdf", "ocr": False},
+        ingestion_override={"chunk_size": 1000},
+        image_description_model=None,
     )
+
+
+async def test_a_retry_parses_with_the_collections_settings_as_they_are_now(
+    session, queued, monkeypatch, tmp_path: Path
+) -> None:
+    """A file that failed because OCR was off is retried after turning OCR on.
+
+    The base's current settings apply, with the file's own upload override still
+    on top - not the settings frozen at upload, which would fail the same way.
+    """
+    document = _failed_document()
+    retried = SimpleNamespace(**{**vars(document), "status": "processing", "ingestion_attempt": 2})
+    base = SimpleNamespace(scope="org", ingestion_config={"pdf_parser": "liteparse", "ocr": True})
+    monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path))
+    monkeypatch.setattr(rag_document_repo, "get_by_id", AsyncMock(return_value=document))
+    monkeypatch.setattr(rag_document_repo, "update_status", AsyncMock(return_value=retried))
+    monkeypatch.setattr(
+        "app.services.rag_document.knowledge_base_repo.get_by_id", AsyncMock(return_value=base)
+    )
+    storage = SimpleNamespace(load=AsyncMock(return_value=b"a policy nobody reads"))
+    monkeypatch.setattr("app.services.rag_document.get_file_storage", lambda: storage)
+
+    await RAGDocumentService(session).retry_ingestion(str(document.id))
+
+    stored = IngestionConfig.model_validate(document.ingestion_config)
+    assert (stored.pdf_parser.value, stored.ocr, stored.chunk_size) == ("liteparse", True, 1000)
+    assert len(queued) == 1
+
+
+async def test_a_retry_with_pending_upload_settings_uses_them_instead_of_the_files_own(
+    session, queued, monkeypatch, tmp_path: Path
+) -> None:
+    """Retrying is adding the file again, so the departures pending for the next
+    uploads apply - and replace the ones the file was uploaded with."""
+    document = _failed_document()
+    retried = SimpleNamespace(**{**vars(document), "status": "processing", "ingestion_attempt": 2})
+    base = SimpleNamespace(scope="org", ingestion_config={"pdf_parser": "liteparse", "ocr": False})
+    monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path))
+    monkeypatch.setattr(rag_document_repo, "get_by_id", AsyncMock(return_value=document))
+    monkeypatch.setattr(rag_document_repo, "update_status", AsyncMock(return_value=retried))
+    monkeypatch.setattr(
+        "app.services.rag_document.knowledge_base_repo.get_by_id", AsyncMock(return_value=base)
+    )
+    storage = SimpleNamespace(load=AsyncMock(return_value=b"a policy nobody reads"))
+    monkeypatch.setattr("app.services.rag_document.get_file_storage", lambda: storage)
+
+    await RAGDocumentService(session).retry_ingestion(
+        str(document.id), override=IngestionOverride(ocr=True)
+    )
+
+    stored = IngestionConfig.model_validate(document.ingestion_config)
+    assert (stored.ocr, stored.chunk_size) == (True, IngestionConfig().chunk_size)
+    assert document.ingestion_override == {"ocr": True}
+
+
+async def test_a_retry_with_nothing_pending_uses_the_collections_settings_alone(
+    session, queued, monkeypatch, tmp_path: Path
+) -> None:
+    """What a Revert leaves: no pending departures, so none of the file's old ones."""
+    document = _failed_document()
+    retried = SimpleNamespace(**{**vars(document), "status": "processing", "ingestion_attempt": 2})
+    monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path))
+    monkeypatch.setattr(rag_document_repo, "get_by_id", AsyncMock(return_value=document))
+    monkeypatch.setattr(rag_document_repo, "update_status", AsyncMock(return_value=retried))
+    monkeypatch.setattr(
+        "app.services.rag_document.knowledge_base_repo.get_by_id",
+        AsyncMock(
+            return_value=SimpleNamespace(scope="org", ingestion_config={"pdf_parser": "pymupdf"})
+        ),
+    )
+    storage = SimpleNamespace(load=AsyncMock(return_value=b"a policy nobody reads"))
+    monkeypatch.setattr("app.services.rag_document.get_file_storage", lambda: storage)
+
+    await RAGDocumentService(session).retry_ingestion(
+        str(document.id), override=IngestionOverride()
+    )
+
+    # The file was uploaded with chunk_size 1000; a Revert in the console leaves
+    # nothing pending, and the retry then reads the collection as it is.
+    assert IngestionConfig.model_validate(document.ingestion_config).chunk_size == (
+        IngestionConfig().chunk_size
+    )
+    assert document.ingestion_override is None
+
+
+async def test_a_retry_of_a_document_whose_base_is_gone_lays_the_override_on_its_last_settings(
+    session, queued, monkeypatch, tmp_path: Path
+) -> None:
+    document = _failed_document()
+    retried = SimpleNamespace(**{**vars(document), "status": "processing", "ingestion_attempt": 2})
+    monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path))
+    monkeypatch.setattr(rag_document_repo, "get_by_id", AsyncMock(return_value=document))
+    monkeypatch.setattr(rag_document_repo, "update_status", AsyncMock(return_value=retried))
+    storage = SimpleNamespace(load=AsyncMock(return_value=b"a policy nobody reads"))
+    monkeypatch.setattr("app.services.rag_document.get_file_storage", lambda: storage)
+
+    await RAGDocumentService(session).retry_ingestion(
+        str(document.id), override=IngestionOverride(chunk_size=500)
+    )
+
+    assert IngestionConfig.model_validate(document.ingestion_config).chunk_size == 500
+
+
+async def test_a_retry_the_current_parser_cannot_read_is_refused_and_changes_nothing(
+    session, queued, monkeypatch
+) -> None:
+    document = _failed_document()
+    document.filetype = "pptx"
+    update = AsyncMock()
+    monkeypatch.setattr(rag_document_repo, "get_by_id", AsyncMock(return_value=document))
+    monkeypatch.setattr(rag_document_repo, "update_status", update)
+    monkeypatch.setattr(
+        "app.services.rag_document.knowledge_base_repo.get_by_id",
+        AsyncMock(
+            return_value=SimpleNamespace(scope="org", ingestion_config={"pdf_parser": "pymupdf"})
+        ),
+    )
+
+    with pytest.raises(BadRequestError, match=r"no longer reads '\.pptx'"):
+        await RAGDocumentService(session).retry_ingestion(str(document.id))
+
+    update.assert_not_awaited()
+    assert queued == []
+    assert document.ingestion_config == {"pdf_parser": "pymupdf", "ocr": False}
+
+
+async def test_a_retry_through_the_api_without_a_body_keeps_the_files_own(
+    session, queued, monkeypatch, tmp_path: Path
+) -> None:
+    document = _failed_document()
+    retried = SimpleNamespace(**{**vars(document), "status": "processing", "ingestion_attempt": 2})
+    monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path))
+    monkeypatch.setattr(rag_document_repo, "get_by_id", AsyncMock(return_value=document))
+    monkeypatch.setattr(rag_document_repo, "update_status", AsyncMock(return_value=retried))
+    monkeypatch.setattr(
+        "app.services.rag_document.knowledge_base_repo.get_by_id",
+        AsyncMock(
+            return_value=SimpleNamespace(scope="org", ingestion_config={"pdf_parser": "pymupdf"})
+        ),
+    )
+    storage = SimpleNamespace(load=AsyncMock(return_value=b"a policy nobody reads"))
+    monkeypatch.setattr("app.services.rag_document.get_file_storage", lambda: storage)
+
+    await RAGDocumentService(session).retry_ingestion(str(document.id))
+
+    assert IngestionConfig.model_validate(document.ingestion_config).chunk_size == 1000
+    assert document.ingestion_override == {"chunk_size": 1000}
 
 
 async def test_retrying_a_failed_document_parses_it_again(
@@ -388,6 +553,7 @@ async def test_retrying_a_failed_document_parses_it_again(
         "a retry must replace what the first attempt indexed, or a document "
         "that half-succeeded is represented twice in the collection"
     )
+    assert payload.replace_own_only, "and only that - never another upload's copy of the file"
     storage.load.assert_awaited_once_with("rag/handbooks/policy.txt")
     assert Path(payload.filepath) == tmp_path / "_rag_tmp" / f"{document.id}-2.txt"
 
@@ -498,3 +664,50 @@ async def test_a_scheduled_runs_log_is_opened_with_nothing_queued(session, monke
     assert create.await_args.kwargs["triggered_by_user_id"] is None
     assert create.await_args.kwargs["collection_name"] == "handbooks"
     queued.assert_not_awaited()
+
+
+async def test_picture_retry_preserves_settings_warning_and_dispatches_once(
+    session, queued, monkeypatch, tmp_path: Path
+) -> None:
+    document = _failed_document()
+    document.status = "done"
+    document.vector_document_id = "published"
+    document.ingestion_warnings = {"image_description": {"failed": 1, "total": 8}}
+    document.ingestion_config = {"describe_images": True, "chunk_size": 713}
+    monkeypatch.setattr(settings, "MEDIA_DIR", str(tmp_path))
+    monkeypatch.setattr(rag_document_repo, "get_by_id", AsyncMock(return_value=document))
+    claim = AsyncMock(side_effect=[document, None])
+    monkeypatch.setattr(rag_document_repo, "update_status", claim)
+    monkeypatch.setattr(rag_document_repo, "is_parsing", AsyncMock(return_value=False))
+    storage = SimpleNamespace(load=AsyncMock(return_value=b"original"))
+    monkeypatch.setattr("app.services.rag_document.get_file_storage", lambda: storage)
+    service = RAGDocumentService(session)
+    take_settings = AsyncMock()
+    monkeypatch.setattr(service, "_take_current_settings", take_settings)
+
+    await service.retry_ingestion(str(document.id), pictures_only=True)
+    with pytest.raises(NotFoundError):
+        await service.retry_ingestion(str(document.id), pictures_only=True)
+    take_settings.assert_not_awaited()
+    assert claim.await_args is not None
+    assert claim.await_args.kwargs["clear_ingestion_warnings"] is False
+    assert claim.await_args.kwargs["expected_attempt"] == 1
+    assert claim.await_args.kwargs["ingestion_config"] == document.ingestion_config
+    [(_, task, payload, _)] = queued
+    assert task == jobs.INGEST_DOCUMENT
+    assert isinstance(payload, jobs.IngestDocument)
+    assert payload.retry_pictures and payload.attempt == 2
+
+
+@pytest.mark.parametrize(("status", "failed"), [("done", 0), ("error", 1), ("processing", 1)])
+async def test_picture_retry_requires_a_finished_index_with_gaps(
+    session, queued, monkeypatch, status: str, failed: int
+) -> None:
+    doc = _failed_document()
+    doc.status = status
+    doc.vector_document_id = "published"
+    doc.ingestion_warnings = {"image_description": {"failed": failed, "total": 2}}
+    monkeypatch.setattr(rag_document_repo, "get_by_id", AsyncMock(return_value=doc))
+    with pytest.raises(BadRequestError):
+        await RAGDocumentService(session).retry_ingestion(str(doc.id), pictures_only=True)
+    assert not queued

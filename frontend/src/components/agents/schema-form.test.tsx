@@ -273,8 +273,12 @@ describe("SchemaForm", () => {
 
     expect(screen.getByRole("textbox", { name: "Summary prompt" }).tagName).toBe("TEXTAREA");
     expect(screen.getByLabelText(/Tool name/).tagName).toBe("INPUT");
-    // The editor's own toggle, which is what distinguishes it from a textarea.
-    expect(screen.getByRole("button", { name: /Preview/i })).toBeVisible();
+    // The editor's own toggle, which is what distinguishes it from a textarea,
+    // on the label's row rather than one of its own under it.
+    const preview = screen.getByRole("button", { name: /Preview/i });
+    expect(preview).toBeVisible();
+    expect(preview.parentElement).toContainElement(screen.getByText("Summary prompt"));
+    expect(screen.getAllByText("Summary prompt")).toHaveLength(1);
   });
 
   it("points a refused prompt at the sentence explaining it", () => {
@@ -398,6 +402,68 @@ describe("SchemaForm", () => {
     );
 
     expect(screen.getByRole("button", { name: /Preview/i })).toBeVisible();
+  });
+
+  it("shows a line list's default array as its lines until somebody types", () => {
+    // The backend applies the default to an omitted list, so a blank box would
+    // tell the member the source is unfiltered when it is not.
+    render(
+      <SchemaForm
+        schema={{
+          type: "object",
+          properties: {
+            include: {
+              type: "array",
+              items: { type: "string" },
+              "x-textarea": true,
+              default: ["*.pdf", "*.md"],
+              title: "Include patterns",
+            },
+          },
+        }}
+        value={{}}
+        onChange={vi.fn()}
+        idPrefix="x"
+      />,
+    );
+
+    expect(screen.getByLabelText(/Include patterns/)).toHaveValue("*.pdf\n*.md");
+  });
+
+  it("sends an empty list when a list that has a default is cleared, and nothing otherwise", async () => {
+    // Left omitted, the backend would apply the default again behind a blank box.
+    const onChange = vi.fn();
+    render(
+      <SchemaForm
+        schema={{
+          type: "object",
+          properties: {
+            include: {
+              type: "array",
+              items: { type: "string" },
+              "x-textarea": true,
+              default: ["*.pdf"],
+              title: "Include patterns",
+            },
+            exclude: {
+              type: "array",
+              items: { type: "string" },
+              "x-textarea": true,
+              title: "Exclude patterns",
+            },
+          },
+        }}
+        value={{ exclude: ["a"] }}
+        onChange={onChange}
+        idPrefix="x"
+      />,
+    );
+
+    await userEvent.clear(screen.getByLabelText(/Include patterns/));
+    expect(onChange).toHaveBeenLastCalledWith({ exclude: ["a"], include: [] });
+
+    await userEvent.clear(screen.getByLabelText(/Exclude patterns/));
+    expect(onChange).toHaveBeenLastCalledWith({ exclude: undefined });
   });
 
   it("shows a textarea's default as its value and leaves one with none empty", () => {
@@ -1199,6 +1265,31 @@ describe("x-enum-when", () => {
     expect(onChange).toHaveBeenLastCalledWith({ harness: "codex", model: "anthropic:a" });
   });
 
+  it("restores a remembered model after the save response omits the inactive choice", async () => {
+    const onChange = vi.fn();
+    const form = (value: Record<string, unknown>) => (
+      <SchemaForm
+        schema={CODER}
+        value={value}
+        onChange={onChange}
+        idPrefix="coder"
+        rememberConditionalValues
+      />
+    );
+    const original = { harness: "claude_code", model: "anthropic:a" };
+    const { rerender } = render(form(original));
+    const user = userEvent.setup();
+
+    await user.click(screen.getByLabelText("Coding agent"));
+    await user.click(screen.getByRole("option", { name: "codex" }));
+    expect(onChange).toHaveBeenLastCalledWith({ harness: "codex", model: undefined });
+
+    rerender(form({ harness: "codex" }));
+    await user.click(screen.getByLabelText("Coding agent"));
+    await user.click(screen.getByRole("option", { name: "claude_code" }));
+    expect(onChange).toHaveBeenLastCalledWith(original);
+  });
+
   it("offers nothing for a value the map does not name", async () => {
     render(
       <SchemaForm
@@ -1210,6 +1301,71 @@ describe("x-enum-when", () => {
     );
     await userEvent.click(screen.getByLabelText("Model"));
     expect(screen.queryByRole("option", { name: /anthropic|openai/ })).toBeNull();
+  });
+});
+
+describe("a field of per-tool budgets", () => {
+  const BUDGETS: JsonSchema = {
+    type: "object",
+    properties: {
+      per_tool: {
+        type: "object",
+        title: "Most calls per tool",
+        additionalProperties: { type: "integer" },
+        "x-widget": "tool-budgets",
+      },
+    },
+  };
+  const CHOICES = [{ id: "email.send", label: "Email · send" }];
+
+  it("is the budget editor rather than a text box", () => {
+    render(
+      <SchemaForm
+        idPrefix="run_limits"
+        schema={BUDGETS}
+        value={{ per_tool: { "email.send": 3 } }}
+        onChange={vi.fn()}
+        toolChoices={CHOICES}
+      />,
+    );
+
+    expect(screen.getByText("Email · send")).toBeVisible();
+    expect(screen.getByRole("spinbutton")).toHaveValue(3);
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("writes the edited budgets back under the field, by tool id", () => {
+    const onChange = vi.fn();
+    render(
+      <SchemaForm
+        idPrefix="run_limits"
+        schema={BUDGETS}
+        value={{ per_tool: { "email.send": 3 } }}
+        onChange={onChange}
+        toolChoices={CHOICES}
+      />,
+    );
+
+    fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "9" } });
+
+    expect(onChange).toHaveBeenLastCalledWith({ per_tool: { "email.send": 9 } });
+  });
+
+  it("drops the field when the last budget is removed", async () => {
+    const onChange = vi.fn();
+    render(
+      <SchemaForm
+        idPrefix="run_limits"
+        schema={BUDGETS}
+        value={{ per_tool: { "email.send": 3 } }}
+        onChange={onChange}
+        toolChoices={CHOICES}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /Remove limit/ }));
+
+    expect(onChange.mock.lastCall?.[0]).toEqual({ per_tool: undefined });
   });
 });
 
@@ -1432,6 +1588,40 @@ it("presents browser connections as one icon card choice and writes the selected
   expect(change).toHaveBeenCalledWith(expect.objectContaining({ connection: "local" }));
 });
 
+it("shows the default sandbox and describes parallel coding in cloud and desktop modes", () => {
+  function CodingModes() {
+    const copyFor = useCapabilityFieldCopy("coding_agent");
+    return (
+      <SchemaForm
+        schema={{
+          type: "object",
+          properties: {
+            runs_on: {
+              type: "string",
+              enum: ["sandbox", "personal_sandbox", "this_computer"],
+              default: "sandbox",
+              "x-widget": "coding-environment",
+            },
+          },
+        }}
+        copyFor={copyFor}
+        value={{}}
+        onChange={vi.fn()}
+        idPrefix="coding-modes"
+      />
+    );
+  }
+  render(<CodingModes />);
+  const sandbox = screen.getByRole("radio", { name: "In the agent's sandbox", checked: true });
+  expect(sandbox).toHaveAccessibleDescription(/workspace.*organization/);
+  expect(
+    screen.getByRole("radio", { name: "Private cloud task with my account" }),
+  ).toHaveAccessibleDescription(/Claude Code and Codex in parallel in separate containers/);
+  expect(screen.getByRole("radio", { name: "On this computer" })).toHaveAccessibleDescription(
+    /Claude Code and Codex in parallel in separate sessions/,
+  );
+});
+
 it("offers local Codex read-only and clears it when returning to a sandbox", async () => {
   const schema: JsonSchema = {
     type: "object",
@@ -1529,4 +1719,106 @@ it("renders the catalog logo for Keenable in a search-engine choice", () => {
   expect(mark?.style.maskImage).toBe('url("/api/catalog/icons/keenable")');
   expect(mark?.style.backgroundColor).toBe("currentcolor");
   expect(screen.getByRole("combobox")).toHaveTextContent("Keenable");
+});
+
+it.each(["", "https://approved.example"])(
+  "keeps managed CDP optional without hiding its explicit editor (%s)",
+  async (endpoint) => {
+    const onChange = vi.fn();
+    render(
+      <SchemaForm
+        schema={{
+          type: "object",
+          properties: {
+            cdp_url: {
+              type: "string",
+              title: "DevTools endpoint",
+              "x-advanced": true,
+              "x-managed-browser": true,
+            },
+          },
+        }}
+        value={{ cdp_url: endpoint }}
+        onChange={onChange}
+        idPrefix="managed"
+      />,
+    );
+    const disclosure = screen.getByText("Advanced settings").closest("details");
+    expect(disclosure?.hasAttribute("open")).toBe(Boolean(endpoint));
+    expect(screen.getByLabelText("DevTools endpoint")).toHaveValue(endpoint);
+    if (!endpoint) await userEvent.click(screen.getByText("Advanced settings"));
+    expect(screen.getByLabelText("DevTools endpoint")).toBeVisible();
+  },
+);
+
+const LINE_LIST_SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    folders: {
+      anyOf: [{ type: "array", items: { type: "string" } }, { type: "null" }],
+      title: "Folders",
+      "x-textarea": true,
+    },
+    tags: { type: "array", items: { type: "string" }, title: "Tags" },
+  },
+};
+
+describe("SchemaForm · a text-area list of strings", () => {
+  it("keeps a folder name with a space as one entry", async () => {
+    const onChange = vi.fn();
+    render(<SchemaForm schema={LINE_LIST_SCHEMA} value={{}} onChange={onChange} idPrefix="s" />);
+
+    await userEvent.type(screen.getByLabelText(/Folders/), "/Team Docs");
+
+    expect(onChange).toHaveBeenLastCalledWith({ folders: ["/Team Docs"] });
+  });
+
+  it("keeps a comma inside an entry", async () => {
+    const onChange = vi.fn();
+    render(<SchemaForm schema={LINE_LIST_SCHEMA} value={{}} onChange={onChange} idPrefix="s" />);
+
+    await userEvent.type(screen.getByLabelText(/Folders/), "/Reports, 2026");
+
+    expect(onChange).toHaveBeenLastCalledWith({ folders: ["/Reports, 2026"] });
+  });
+
+  it("starts a new entry on Enter and shows a stored list one per line", async () => {
+    const onChange = vi.fn();
+    render(
+      <SchemaForm
+        schema={LINE_LIST_SCHEMA}
+        value={{ folders: ["/a"] }}
+        onChange={onChange}
+        idPrefix="s"
+      />,
+    );
+
+    const field = screen.getByLabelText(/Folders/);
+    expect(field).toHaveValue("/a");
+    await userEvent.type(field, "{Enter}/b");
+
+    expect(field).toHaveValue("/a\n/b");
+    expect(onChange).toHaveBeenLastCalledWith({ folders: ["/a", "/b"] });
+  });
+
+  it("drops blank lines and stores nothing for a blank field", async () => {
+    const onChange = vi.fn();
+    render(<SchemaForm schema={LINE_LIST_SCHEMA} value={{}} onChange={onChange} idPrefix="s" />);
+
+    const field = screen.getByLabelText(/Folders/);
+    await userEvent.type(field, "/a{Enter}{Enter}  /b  ");
+    expect(onChange).toHaveBeenLastCalledWith({ folders: ["/a", "/b"] });
+
+    await userEvent.clear(field);
+    expect(onChange).toHaveBeenLastCalledWith({ folders: undefined });
+  });
+
+  it("leaves a list field without the flag splitting on commas", async () => {
+    const onChange = vi.fn();
+    render(<SchemaForm schema={LINE_LIST_SCHEMA} value={{}} onChange={onChange} idPrefix="s" />);
+
+    await userEvent.type(screen.getByLabelText(/Tags/), "a, b");
+
+    expect(onChange).toHaveBeenLastCalledWith({ tags: ["a", "b"] });
+  });
 });

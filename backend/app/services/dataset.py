@@ -20,7 +20,6 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import JsonValue, ValidationError
-from pydantic_ai_harness.guardrails.detectors import redact_secrets
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +27,7 @@ from app.agents.isolation import capability_tools
 from app.agents.spec import AgentSpec
 from app.agents.system_agents import CASE_GENERATOR, IMPROVER, JUDGE
 from app.core.audit import record_audit
+from app.core.blocking import run_blocking
 from app.core.config import settings
 from app.core.exceptions import (
     AlreadyExistsError,
@@ -40,6 +40,7 @@ from app.core.exceptions import (
 from app.core.exceptions import ValidationError as InvalidCaseError
 from app.core.field_errors import field_problems, refused_field
 from app.core.permissions import AuthContext, Perm, Scope
+from app.core.redaction import redact_secrets
 from app.db.locks import LockScope, hold_subject
 from app.db.models.case_generation import CaseOrigin
 from app.db.models.conversation import Message
@@ -49,6 +50,7 @@ from app.repositories import (
     agent_repo,
     agent_run_repo,
     case_generation_repo,
+    case_key_draft_repo,
     conversation_repo,
     credential_repo,
     dataset_repo,
@@ -56,6 +58,7 @@ from app.repositories import (
     personal_data_repo,
     promotion_gate_repo,
     resource_grant_repo,
+    run_outcome_repo,
     user_repo,
 )
 from app.schemas.dataset import (
@@ -78,8 +81,9 @@ from app.schemas.dataset import (
     DatasetVersionList,
     DatasetVersionRead,
     EditedCaseContent,
+    StoredCaseContent,
 )
-from app.schemas.dataset_helpers import DatasetHelperDefaults, DatasetHelpers
+from app.schemas.dataset_helpers import DatasetHelperDefaults, DatasetHelpers, DatasetHelpersRead
 from app.schemas.resource_grant import as_visibility
 from app.schemas.scoring import DatasetScoring, ExpectedToolCall
 from app.services import dataset_files
@@ -87,14 +91,18 @@ from app.services.access import DATASET, accessible_ids, resolve_access, visible
 from app.services.conversation import ConversationService
 from app.services.exporting import MAX_EXPORT_ROWS, ExportResult, stamp
 from app.services.model_outputs import model_outputs
+from app.services.monetary import MonetaryService
+from app.services.scorers import every_call_kept
 
 logger = logging.getLogger(__name__)
 
 # The most cases one dataset holds. The export cap, so every version of every
 # dataset can always be exported whole.
+from app.services.authz import PrincipalService
 from app.services.improvement_data import case_partition
 
 MAX_CASES = MAX_EXPORT_ROWS
+_HELPER_AUTHORSHIP = {"instructions_updated_by", "instructions_updated_at"}
 _MAX_REPLY_STEPS = 50
 _MAX_EXPECTED_CALLS = 50
 
@@ -145,6 +153,12 @@ def _refuse_past_ceiling(held: int, adding: int) -> None:
         )
 
 
+def _read_import(content: bytes, fmt: DatasetFileFormat) -> list[tuple[dict[str, Any], int]]:
+    """An import's cases as their rows' fields, each redacted, with how many values it
+    redacted. Pure, and run in a thread."""
+    return [redacted_case(case) for case in dataset_files.parse(content, fmt)]
+
+
 @dataclass(frozen=True)
 class GeneratedCase:
     """A generated case on its way into a dataset, with what it was drafted from."""
@@ -186,7 +200,7 @@ def proposals_hidden_from(ctx: AuthContext) -> str | None:
     A draft from chats paraphrases what somebody else asked an agent, which only
     a reader of runs may see - the same gate drafting from chats takes.
     """
-    return None if ctx.has(Perm.RUNS_VIEW) else CaseOrigin.CONVERSATION.value
+    return None if PrincipalService.holds(ctx, Perm.RUNS_VIEW) else CaseOrigin.CONVERSATION.value
 
 
 def redact_credentials(text: str | None) -> tuple[str | None, int]:
@@ -199,18 +213,24 @@ def redact_credentials(text: str | None) -> tuple[str | None, int]:
     return verdict.replacement, verdict.replacement.count("[redacted:")
 
 
-def _redact_json(value: JsonValue) -> tuple[JsonValue, int]:
+def redact_json(value: JsonValue) -> tuple[JsonValue, int]:
+    """Every string in `value`, a key as much as a value, redacted as :func:`redact_credentials`
+    redacts text, and how many were."""
     if isinstance(value, str):
         cleaned, found = redact_credentials(value)
         return cleaned, found
     if isinstance(value, list):
-        items = [_redact_json(item) for item in value]
+        items = [redact_json(item) for item in value]
         return [item for item, _ in items], sum(found for _, found in items)
     if isinstance(value, dict):
-        entries = {key: _redact_json(item) for key, item in value.items()}
-        return {key: item for key, (item, _) in entries.items()}, sum(
-            found for _, found in entries.values()
-        )
+        redacted: dict[str, JsonValue] = {}
+        total = 0
+        for key, item in value.items():
+            cleaned_key, key_found = redact_credentials(key)
+            cleaned, found = redact_json(item)
+            redacted[cleaned_key or key] = cleaned
+            total += key_found + found
+        return redacted, total
     return value, 0
 
 
@@ -231,13 +251,13 @@ def redacted_case(content: DatasetCaseContent) -> tuple[dict[str, Any], int]:
         turn["content"], count = redact_credentials(turn["content"])
         found += count
     for call in data["expected_tool_calls"]:
-        call["args"], count = _redact_json(call["args"])
+        call["args"], count = redact_json(call["args"])
         found += count
     for check in data["checks"]:
         for key in [key for key in check if key != "type"]:
-            check[key], count = _redact_json(check[key])
+            check[key], count = redact_json(check[key])
             found += count
-    data["tags"], count = _redact_json(data["tags"])
+    data["tags"], count = redact_json(data["tags"])
     found += count
     return data, found
 
@@ -290,7 +310,7 @@ type RunNeed = Literal["runs:view", "datasets:run"]
 def _run_needs(ctx: AuthContext, *, may_run: bool) -> list[RunNeed]:
     """What the caller lacks to run a dataset: starting an eval or scoring needs both."""
     needs: list[RunNeed] = []
-    if not ctx.has(Perm.RUNS_VIEW):
+    if not PrincipalService.holds(ctx, Perm.RUNS_VIEW):
         needs.append("runs:view")
     if not may_run:
         needs.append("datasets:run")
@@ -324,7 +344,7 @@ def _dataset_read(
         run_needs=run_needs,
         pending_proposals=pending if can_edit else 0,
         scoring=DatasetScoring.model_validate(dataset.scoring),
-        helper_settings=DatasetHelpers.model_validate(dataset.helper_settings or {}),
+        helper_settings=DatasetHelpersRead.model_validate(dataset.helper_settings or {}),
         helper_defaults=DatasetHelperDefaults(
             judge=JUDGE.instructions,
             generator=CASE_GENERATOR.instructions,
@@ -413,7 +433,10 @@ class DatasetService:
         return names
 
     async def read(self, ctx: AuthContext, dataset_id: UUID) -> DatasetRead:
-        dataset = await self.get(ctx, dataset_id)
+        return await self.describe(ctx, await self.get(ctx, dataset_id))
+
+    async def describe(self, ctx: AuthContext, dataset: Dataset) -> DatasetRead:
+        """Serialize the row already authorized for this read or write."""
         can_edit = await self._can_edit(ctx, dataset)
         pending = (await self._pending(ctx, [dataset.id])).get(dataset.id, 0) if can_edit else 0
         stats = await self._stats(ctx, [dataset])
@@ -462,10 +485,9 @@ class DatasetService:
         that run's question - read from the run, so the question itself never
         travels in a URL. A run the caller may not read narrows to nothing.
 
-        Scoped like every shared resource: a role reaching the whole organization
-        lists everything, anyone else their own, the org-visible ones and those
-        shared with them - the set :func:`resolve_access` admits one row at a
-        time. `can_edit` costs one grant query for the page, not one per row.
+        Apply the role's view scope and explicit grants before counting and paging.
+        The shared tab narrows that set to rows shared by others. `can_edit` costs
+        one grant query for the page, not one per row.
         """
         asking = None
         if asked_by_run is not None:
@@ -499,12 +521,12 @@ class DatasetService:
             self.db,
             organization_id=ctx.organization_id,
             user_id=ctx.subject_id,
-            see_all=shared is None,
+            view_scope=PrincipalService.scope_for(ctx, Perm.DATASETS_VIEW),
             shared_ids=grant_ids,
             shared_with_me=shared_with_me,
-            edit_scope=ctx.scope_for(Perm.DATASETS_EDIT) if editable else None,
+            edit_scope=PrincipalService.scope_for(ctx, Perm.DATASETS_EDIT) if editable else None,
             edit_ids=edit_ids,
-            run_scope=ctx.scope_for(Perm.DATASETS_RUN) if runnable else None,
+            run_scope=PrincipalService.scope_for(ctx, Perm.DATASETS_RUN) if runnable else None,
             run_ids=run_ids,
             search=search,
             judge_id=judge_id,
@@ -547,7 +569,7 @@ class DatasetService:
         kept no question. Redacted as a case's input is when it is stored, so a
         question holding a credential still finds the case taken from it.
         """
-        if not ctx.has(Perm.RUNS_VIEW):
+        if not PrincipalService.holds(ctx, Perm.RUNS_VIEW):
             return None
         question = await conversation_repo.question_of_run(
             self.db, run_id=run_id, organization_id=ctx.organization_id
@@ -606,7 +628,7 @@ class DatasetService:
             target_id=str(dataset.id),
             details={"name": dataset.name},
         )
-        return await self.read(ctx, dataset.id)
+        return await self.describe(ctx, dataset)
 
     async def update(self, ctx: AuthContext, dataset_id: UUID, data: DatasetUpdate) -> DatasetRead:
         """Update dataset metadata and helper settings without changing its case version."""
@@ -616,6 +638,15 @@ class DatasetService:
             if changes_helpers
             else await self.get(ctx, dataset_id, perm=Perm.DATASETS_EDIT)
         )
+        if (
+            dataset.skill_id is not None
+            and data.improvement_holdout_share is not None
+            and data.improvement_holdout_share != 1
+        ):
+            raise refused_field(
+                "improvement_holdout_share",
+                "Every question of a skill's own test set is held out, so its share stays 1",
+            )
         update_data = writable(data, over=Dataset)
         if changes_helpers:
             kept = DatasetHelpers.model_validate(dataset.helper_settings or {})
@@ -627,11 +658,19 @@ class DatasetService:
                     ("improver", data.helper_settings.improver, kept.improver),
                 ):
                     if name in data.helper_settings.model_fields_set:
-                        setattr(
-                            kept,
-                            name,
-                            current.model_copy(update=helper.model_dump(exclude_unset=True)),
-                        )
+                        changes = helper.model_dump(exclude_unset=True, exclude=_HELPER_AUTHORSHIP)
+                        merged = current.model_copy(update=changes)
+                        if (
+                            "instructions" in changes
+                            and changes["instructions"] != current.instructions
+                        ):
+                            merged = merged.model_copy(
+                                update={
+                                    "instructions_updated_by": ctx.subject_id,
+                                    "instructions_updated_at": datetime.now(UTC),
+                                }
+                            )
+                        setattr(kept, name, merged)
             update_data["helper_settings"] = kept.model_dump(mode="json")
         if data.helper_settings is not None:
             for name, helper in (
@@ -673,7 +712,7 @@ class DatasetService:
             target_id=str(dataset.id),
             details={"name": updated.name, "fields": sorted(update_data)},
         )
-        return await self.read(ctx, updated.id)
+        return await self.describe(ctx, updated)
 
     async def delete(self, ctx: AuthContext, dataset_id: UUID) -> None:
         """Delete a dataset with every version and case it held.
@@ -701,6 +740,9 @@ class DatasetService:
             organization_id=ctx.organization_id,
             resource_type=DATASET.key,
             resource_id=dataset.id,
+        )
+        await case_key_draft_repo.delete_for_dataset(
+            self.db, organization_id=ctx.organization_id, dataset_id=dataset.id
         )
         await dataset_repo.delete(self.db, dataset)
         await record_audit(
@@ -756,7 +798,9 @@ class DatasetService:
         """A page of the cases one version holds - the newest version unless one is named.
 
         `same_input` narrows to the cases asking that question, as a new case is
-        checked for one already there; `total` then counts the matches on this page.
+        checked for one already there; `total` then counts every match.
+        A case the caller reads masked is never a match, so a guess cannot be
+        confirmed against a question they may not read.
         It is redacted as a case's input is when stored, so a question holding a
         credential still finds the case asking it.
         """
@@ -764,15 +808,22 @@ class DatasetService:
         held = await self._version(ctx, dataset, version)
         if held is None:
             return DatasetCaseList(items=[], total=0, version=0)
-        cases = await dataset_repo.list_cases(
-            self.db,
-            held.id,
-            organization_id=ctx.organization_id,
-            skip=skip,
-            limit=limit,
-            same_input=redact_credentials(same_input)[0],
-        )
-        total = held.case_count if same_input is None else len(cases)
+        if same_input is None:
+            cases = await dataset_repo.list_cases(
+                self.db, held.id, organization_id=ctx.organization_id, skip=skip, limit=limit
+            )
+            total = held.case_count
+        else:
+            matches = await dataset_repo.list_cases(
+                self.db,
+                held.id,
+                organization_id=ctx.organization_id,
+                limit=None,
+                same_input=redact_credentials(same_input)[0],
+            )
+            masked = await self.masked_case_ids(ctx, matches)
+            readable = [case for case in matches if case.id not in masked]
+            cases, total = readable[skip : skip + limit], len(readable)
         return DatasetCaseList(
             items=await self.case_reads(ctx, cases), total=total, version=held.number
         )
@@ -787,18 +838,11 @@ class DatasetService:
         A removed source fails closed, since no conversation remains to authorize.
         """
         reads = [_case_read(case) for case in cases]
-        if ctx.has(Perm.RUNS_VIEW):
-            return reads
-        readable = await ConversationService(self.db).readable(
-            ctx,
-            {case.source_conversation_id for case in cases if case.source_conversation_id},
-        )
+        masked = await self.masked_case_ids(ctx, cases)
         for case, read in zip(cases, reads, strict=True):
-            if case.source != CaseSource.CONVERSATION.value and case.source_conversation_id is None:
+            if case.id not in masked:
                 continue
-            if case.source_conversation_id in readable:
-                continue
-            read.input = "From a conversation you cannot open"
+            read.input = "Source unavailable or origin unverified"
             read.history = []
             read.reference_answer = None
             read.counter_example = None
@@ -808,22 +852,56 @@ class DatasetService:
             read.masked = True
         return reads
 
+    async def masked_case_ids(self, ctx: AuthContext, cases: Sequence[DatasetCase]) -> set[UUID]:
+        """The revisions among `cases` this caller reads masked: taken from a conversation
+        they may not open. Anything computed over case text for this caller leaves them out,
+        or it would confirm what the mask hides.
+
+        The flag also conservatively protects legacy generated revisions of unknown
+        origin. Source and conversation links protect a revision from an older writer;
+        the upgrade requires old writers to stop before its backfill runs.
+        """
+        if PrincipalService.holds(ctx, Perm.RUNS_VIEW):
+            return set()
+        readable = await ConversationService(self.db).readable(
+            ctx,
+            {case.source_conversation_id for case in cases if case.source_conversation_id},
+        )
+        return {
+            case.id
+            for case in cases
+            if (
+                case.from_conversation
+                or case.source == CaseSource.CONVERSATION.value
+                or case.source_conversation_id is not None
+            )
+            and case.source_conversation_id not in readable
+        }
+
     async def source_privacy(self, ctx: AuthContext, message_id: UUID) -> DatasetSourcePrivacy:
         """Warn before a curator copies another person's private conversation.
 
         Uses the same source access as Add to dataset, and exposes no owner metadata
-        unless the caller may read the conversation or its recorded runs.
+        unless the caller may read the conversation or its recorded runs. A message
+        in another organization, or in a conversation the caller may not read, is
+        refused exactly as an unknown id is, so neither its existence nor its
+        conversation can be probed.
         """
         message = await conversation_repo.get_message_by_id(self.db, message_id)
-        if message is None or (not ctx.has(Perm.RUNS_VIEW) and ctx.user_id is None):
+        if message is None or (
+            not PrincipalService.holds(ctx, Perm.RUNS_VIEW) and ctx.user_id is None
+        ):
             raise NotFoundError(message="Message not found")
-        conversation = await ConversationService(self.db).get_conversation(
-            message.conversation_id,
-            organization_id=ctx.organization_id,
-            user_id=None if ctx.has(Perm.RUNS_VIEW) else ctx.subject_id,
-            ctx=ctx,
-            include_favourite=False,
-        )
+        try:
+            conversation = await ConversationService(self.db).get_conversation(
+                message.conversation_id,
+                organization_id=ctx.organization_id,
+                user_id=None if PrincipalService.holds(ctx, Perm.RUNS_VIEW) else ctx.subject_id,
+                ctx=ctx,
+                include_favourite=False,
+            )
+        except NotFoundError:
+            raise NotFoundError(message="Message not found") from None
         private = (
             conversation.project_id is None
             and conversation.user_id is not None
@@ -964,18 +1042,25 @@ class DatasetService:
         **provenance: UUID | None,
     ) -> DatasetCase:
         identity = case_id or uuid.uuid4()
+        chat = ("source_run_id", "source_conversation_id", "source_message_id")
         return DatasetCase(
             id=uuid.uuid4(),
             dataset_id=dataset.id,
             organization_id=ctx.organization_id,
             case_id=identity,
             improvement_partition=partition
+            or ("holdout" if dataset.skill_id is not None else None)
             or case_partition(identity, dataset.improvement_holdout_share),
             source=source.value,
             created_by_user_id=ctx.subject_id,
             asked_by_user_id=authorship.asked_by,
             history_author_ids=authorship.history_for(len(fields.get("history") or [])),
             noted_by_user_id=authorship.noted_by,
+            from_conversation=source is CaseSource.CONVERSATION
+            or authorship.asked_by is not None
+            or authorship.noted_by is not None
+            or any(author is not None for author in authorship.history)
+            or any(provenance.get(link) is not None for link in chat),
             **fields,
             **provenance,
         )
@@ -997,6 +1082,11 @@ class DatasetService:
             # Checked again under the lock: two requests for the same answer
             # both pass the check made before it, and the second would add a twin.
             await self._refuse_held_answer(ctx, previous, message_id)
+        content = content.model_copy(
+            update={
+                "checks": await MonetaryService(self.db).checks(ctx.organization_id, content.checks)
+            }
+        )
         fields, redacted = redacted_case(content)
         case = self._revision(
             ctx, dataset, fields, source=source, authorship=authorship, partition=None, **provenance
@@ -1113,8 +1203,12 @@ class DatasetService:
         previous = await self._version(ctx, dataset, None)
         revisions: list[DatasetCase] = []
         redacted = 0
+        monetary = MonetaryService(self.db)
         for case in cases:
-            fields, found = redacted_case(case.content)
+            content = case.content.model_copy(
+                update={"checks": await monetary.checks(ctx.organization_id, case.content.checks)}
+            )
+            fields, found = redacted_case(content)
             redacted += found
             revisions.append(
                 self._revision(
@@ -1170,11 +1264,23 @@ class DatasetService:
             noted_by=(
                 None
                 if note is None or case.source_run_id is None
-                else await message_rating_repo.noter_of(
-                    self.db, case.source_run_id, note, organization_id=ctx.organization_id
-                )
+                else await self._noter_of(ctx, case.source_run_id, note)
             ),
         )
+
+    async def _noter_of(self, ctx: AuthContext, run_id: UUID, note: str) -> UUID | None:
+        """Who wrote a case's note: a comment on the run's answer, or its `bad` outcome."""
+        rater = await message_rating_repo.noter_of(
+            self.db, run_id, note, organization_id=ctx.organization_id
+        )
+        if rater is not None:
+            return rater
+        outcome = (
+            await run_outcome_repo.bad_notes_for_runs(
+                self.db, [run_id], organization_id=ctx.organization_id
+            )
+        ).get(run_id)
+        return outcome[1] if outcome is not None and outcome[0] == note.strip() else None
 
     async def _held_case(
         self, ctx: AuthContext, dataset: Dataset, case_id: UUID
@@ -1193,6 +1299,27 @@ class DatasetService:
                 details={"dataset_id": dataset.id, "case_id": case_id},
             )
         return previous, found[0], found[1]
+
+    async def editable_case(
+        self, ctx: AuthContext, dataset_id: UUID, case_id: UUID
+    ) -> tuple[Dataset, DatasetCase]:
+        """The dataset and its newest revision of a case, for an editor who can read its text.
+
+        Raises:
+            NotFoundError: As :meth:`get` does, or when the newest version holds no
+                such case.
+            AuthorizationError: Without `datasets:edit`, or when the case's text is
+                masked because its source conversation is not readable.
+        """
+        dataset = await self.get(ctx, dataset_id, perm=Perm.DATASETS_EDIT)
+        _, current, _ = await self._held_case(ctx, dataset, case_id)
+        [visible] = await self.case_reads(ctx, [current])
+        if visible.masked:
+            raise AuthorizationError(
+                message="The source conversation must be readable before its text can be read",
+                details={"permission": "runs:view"},
+            )
+        return dataset, current
 
     async def read_case(
         self, ctx: AuthContext, dataset_id: UUID, case_id: UUID, *, version: int | None = None
@@ -1242,7 +1369,7 @@ class DatasetService:
         hidden_fields = data.model_fields_set - {"tags", "order_mode"}
         if visible.masked and hidden_fields:
             raise AuthorizationError(
-                message="The source conversation must be readable before its text can be edited",
+                message="Access to the protected source is required before its text can be edited",
                 details={"permission": "runs:view", "fields": sorted(hidden_fields)},
             )
         merged = {
@@ -1260,6 +1387,15 @@ class DatasetService:
                 message="This edit leaves a case that is not valid",
                 details={"fields": field_problems(exc.errors(), root="")},
             ) from None
+        content = content.model_copy(
+            update={
+                "checks": await MonetaryService(self.db).checks(
+                    ctx.organization_id,
+                    content.checks,
+                    previous=StoredCaseContent.model_validate(current).checks,
+                )
+            }
+        )
         fields, redacted = redacted_case(content)
         provenance = {
             "source_run_id": current.source_run_id,
@@ -1281,6 +1417,7 @@ class DatasetService:
             ),
             **provenance,
         )
+        revision.from_conversation = revision.from_conversation or current.from_conversation
         if data.input is None:
             # Still the placeholder an erasure left, so still not worth asking.
             revision.anonymised_at = current.anonymised_at
@@ -1313,18 +1450,24 @@ class DatasetService:
     ) -> DatasetVersionRead:
         """Append every case in a CSV or JSONL file, as one new version.
 
-        The file is parsed, measured against the ceiling and redacted before the
-        dataset is locked, so a large upload holds up nobody else's edit; and it is
-        refused whole if any row is wrong (see :func:`dataset_files.parse`). The
-        ceiling is checked again under the lock, against the count it guards.
+        The file is parsed and redacted on the bounded file pool, off the event loop, and
+        measured against the ceiling before the dataset is locked, so a large
+        upload holds up neither the API nor anybody else's edit; and it is refused
+        whole if any row is wrong (see :func:`dataset_files.parse`). The ceiling is
+        checked again under the lock, against the count it guards.
         """
         current = await self.get(ctx, dataset_id, perm=Perm.DATASETS_EDIT)
-        cases = dataset_files.parse(content, dataset_files.format_of(filename, fmt))
+        cases = await run_blocking(_read_import, content, dataset_files.format_of(filename, fmt))
         _refuse_past_ceiling(current.case_count, len(cases))
         revisions: list[DatasetCase] = []
         redacted = 0
-        for case in cases:
-            fields, found = redacted_case(case)
+        monetary = MonetaryService(self.db)
+        for fields, found in cases:
+            parsed_case = DatasetCaseContent.model_validate(fields)
+            normalized = await monetary.checks(
+                ctx.organization_id, parsed_case.checks, preserve_terms=True
+            )
+            fields["checks"] = [check.model_dump(mode="json") for check in normalized]
             redacted += found
             revisions.append(self._revision(ctx, current, fields, source=CaseSource.IMPORT))
         dataset = await self._locked(ctx, dataset_id)
@@ -1438,7 +1581,7 @@ class DatasetService:
         message = await conversation_repo.get_message_by_id(self.db, message_id)
         if message is None:
             raise missing
-        reads_every_run = ctx.scope_for(Perm.RUNS_VIEW) >= Scope.ALL
+        reads_every_run = PrincipalService.scope_for(ctx, Perm.RUNS_VIEW) >= Scope.ALL
         try:
             conversation = await ConversationService(self.db).get_conversation(
                 message.conversation_id,
@@ -1510,6 +1653,22 @@ class DatasetService:
             self.db, message_ids=[turn.id for turn in reply], organization_id=ctx.organization_id
         )
         noted = next((notes[turn.id] for turn in reversed(reply) if turn.id in notes), None)
+        if noted is None:
+            # What came of the answer later says what was wrong with it, when
+            # nobody said so on the answer itself.
+            outcomes = await run_outcome_repo.bad_notes_for_runs(
+                self.db,
+                list({turn.run_id for turn in reply if turn.run_id is not None}),
+                organization_id=ctx.organization_id,
+            )
+            noted = next(
+                (
+                    outcomes[run]
+                    for turn in reversed(reply)
+                    if (run := turn.run_id) is not None and run in outcomes
+                ),
+                None,
+            )
         shown = earlier[:asked][-MAX_HISTORY_TURNS:] if with_history else []
         speakers = await self._speakers(
             [*shown, earlier[asked]],
@@ -1706,7 +1865,11 @@ class DatasetService:
         self, ctx: AuthContext, run_id: UUID | None, reply: list[Message]
     ) -> list[str]:
         """The tools a good reply called that a case should expect: those that succeeded
-        and that the answering agent's spec does not declare read-only."""
+        and that the answering agent's spec does not declare read-only.
+
+        A code-mode script stands for the calls it made, as it does when the case is
+        graded (`scored_calls`). A script whose run did not keep every call drafts no
+        expectation: the calls left out may be the ones a case should expect."""
         calls = await conversation_repo.tool_calls_of_messages(self.db, [turn.id for turn in reply])
         reads: set[str] = set()
         run = (
@@ -1721,8 +1884,15 @@ class DatasetService:
             if version is not None:
                 tools = capability_tools(AgentSpec.model_validate(version.spec))
                 reads = {name for name, tool in tools.items() if tool.read_only}
-        return [
-            call.tool_name
-            for call in calls
-            if call.status == "completed" and call.tool_name not in reads
-        ]
+        if not every_call_kept(calls):
+            return []
+        succeeded: list[str] = []
+        for call in calls:
+            script = [] if call.script_calls is None else call.script_calls["calls"]
+            if script:
+                succeeded.extend(
+                    entry["tool_name"] for entry in script if entry["outcome"] == "success"
+                )
+            elif call.status == "completed":
+                succeeded.append(call.tool_name)
+        return [name for name in succeeded if name not in reads]

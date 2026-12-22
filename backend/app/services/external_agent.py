@@ -23,7 +23,7 @@ from app.core.exceptions import (
 )
 from app.core.field_errors import refused_field
 from app.core.permissions import AuthContext, Perm, Scope
-from app.core.secret_kinds import SecretKind
+from app.core.secret_kinds import NOT_STORED_FOR_ADDRESS, SecretKind, may_send
 from app.db.models.external_agent import ExternalAgent
 from app.repositories import external_agent_repo
 from app.schemas.a2a import AgentCard
@@ -35,6 +35,7 @@ from app.schemas.external_agent import (
 )
 from app.services.a2a_client import A2AClientError, fetch_card
 from app.services.agent_registry import slugify
+from app.services.authz import PrincipalService
 from app.services.organization_secret import OrganizationSecretService
 
 MAX_DESCRIPTION_CHARS = 1000
@@ -73,8 +74,9 @@ def _described(card: AgentCard) -> str:
 
 
 def _may_change(ctx: AuthContext, agent: ExternalAgent) -> bool:
-    return agent.created_by_user_id == ctx.subject_id or (
-        ctx.scope_for(Perm.AGENTS_EDIT) is Scope.ALL
+    scope = PrincipalService.scope_for(ctx, Perm.AGENTS_EDIT)
+    return scope is Scope.ALL or (
+        scope is not Scope.NONE and agent.created_by_user_id == ctx.subject_id
     )
 
 
@@ -108,10 +110,14 @@ class ExternalAgentService:
                 details={"slug": slug},
             )
         if data.secret_id is not None:
-            await OrganizationSecretService(self.db).get_usable(
+            secret = await OrganizationSecretService(self.db).get_usable(
                 ctx, data.secret_id, kind=SecretKind.API_KEY
             )
             _refuse_cleartext(card, field="card_url")
+            if not may_send(secret.endpoints, card.url):
+                raise refused_field(
+                    "card_url", f"This agent answers at {_host(card.url)}. {NOT_STORED_FOR_ADDRESS}"
+                )
         try:
             # A savepoint, so a registration that lost the race for the handle
             # rolls back its own insert rather than the caller's whole session.
@@ -148,24 +154,39 @@ class ExternalAgentService:
             target_id=str(agent.id),
             details={"endpoint_host": _host(card.url)},
         )
-        return read(agent, can_manage=True)
+        return read(agent, can_manage=_may_change(ctx, agent))
 
     async def refresh(self, ctx: AuthContext, agent_id: UUID) -> ExternalAgentRead:
         """Read the card again - a remote agent changes on its own side.
 
         A card that moves the agent to another host is audited as registering
-        was: that host now receives the organization's requests and its key.
+        was: that host now receives the organization's requests and its key. A
+        move to an address the key is not stored for is refused, and the agent
+        keeps its endpoint.
         """
         agent = await self._changeable(ctx, agent_id)
         # A refresh decides where the bound key is sent next, so whoever does it
         # must still be able to use that key - as registering it required.
-        if agent.secret_id is not None:
+        secret = (
             await OrganizationSecretService(self.db).get_usable(
                 ctx, agent.secret_id, kind=SecretKind.API_KEY
             )
+            if agent.secret_id is not None
+            else None
+        )
         card = await self._card(agent.card_url, typed=False)
-        if agent.secret_id is not None:
+        if secret is not None:
             _refuse_cleartext(card, field=None)
+            # The card is the remote side's to change; the key goes nowhere it
+            # was not stored for, so the agent stays where it was.
+            if not may_send(secret.endpoints, card.url):
+                raise BadRequestError(
+                    message=(
+                        f"The card now sends requests to {_host(card.url)}, an address "
+                        f"its key is not stored for. {NOT_STORED_FOR_ADDRESS}"
+                    ),
+                    details={"external_agent_id": agent_id},
+                )
         moved_from = _host(agent.endpoint_url)
         updated = await external_agent_repo.update(
             self.db,
@@ -187,7 +208,7 @@ class ExternalAgentService:
                 target_id=str(agent_id),
                 details={"from_host": moved_from, "endpoint_host": _host(card.url)},
             )
-        return read(updated, can_manage=True)
+        return read(updated, can_manage=_may_change(ctx, updated))
 
     async def delete(self, ctx: AuthContext, agent_id: UUID) -> None:
         """Remove a registration. An agent still delegating to it is refused at its next run."""
@@ -218,13 +239,13 @@ class ExternalAgentService:
 
         Raises:
             NotFoundError: If the organization has no such registration.
-            AuthorizationError: If it is somebody else's and the caller edits only
-                their own agents.
+            AuthorizationError: If the caller lacks agent edit access or only
+                edits their own registrations and this one belongs to another member.
         """
         agent = await self._get(ctx, agent_id)
         if not _may_change(ctx, agent):
             raise AuthorizationError(
-                message="Only whoever registered this remote agent, or an admin, may change it",
+                message="You cannot edit this remote agent registration",
                 details={"external_agent_id": str(agent_id)},
             )
         return agent

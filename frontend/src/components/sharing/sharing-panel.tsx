@@ -5,6 +5,7 @@ import { useTranslations } from "next-intl";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import {
+  Button,
   EntityAvatar,
   Select,
   SelectContent,
@@ -15,6 +16,7 @@ import {
 import { useGroups, useMembers, useSharing } from "@/hooks";
 import { useOrgStore } from "@/stores";
 import type { SharingResourceType, Visibility } from "@/types/sharing";
+import { ApiError, getErrorMessage } from "@/lib/api-error";
 import { AddShare } from "./add-share";
 import { GrantRow } from "./grant-row";
 
@@ -27,11 +29,6 @@ interface SharingPanelProps {
    * permission it is depends on the resource type.
    */
   canManage: boolean;
-  /**
-   * Whether the caller may give "including data", a page's level above edit: the
-   * server's answer for the page, so it is offered only to its owner or an Owner or Admin.
-   */
-  mayGrantEditData?: boolean;
   /** A page's data has no owner consent that would let it be shared; see `useSharing`. */
   onConsentRequired?: () => void;
 }
@@ -74,6 +71,8 @@ const LEGACY_TEAM = { value: "team" as Visibility, words: "visibilityTeam" };
 const RUNTIME_NOTE: Partial<Record<SharingResourceType, string>> = {
   secret: "secretRuntimeNote",
   collection: "collectionRuntimeNote",
+  workflow: "workflowRuntimeNote",
+  event_source: "eventSourceRuntimeNote",
 };
 
 /**
@@ -95,19 +94,31 @@ export function SharingPanel({
   resourceType,
   resourceId,
   canManage,
-  mayGrantEditData = false,
   onConsentRequired,
 }: SharingPanelProps) {
   const t = useTranslations("sharing");
   const ts = useTranslations("states");
+  const tc = useTranslations("common");
+  const tErrors = useTranslations("errors");
   const activeOrgId = useOrgStore((state) => state.activeOrgId) ?? "";
   const { members } = useMembers(activeOrgId);
   const { groups } = useGroups(activeOrgId);
-  const { sharing, isLoading, share, revoke, setVisibility } = useSharing(
+  const { sharing, isLoading, error, refetch, share, revoke, setVisibility } = useSharing(
     resourceType,
     resourceId,
     { onConsentRequired },
   );
+
+  const readFailure = error ? (
+    <div role="alert" className="border-destructive/25 space-y-2 rounded-xl border p-3 text-sm">
+      <p>{getErrorMessage(error, tErrors, t("failedLoadShares"))}</p>
+      <Button type="button" variant="outline" onClick={() => void refetch()}>
+        {tc("retry")}
+      </Button>
+    </div>
+  ) : null;
+  const accessRefused = error instanceof ApiError && [401, 403, 404].includes(error.status);
+  if (error && (!sharing || accessRefused)) return readFailure;
 
   if (isLoading || !sharing)
     return (
@@ -143,16 +154,21 @@ export function SharingPanel({
   const groupCandidates = groups.filter((group) => !shared.has(group.id));
   const owner = members.find((member) => member.user_id === sharing.owner_user_id);
   const runtimeNote = RUNTIME_NOTE[resourceType];
+  const payloadNotice = resourceType === "workflow" || resourceType === "event_source";
+  const audienceNotice = runtimeNote && (
+    <p className="text-muted-foreground text-xs">{t(runtimeNote)}</p>
+  );
   const options = [...VISIBILITY_OPTIONS, ...(sharing.visibility === "team" ? [LEGACY_TEAM] : [])];
   const current = options.find((option) => option.value === sharing.visibility) ?? options[0]!;
   const AccessIcon = sharing.visibility === "private" ? Lock : Building2;
 
   return (
     <div className="space-y-5">
+      {readFailure}
+      {payloadNotice && audienceNotice}
       {canManage && (
         <AddShare
           resourceType={resourceType}
-          mayGrantEditData={mayGrantEditData}
           members={memberCandidates}
           groups={groupCandidates}
           pending={share.isPending}
@@ -183,10 +199,6 @@ export function SharingPanel({
               key={grant.id}
               resourceType={resourceType}
               grant={grant}
-              mayGrantEditData={mayGrantEditData}
-              fullName={
-                members.find((member) => member.user_id === grant.subject_user_id)?.full_name
-              }
               groupIcon={groups.find((group) => group.id === grant.subject_group_id)?.icon ?? null}
               canManage={canManage}
               revoking={revoke.isPending}
@@ -216,7 +228,7 @@ export function SharingPanel({
             >
               <SelectTrigger
                 aria-label={t("generalAccess")}
-                className="-ml-2.5 h-8 w-auto gap-1.5 border-transparent bg-transparent px-2.5 font-medium shadow-none"
+                className="touch-hit -ml-2.5 h-10 w-auto gap-1.5 border-transparent bg-transparent px-2.5 font-medium shadow-none"
               >
                 <SelectValue />
               </SelectTrigger>
@@ -229,13 +241,15 @@ export function SharingPanel({
               </SelectContent>
             </Select>
             <p className="text-muted-foreground text-xs">
-              {t(`${current.words}Reaches`, { resource: resourceType })}
+              {resourceType === "workflow" && sharing.visibility === "private"
+                ? t("workflowPrivateReaches")
+                : t(`${current.words}Reaches`, { resource: resourceType })}
             </p>
           </div>
         </div>
       </section>
 
-      {runtimeNote && <p className="text-muted-foreground text-xs">{t(runtimeNote)}</p>}
+      {!payloadNotice && audienceNotice}
     </div>
   );
 }

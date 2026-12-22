@@ -1,5 +1,6 @@
 import { test, expect } from "./fixtures";
 import { AUTH_STATE, nowMatching, rowsAt, submitDialog } from "./helpers";
+import { expectTouchTarget } from "./touch-hit";
 import type { APIResponse, Page } from "@playwright/test";
 
 async function createdId(response: Pick<APIResponse, "ok" | "status" | "json">): Promise<string> {
@@ -83,7 +84,12 @@ for (const device of [
           }),
         );
         await page.goto("/groups");
-        await page.getByRole("button", { name: "New group", exact: true }).first().click();
+        // On a phone the empty state's create button replaces the floating action.
+        await page
+          .getByRole("button", { name: "New group", exact: true })
+          .filter({ visible: true })
+          .first()
+          .click();
         const dialog = page.getByRole("dialog");
         await dialog.getByLabel("Name", { exact: true }).fill(name);
         await dialog
@@ -124,6 +130,13 @@ for (const device of [
         ).toContainText("0 members");
         await page.getByRole("link", { name, exact: true }).click();
         await expect(page).toHaveURL(new RegExp(`/groups/${groupId}$`));
+        // A phone keeps the header's secondary actions, the member count among
+        // them, under its "…" menu.
+        const morePageActions = page.getByRole("button", {
+          name: "More page actions",
+          exact: true,
+        });
+        if (device.phone) await morePageActions.click();
         await page.getByRole("button", { name: "0 members", exact: true }).click();
         await dialog.getByRole("combobox", { name: "Add a member", exact: true }).click();
         await page.getByRole("option", { name: ownerOption, exact: true }).click();
@@ -165,7 +178,18 @@ for (const device of [
           .click();
         await expect(memberRow.getByText("Lead", { exact: true })).toBeVisible();
         await dialog.getByRole("button", { name: "Close", exact: true }).click();
-        await page.locator('[data-tour="group-add-to"]').click();
+        if (device.phone) {
+          // An empty department offers sharing in its empty state, with no duplicate header action.
+          const add = page.getByRole("button", { name: "Add to this group", exact: true });
+          await expect(
+            page.getByText(`Nothing is shared with ${name} yet`, { exact: true }),
+          ).toBeVisible();
+          await expectTouchTarget(add);
+          await add.tap();
+        } else {
+          await page.locator('[data-tour="group-add-to"]').click();
+        }
+        await expect(dialog).toHaveAccessibleName(`Add to ${name}`);
         if (device.phone) {
           const frame = await dialog.boundingBox();
           const button = await dialog
@@ -211,7 +235,7 @@ for (const device of [
         );
         expect(resource.level).toBe("read");
         if (device.phone) {
-          await page.getByRole("button", { name: "More page actions", exact: true }).click();
+          await morePageActions.click();
           await page.setViewportSize({ width: 320, height: 568 });
         }
         await page.getByRole("button", { name: "Edit group", exact: true }).click();
@@ -245,11 +269,21 @@ for (const device of [
           page.getByRole("heading", { name: `${name} updated`, exact: true }),
         ).toBeVisible();
         await expect(page.getByText(fileName, { exact: true })).toBeVisible();
+        if (device.phone) await morePageActions.click();
         await expect(page.getByRole("button", { name: "1 member", exact: true })).toBeVisible();
+        if (device.phone) {
+          await page.keyboard.press("Escape");
+          await expect(page.getByRole("button", { name: "1 member", exact: true })).toBeHidden();
+        }
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
           device.viewport.width,
         );
-        await page.getByRole("main").getByRole("link", { name: "Groups", exact: true }).click();
+        const back = page
+          .getByRole(device.phone ? "banner" : "main")
+          .getByRole("link", { name: "Groups", exact: true });
+        if (device.phone) await expectTouchTarget(back);
+        await back.click();
+        await expect(page).toHaveURL(/\/groups$/);
         await page.getByPlaceholder("Search departments…").fill(`${name} updated`);
         await page.getByRole("button", { name: `Remove ${name} updated`, exact: true }).click();
         const removePath = `${groupPath}/${groupId}`;

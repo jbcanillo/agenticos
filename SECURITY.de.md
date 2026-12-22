@@ -1,4 +1,4 @@
-<!-- source_sha: 471d6c338ae3 -->
+<!-- source_sha: 81a61c63230a -->
 
 # Sicherheit
 
@@ -11,7 +11,7 @@
 
 ## Eine Schwachstelle melden
 
-E-Mail: **kacper.wlodarczyk@vstorm.co** (oder eröffnen Sie ein privates Security Advisory im Repo). Bitte geben Sie an:
+Melden Sie Schwachstellen über ein [privates Security Advisory](https://github.com/vstorm-co/agenticos/security/advisories/new). Veröffentlichen Sie keine Exploit-Details in öffentlichen Issues. Bitte geben Sie an:
 
 - Betroffene Version / betroffener Commit
 - Schritte zur Reproduktion
@@ -45,7 +45,9 @@ ausliefern, und ihre Lizenzen in [Lizenzen](docs/licenses.de.md).
       Nachrichten je Besucher beim Embed-Widget und das `rate_limit_rpm` je
       Absender bei jedem Channel-Bot. Die Routen der Konsole selbst werden nicht
       gemessen, außer Schreibzugriffen auf Virtual Tables, die auf
-      `RATE_LIMIT_TABLE_WRITES_PER_MINUTE` angerechnet werden.
+      `RATE_LIMIT_TABLE_WRITES_PER_MINUTE` angerechnet werden, sowie Kommentaren zu
+      Datensätzen und Aussagen und Notizen im Gedächtnis, begrenzt auf 20 und 30 pro
+      Minute je Mitglied.
 - [ ] Die Limits der Virtual Tables (`TABLES_MAX_PER_ORGANIZATION`,
       `TABLES_MAX_RECORDS_PER_TABLE`, `TABLES_MAX_RECORD_BYTES`) und die Aufbewahrung von
       Receipts, Outbox und History (`TABLES_RECEIPT_TTL_HOURS`,
@@ -63,6 +65,6 @@ ausliefern, und ihre Lizenzen in [Lizenzen](docs/licenses.de.md).
 
 ## Bekannte Einschränkungen
 
-- **Kein 2FA / MFA** ab Werk.
-- **Kein SAML / OIDC** über Google OAuth hinaus. Enterprise-SSO braucht eine eigene IdP-Integration.
+- **MFA:** lokale Passwörter haben keinen eingebauten zweiten Faktor. Erzwingen Sie MFA beim Identitätsanbieter für generisches OIDC-SSO.
+- **SSO:** generische OIDC-Discovery (Authorization Code mit PKCE), Google OAuth, LDAP und Kerberos werden unterstützt. Natives SAML und SCIM werden nicht unterstützt; siehe [Directory](docs/directory.de.md).
 - **Keine automatische PII-Schwärzung** in Logs — achten Sie darauf, was Sie loggen.

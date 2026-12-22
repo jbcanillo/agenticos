@@ -43,6 +43,7 @@ from app.services.scorers import CaseView, ScoredAnswer
 from app.services.scoring import ScoringService
 from app.services.system_agent_runner import SystemAgentRunner
 from app.services.system_agents import SystemAgentService
+from tests.authority_blocks import typed_prompts
 from tests.integration.test_system_agent_isolation import _owner
 
 pytestmark = pytest.mark.anyio
@@ -88,7 +89,7 @@ class Script:
             )
             if SEARCH in names and (self.forever or not searched):
                 return ModelResponse(parts=[ToolCallPart(SEARCH, {"query": "refund window"})])
-            prompt = str(messages[0].parts[-1].content)  # type: ignore[union-attr]
+            prompt = typed_prompts(messages[:1])[-1]
             # The answer is the output tool's call: a system agent answers in its schema.
             return ModelResponse(
                 parts=[ToolCallPart(info.output_tools[0].name, self.answer(prompt))]
@@ -108,7 +109,10 @@ class Script:
         self.searched.append(names)
         if on_results is not None and names:
             found = SearchResult(
-                content=PASSAGE, score=1.0, similarity=0.9, metadata={"filename": "refunds.md"}
+                content=PASSAGE,
+                score=1.0,
+                similarity=0.9,
+                metadata={"filename": "refunds.md", "collection": names[0]},
             )
             on_results(names, [found])
         return f"refunds.md: {PASSAGE}"
@@ -210,7 +214,9 @@ class TestEachKind:
 
         assert SEARCH in script.tools[0]
         assert script.searched == [[mine.collection_name]]
-        assert result.found == [FoundPassage(source="refunds.md", quote=PASSAGE)]
+        assert result.found == [
+            FoundPassage(source="refunds.md", quote=PASSAGE, knowledge_base_ids=(mine.id,))
+        ]
 
     async def test_one_that_does_not_search_is_offered_no_search(
         self, db, script: Script, definition: SystemAgentDef
@@ -339,7 +345,12 @@ class TestAJudgeThatSearches:
         judged = [result for result in evaluation.results if result.judge_run_id is not None]
         assert judged
         assert all(
-            result.knowledge == [KnowledgeFinding(source="refunds.md", quote=PASSAGE)]
+            result.knowledge
+            == [
+                KnowledgeFinding(
+                    source="refunds.md", quote=PASSAGE, knowledge_base_ids=[handbook.id]
+                )
+            ]
             for result in judged
         )
 

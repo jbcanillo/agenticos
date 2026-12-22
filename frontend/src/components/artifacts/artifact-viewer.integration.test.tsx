@@ -1,10 +1,21 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render as renderView,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import type { PropsWithChildren, ReactElement } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
 import { ArtifactViewer } from "./artifact-viewer";
 import { ApiError } from "@/lib/api-error";
 import { useOrgStore } from "@/stores";
+import { useThemeStore } from "@/stores/theme-store";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types";
 import type {
@@ -26,6 +37,66 @@ import type {
  * and, behind Share, who else can, and has nothing to press.
  */
 
+function render(view: ReactElement) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function Wrapper({ children }: PropsWithChildren) {
+    return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+  }
+  return renderView(view, { wrapper: Wrapper });
+}
+
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/apps/a1",
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
+  useParams: () => ({ id: "a1" }),
+  useSearchParams: () => new URLSearchParams(window.location.search),
+}));
+vi.mock("./app-workspace", () => ({
+  AppWorkspace: ({ onPublished }: { onPublished: () => void }) => (
+    <div>
+      <textarea aria-label="Working draft" />
+      <button onClick={onPublished}>Publish draft</button>
+    </div>
+  ),
+}));
+vi.mock("./app-review", () => ({
+  useAppDiscussion: () => ({
+    discussion: {
+      access: "comment",
+      comments: [
+        {
+          id: "c",
+          quote: "Weekly report",
+          author: "Marta",
+          author_id: "u1",
+          body: "Internal comment",
+        },
+        { id: "other", quote: "report", author: "Reviewer" },
+        { id: "missing", quote: "Removed text", author: "Former member" },
+        { id: "closed", quote: "Weekly", author: "Other", resolved: true },
+      ],
+    },
+  }),
+  AppReview: ({
+    quote,
+    close,
+    clearQuote,
+    edit,
+  }: {
+    quote: string;
+    close: () => void;
+    clearQuote: () => void;
+    edit?: () => void;
+  }) => (
+    <div>
+      <blockquote>{quote}</blockquote>
+      <button onClick={close}>Close discussion</button>
+      <button onClick={clearQuote}>Clear selection</button>
+      {edit && <button onClick={edit}>Edit selection</button>}
+    </div>
+  ),
+}));
+
 const useArtifactMock = vi.fn();
 const useArtifactViewMock = vi.fn();
 const useArtifactDataMock = vi.fn();
@@ -37,6 +108,7 @@ const sharingPanel = vi.fn();
 
 const useArtifactDisclosureMock = vi.fn();
 const usePublicDataDisclosureMock = vi.fn();
+vi.mock("@/hooks/use-phone-layout", () => ({ usePhoneLayout: vi.fn(() => false) }));
 vi.mock("@/hooks/use-artifacts", () => ({
   useArtifact: (...args: unknown[]) => useArtifactMock(...args),
   useArtifactView: (...args: unknown[]) => useArtifactViewMock(...args),
@@ -50,6 +122,9 @@ vi.mock("@/hooks/use-artifacts", () => ({
 const IDLE_ACTIONS = {
   pending: null,
   paused: [],
+  agentRuns: [],
+  answered: () => {},
+  dismiss: () => {},
   cancel: () => {},
   confirm: async () => {},
   onLoad: () => {},
@@ -59,6 +134,14 @@ vi.mock("@/hooks/use-artifact-actions", async (importActual) => ({
   useArtifactActions: () => useArtifactActionsMock(),
   useAskingGate: (await importActual<typeof import("@/hooks/use-artifact-actions")>())
     .useAskingGate,
+}));
+// The App task bar and bridge have their own tests; here no task is open.
+const useOpenAppTaskMock = vi.fn(() => ({ open: null, missing: false }));
+vi.mock("@/hooks/use-app-tasks", () => ({
+  useOpenAppTask: () => useOpenAppTaskMock(),
+  useRefreshAppTask: () => () => {},
+  useAppTasks: () => ({ tasks: [], total: 0, isLoading: false, error: null }),
+  useAppTaskActions: () => ({}),
 }));
 const requestsMock = vi.fn();
 const reviewMock = vi.fn();
@@ -87,11 +170,7 @@ vi.mock("@/components/teams", () => ({
   OrganizationMenuItems: () => <div role="menuitem">Globex</div>,
 }));
 vi.mock("@/components/sharing/sharing-panel", () => ({
-  SharingPanel: (props: {
-    canManage: boolean;
-    resourceType: string;
-    mayGrantEditData?: boolean;
-  }) => {
+  SharingPanel: (props: { canManage: boolean; resourceType: string }) => {
     sharingPanel(props);
     return null;
   },
@@ -161,6 +240,7 @@ function state(artifact: ArtifactDetailData | null, overrides: Record<string, un
     withdrawPublicData: mutation(),
     setAutoConsent: mutation(),
     changeOwner: mutation(),
+    rename: mutation(),
     ...overrides,
   };
 }
@@ -261,6 +341,117 @@ describe("ArtifactViewer", () => {
     orgs.mockReturnValue([{ id: "o1", name: "Acme" }]);
   });
 
+  it("keeps local edits through a first remote publication and closes the editor on access loss", async () => {
+    const app = detail({ can_edit: true, discussion: "edit" });
+    useArtifactMock.mockReturnValue(state({ ...app, current_version: null }));
+    const view = <ArtifactViewer artifactId="a1" initialVersionId={null} />;
+    const { rerender } = render(view);
+    const input = await screen.findByRole("textbox", { name: "Working draft" });
+    fireEvent.change(input, { target: { value: "still typing" } });
+    useArtifactMock.mockReturnValue(state(app));
+    rerender(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+    expect(screen.getByRole("textbox", { name: "Working draft" })).toHaveValue("still typing");
+    useArtifactMock.mockReturnValue(state(detail({ can_edit: false, discussion: "view" })));
+    rerender(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+    expect(screen.queryByRole("textbox", { name: "Working draft" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit draft" })).toBeNull();
+  });
+
+  it("resets the selected quote when switching from a discussion back to a published page", async () => {
+    const hooks = state(detail({ can_edit: true, discussion: "edit" }));
+    useArtifactMock.mockReturnValue(hooks);
+    render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "Comments" }));
+    await screen.findByText("Close discussion");
+    const frame = screen.getByTitle("Weekly report");
+    if (!(frame instanceof HTMLIFrameElement)) throw new Error("Missing frame");
+    const selection = { type: "agenticos:quote", quote: "x".repeat(9000) };
+    fireEvent(window, new MessageEvent("message", { source: window, data: selection }));
+    expect(screen.queryByText("x".repeat(8000))).toBeNull();
+    fireEvent(
+      window,
+      new MessageEvent("message", { source: frame.contentWindow, data: selection }),
+    );
+    expect(screen.getByText("x".repeat(8000))).toBeVisible();
+    fireEvent.click(screen.getByText("Clear selection"));
+    expect(screen.queryByText("x".repeat(8000))).toBeNull();
+    fireEvent.click(screen.getByText("Close discussion"));
+    fireEvent.click(screen.getByRole("button", { name: "Comments" }));
+    fireEvent.click(await screen.findByText("Edit selection"));
+    fireEvent.click(await screen.findByText("Publish draft"));
+    expect(hooks.refetch).toHaveBeenCalledOnce();
+    expect(screen.queryByText("Close discussion")).toBeNull();
+  });
+  it("opens the published discussion from the chat shortcut and lets the reader close it", () => {
+    useArtifactMock.mockReturnValue(state(detail({ discussion: "comment" })));
+    window.history.replaceState(null, "", "/apps/a1?comments=open");
+    try {
+      render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+      fireEvent.click(screen.getByText("Close discussion"));
+      expect(screen.queryByText("Close discussion")).toBeNull();
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  it("offers a local shortcut on a selection and highlights only unambiguous published threads", async () => {
+    useArtifactMock.mockReturnValue(state(detail({ discussion: "comment" })));
+    const { container } = render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+    const frame = screen.getByTitle("Weekly report");
+    if (!(frame instanceof HTMLIFrameElement) || !frame.contentWindow)
+      throw new Error("Missing frame");
+    const send = (data: unknown) =>
+      fireEvent(window, new MessageEvent("message", { source: frame.contentWindow, data }));
+    const post = vi.spyOn(frame.contentWindow, "postMessage");
+    fireEvent.load(frame);
+    expect(post).toHaveBeenCalledWith({ type: "agenticos:measure", enabled: true }, "*");
+    send({
+      type: "agenticos:layout",
+      text: "Weekly report report",
+      boxes: [
+        [0, 6, 40, 30, 50, 20],
+        [7, 13, 95, 30, 48, 20],
+        [14, 20, 50, 51, 48, 20],
+      ],
+    });
+    expect(screen.queryByRole("button", { name: /Reviewer/ })).toBeNull();
+    expect(container.querySelector("[data-active=false]")).toHaveStyle({ width: "103px" });
+    const marker = screen.getByRole("button", { name: /Comments · Marta/ });
+    expect(marker).toHaveStyle({ left: "0px" });
+    Object.defineProperty(frame, "clientWidth", { value: 390 });
+    send({ type: "agenticos:layout", text: "Weekly report", boxes: [[0, 13, 16, 30, 200, 20]] });
+    expect(marker).toHaveStyle({ left: "222px" });
+    send({ type: "agenticos:layout", text: "Weekly report", boxes: [[0, 13, 16, 30, 355, 20]] });
+    expect(marker).toHaveAttribute("data-narrow", "true");
+    fireEvent.click(marker);
+    fireEvent.click(await screen.findByText("Close discussion"));
+    send({ type: "agenticos:quote", quote: "Selected text", x: 60, top: 65, bottom: 90 });
+    const action = screen.getByRole("button", { name: "Add a comment" });
+    fireEvent.pointerDown(action);
+    fireEvent.click(action);
+    expect(await screen.findByText("Selected text")).toBeVisible();
+    expect(JSON.stringify(post.mock.calls)).not.toContain("Marta");
+  });
+  it("never offers a comment shortcut to viewers", () => {
+    useArtifactMock.mockReturnValue(state(detail({ discussion: "view" })));
+    render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+    const frame = screen.getByTitle("Weekly report");
+    if (!(frame instanceof HTMLIFrameElement)) throw new Error("Missing frame");
+    fireEvent(
+      window,
+      new MessageEvent("message", {
+        source: frame.contentWindow,
+        data: { type: "agenticos:quote", quote: "Title", x: 60, top: 10, bottom: 40 },
+      }),
+    );
+    expect(screen.queryByRole("button", { name: "Add a comment" })).toBeNull();
+  });
+  it("opens the draft directly from the published page", async () => {
+    useArtifactMock.mockReturnValue(state(detail({ can_edit: true, discussion: "edit" })));
+    render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit draft" }));
+    expect(await screen.findByRole("textbox", { name: "Working draft" })).toBeVisible();
+  });
   it("opens the page itself, with the console reduced to one strip", () => {
     useArtifactMock.mockReturnValue(state(detail()));
     render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
@@ -275,6 +466,39 @@ describe("ArtifactViewer", () => {
     expect(sharingPanel).not.toHaveBeenCalled();
   });
 
+  it("offers a single edit shortcut on a phone and keeps renaming in the menu", async () => {
+    vi.mocked(usePhoneLayout).mockReturnValue(true);
+    try {
+      useArtifactMock.mockReturnValue(state(detail({ can_edit: true, discussion: "edit" })));
+      render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+      expect(screen.getByRole("button", { name: "Edit draft" })).toBeVisible();
+      expect(screen.queryByTitle("Rename")).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "App controls" }));
+      const menu = within(screen.getByRole("dialog", { name: "App controls" }));
+      expect(menu.queryByText("Edit draft")).toBeNull();
+      await userEvent.click(menu.getByText("Rename"));
+      expect(await screen.findByDisplayValue("Weekly report")).toBeVisible();
+    } finally {
+      vi.mocked(usePhoneLayout).mockReturnValue(false);
+    }
+  });
+
+  it("opens a labelled phone sheet without a nested page walkthrough", async () => {
+    vi.mocked(usePhoneLayout).mockReturnValue(true);
+    try {
+      useArtifactMock.mockReturnValue(state(detail()));
+      render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+      await userEvent.click(screen.getByRole("button", { name: "App controls" }));
+      const sheet = screen.getByRole("dialog", { name: "App controls" });
+      expect(sheet).toHaveAttribute("data-mobile-presentation", "sheet");
+      expect(within(sheet).getByText("Use dark app theme")).toBeInTheDocument();
+      expect(within(sheet).queryByRole("button", { name: "Show tips for this page" })).toBeNull();
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog", { name: "App controls" })).toBeNull();
+    } finally {
+      vi.mocked(usePhoneLayout).mockReturnValue(false);
+    }
+  });
   it("opens floating controls and returns focus when Escape closes them", async () => {
     useArtifactMock.mockReturnValue(state(detail()));
     render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
@@ -307,24 +531,28 @@ describe("ArtifactViewer", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("changes the app theme independently of the console without reloading its frame", async () => {
+  it("follows the console until the reader overrides the app theme, without reloading", async () => {
     useArtifactMock.mockReturnValue(state(detail()));
-    document.documentElement.classList.add("dark");
+    const initialTheme = useThemeStore.getState().theme;
+    useThemeStore.setState({ theme: "dark" });
     try {
       render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
       const frame = screen.getByTitle("Weekly report");
+      expect(frame).toHaveStyle({ colorScheme: "dark" });
+      act(() => useThemeStore.setState({ theme: "light" }));
       expect(frame).toHaveStyle({ colorScheme: "light" });
       await userEvent.click(screen.getByRole("button", { name: "Use dark app theme" }));
-      expect(screen.getByTitle("Weekly report")).toBe(frame);
       expect(frame).toHaveStyle({ colorScheme: "dark" });
-      expect(screen.queryByRole("button", { name: "Use dark app theme" })).toBeNull();
-      expect(screen.getByRole("button", { name: "Use light app theme" })).toBeInTheDocument();
+      expect(useThemeStore.getState().theme).toBe("light");
+      act(() => useThemeStore.setState({ theme: "dark" }));
+      act(() => useThemeStore.setState({ theme: "light" }));
+      expect(frame).toHaveStyle({ colorScheme: "dark" });
       await userEvent.click(screen.getByRole("button", { name: "Use light app theme" }));
       expect(frame).toHaveStyle({ colorScheme: "light" });
-      expect(document.documentElement).toHaveClass("dark");
+      expect(screen.getByTitle("Weekly report")).toBe(frame);
       expect(frame).toHaveAttribute("src", "https://api/c/t");
     } finally {
-      document.documentElement.classList.remove("dark");
+      act(() => useThemeStore.setState({ theme: initialTheme }));
     }
   });
 
@@ -353,7 +581,7 @@ describe("ArtifactViewer", () => {
     ] as const) {
       useArtifactMock.mockReturnValue(state(detail(overrides)));
       rerender(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
-      expect(screen.getByText(label)).toBeInTheDocument();
+      expect(screen.getByRole("img", { name: label })).toHaveAttribute("title", label);
     }
   });
 
@@ -373,7 +601,7 @@ describe("ArtifactViewer", () => {
   });
 
   it.each([true, false])(
-    "hands the panel the server's answer on giving data-included access (%s)",
+    "opens the same sharing panel with or without data consent (%s)",
     async (allowed) => {
       useArtifactMock.mockReturnValue(
         state(detail({ can_edit: true, may_grant_edit_data: allowed })),
@@ -383,7 +611,7 @@ describe("ArtifactViewer", () => {
       await openShare();
 
       expect(sharingPanel).toHaveBeenCalledWith(
-        expect.objectContaining({ mayGrantEditData: allowed }),
+        expect.objectContaining({ resourceType: "artifact", canManage: true }),
       );
     },
   );
@@ -429,6 +657,22 @@ describe("ArtifactViewer", () => {
 
     const dialog = await openShare();
     expect(within(dialog).getByRole("button", { name: "Create a public link" })).toBeDisabled();
+  });
+
+  it("keeps a single quiet hint for More actions and returns focus on Escape", async () => {
+    const user = userEvent.setup();
+    useArtifactMock.mockReturnValue(state(detail({ can_edit: true })));
+    render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+    const trigger = screen.getByRole("button", { name: "More actions" });
+    await user.hover(trigger);
+    const hint = await screen.findByRole("tooltip");
+    expect(hint).toHaveTextContent("More actions");
+    expect(hint.closest("[data-side]")).toHaveClass("bg-popover");
+    await user.click(trigger);
+    expect(screen.getByRole("menu")).toBeVisible();
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 
   it("offers Change owner from the menu only where the server says it may", async () => {
@@ -506,6 +750,56 @@ describe("ArtifactViewer", () => {
     expect(hooks.archive.mutate).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(hooks.remove.mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("retitles the page from its title in the strip", async () => {
+    const hooks = state(detail({ can_edit: true }));
+    useArtifactMock.mockReturnValue(hooks);
+    const user = userEvent.setup();
+    render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+
+    await user.click(screen.getByRole("button", { name: "Weekly report", description: "Rename" }));
+    const field = screen.getByRole("textbox", { name: "Rename Weekly report" });
+    await user.clear(field);
+    await user.type(field, "Monthly report{Enter}");
+
+    expect(hooks.rename.mutateAsync).toHaveBeenCalledWith("Monthly report");
+    await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+  });
+
+  it("opens the title as a field from the menu, and shows the server's refusal there", async () => {
+    const hooks = state(detail({ can_edit: true }));
+    hooks.rename.mutateAsync.mockRejectedValue(
+      new ApiError(422, "String should have at most 200 characters"),
+    );
+    useArtifactMock.mockReturnValue(hooks);
+    const user = userEvent.setup();
+    render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    const field = await screen.findByRole("textbox", { name: "Rename Weekly report" });
+    expect(field).toHaveFocus();
+    await user.type(field, " 2026{Enter}");
+
+    expect(await screen.findByText("String should have at most 200 characters")).toBeVisible();
+    expect(field).toHaveValue("Weekly report 2026");
+  });
+
+  it("offers no rename to a reader, or on an archived page", async () => {
+    useArtifactMock.mockReturnValue(state(detail({ can_edit: false })));
+    const { unmount } = render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+    expect(screen.getByRole("heading", { name: "Weekly report" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Weekly report" })).toBeNull();
+    unmount();
+
+    useArtifactMock.mockReturnValue(
+      state(detail({ can_edit: true, archived_at: "2026-10-01T09:00:00Z" })),
+    );
+    render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+    expect(screen.queryByRole("button", { name: "Weekly report" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "More actions" }));
+    expect(screen.queryByRole("menuitem", { name: "Rename" })).toBeNull();
   });
 
   it("offers a reader no Archive, and nothing else that changes the page", () => {
@@ -1842,16 +2136,17 @@ describe("what a page can run, in the viewer", () => {
     useAuthStore.setState({ user: { id: "u1" } as User });
   });
 
-  it("names the workflows in the strip and links each to its runs", async () => {
+  it("keeps the strip compact and links each workflow to its runs", async () => {
     useArtifactViewMock.mockReturnValue({
       ...STATIC_VIEW,
       data: { ...STATIC_VIEW.data, actions_enabled: true, actions: ACTIONS },
     });
     render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
 
-    await userEvent.click(
-      screen.getByRole("button", { name: "This page can run: Send report, Archive deals" }),
-    );
+    const trigger = screen.getByRole("button", { name: "Workflows" });
+    expect(trigger).toHaveAttribute("title", "This page can run: Send report, Archive deals");
+    expect(screen.queryByText("Send report")).not.toBeInTheDocument();
+    await userEvent.click(trigger);
     expect(screen.getByRole("menuitem", { name: "Send report" })).toHaveAttribute(
       "href",
       "/workflows/w1/runs",
@@ -1862,10 +2157,37 @@ describe("what a page can run, in the viewer", () => {
     );
   });
 
+  it("links an agent the page runs to the agent (#3898)", async () => {
+    const agent = {
+      kind: "agent",
+      workflow_id: null,
+      agent_id: "ag1",
+      name: "Reviewer",
+      label: "Review",
+      fields: [],
+    };
+    useArtifactViewMock.mockReturnValue({
+      ...STATIC_VIEW,
+      data: { ...STATIC_VIEW.data, actions_enabled: true, actions: [ACTIONS[0], agent] },
+    });
+    render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Run" }));
+    expect(screen.getByText("Agents and workflows this page runs")).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Reviewer" })).toHaveAttribute(
+      "href",
+      "/agents/ag1",
+    );
+    expect(screen.getByRole("menuitem", { name: "Send report" })).toHaveAttribute(
+      "href",
+      "/workflows/w1/runs",
+    );
+  });
+
   it("draws nothing for a page that offers none", () => {
     useArtifactViewMock.mockReturnValue(STATIC_VIEW);
     render(<ArtifactViewer artifactId="a1" initialVersionId={null} />);
-    expect(screen.queryByRole("button", { name: /This page can run/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Workflows" })).not.toBeInTheDocument();
   });
 
   it("points at a run that waits on someone", () => {

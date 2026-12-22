@@ -14,11 +14,18 @@ import {
   Zap,
 } from "lucide-react";
 import { WorkflowIcon as Workflow } from "@/components/icons/product-icons";
+import { ExportResourceDialog } from "@/components/portability/resource-export-dialog";
 import { useTranslations } from "next-intl";
 
+import { ErrorState } from "@/components/states";
+import { ApiError, getErrorMessage } from "@/lib/api-error";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { ResourceIcon, ResourceIconPicker } from "@/components/ui/resource-icon";
 import { PageHeader } from "@/components/dashboard/page-header";
-import { LiveRun, LiveRunStop, StaleRun, WorkflowCanvas } from "@/components/workflows/canvas";
+import { visibilityAccess } from "@/components/sharing/audience-chip";
+import { SharingPanel } from "@/components/sharing/sharing-panel";
+import { LiveRun, WorkflowCanvas } from "@/components/workflows/canvas";
+import { EditorRunControls } from "@/components/workflows/runs/editor-run-controls";
 import {
   ConflictBanner,
   DebugRun,
@@ -27,12 +34,14 @@ import {
   WorkflowSettingsForm,
   RunButton,
   VersionHistory,
+  WorkflowSummary,
   useRestoreVersion,
 } from "@/components/workflows/editor";
 import { TriggerPanel } from "@/components/workflows/triggers";
 import { NodeEditorDialog, StepDataFeed } from "@/components/workflows/node-editor";
 import {
   Button,
+  FormField,
   Input,
   Label,
   Textarea,
@@ -114,11 +123,34 @@ const EMPTY_GRAPH: WorkflowGraph = {
 export default function WorkflowEditorPage({ params }: PageProps) {
   const { id } = use(params);
   const t = useTranslations("pages.workflows");
-  const { workflow, isLoading, saveDraft, publish, restore } = useWorkflow(id);
+  const tSharing = useTranslations("sharing");
+  const {
+    workflow,
+    isLoading,
+    error: workflowError,
+    refetch: refetchWorkflow,
+    saveDraft,
+    publish,
+    restore,
+  } = useWorkflow(id);
   const actions = useWorkflowActions();
   const exporting = useWorkflowExport();
+  const [exportOpen, setExportOpen] = useState(false);
+  const tPortability = useTranslations("portability");
   const restoreVersion = useRestoreVersion(restore.mutateAsync);
-  const { nodes, isLoading: catalogLoading } = useNodeCatalog();
+  const {
+    nodes,
+    isLoading: catalogLoading,
+    error: catalogError,
+    refetch: refetchCatalog,
+  } = useNodeCatalog();
+  const tErrors = useTranslations("errors");
+  const tc = useTranslations("common");
+  const readError = workflowError ?? catalogError;
+  const retryRead = () => {
+    void refetchWorkflow();
+    void refetchCatalog();
+  };
   const canEdit = workflow?.can_edit === true;
   // An editor can look without touching: the read-only editor a reader gets.
   const [viewing, setViewing] = useState(false);
@@ -133,14 +165,10 @@ export default function WorkflowEditorPage({ params }: PageProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [triggersOpen, setTriggersOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // The test run started from Run, shown on the canvas until the next edit.
+  const [nameError, setNameError] = useState<string | null>(null);
+  // The test run started from Run or Continue, shown on the canvas until it is hidden.
   const [liveRunId, setLiveRunId] = useState<string | null>(null);
-  // That run once an edit ended its overlay: its page stays one click away.
-  const [staleRunId, setStaleRunId] = useState<string | null>(null);
-  const startedRun = (runId: string) => {
-    setStaleRunId(null);
-    setLiveRunId(runId);
-  };
+  const startedRun = (runId: string) => setLiveRunId(runId);
   // A past run whose data "Debug in editor" brings into the draft.
   const [debugRunId, setDebugRunId] = useUrlState("debug");
 
@@ -168,7 +196,18 @@ export default function WorkflowEditorPage({ params }: PageProps) {
     return <WorkflowEditorLoading />;
   }
 
-  if (!workflow) {
+  const unavailable =
+    workflowError instanceof ApiError && [403, 404].includes(workflowError.status);
+  if (readError && !unavailable && (!workflow || (catalogError && nodes.length === 0))) {
+    return (
+      <ErrorState
+        description={getErrorMessage(readError, tErrors)}
+        cta={{ label: tc("retry"), onClick: retryRead }}
+      />
+    );
+  }
+
+  if (!workflow || unavailable) {
     return (
       <div className="space-y-4">
         <PageHeader
@@ -193,6 +232,16 @@ export default function WorkflowEditorPage({ params }: PageProps) {
     // Fills what the shell's `main` leaves: the editor is a workspace, and a canvas
     // in a fixed-height box scrolls the page instead of the graph.
     <div key={workflow.id} className={WORKFLOW_EDITOR_LAYOUT}>
+      {readError && (
+        <Alert variant="destructive">
+          <AlertDescription className="flex items-center justify-between gap-3">
+            <span>{getErrorMessage(readError, tErrors)}</span>
+            <Button variant="outline" size="sm" onClick={retryRead}>
+              {tc("retry")}
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
       <PageHeader
         // The canvas is the page: the header gives it the height a list page
         // would keep for breathing room.
@@ -211,24 +260,35 @@ export default function WorkflowEditorPage({ params }: PageProps) {
           )
         }
         breadcrumbs={[{ label: t("title"), href: ROUTES.WORKFLOWS }, { label: workflow.name }]}
+        access={visibilityAccess(workflow.visibility, (key) => t(`visibility.${key}`))}
         badges={statusBadge}
         actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <ActiveSwitch
-              workflow={workflow}
-              canEdit={editing}
-              pending={actions.setActive.isPending}
-              onChange={(active) => actions.setActive.mutate({ id: workflow.id, active })}
-            />
+          <div className="contents">
+            <div data-workflow-controls className="flex flex-wrap items-center gap-2 md:contents">
+              <ActiveSwitch
+                workflow={workflow}
+                canEdit={editing}
+                pending={actions.setActive.isPending}
+                onChange={(active) => actions.setActive.mutate({ id: workflow.id, active })}
+              />
 
-            {/* Looked at now and then, not on every visit: kept one click away. */}
+              <EditorRunControls key={workflow.id} workflowId={workflow.id} />
+              {editing && (
+                <RunButton workflowId={workflow.id} catalog={nodes} onStarted={startedRun} />
+              )}
+              {editing && (
+                <PublishDialog workflow={workflow} catalog={nodes} publish={publish.mutateAsync} />
+              )}
+            </div>
+            {/* Looked at now and then, not on every visit: kept one click away, last
+                in the row like every page's menu. */}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="outline" size="icon" aria-label={t("moreActions")}>
                   <MoreHorizontal className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
+              <DropdownMenuContent data-phone-actions align="end">
                 <DropdownMenuItem asChild>
                   <Link href={ROUTES.WORKFLOW_RUNS(workflow.id)}>
                     <Activity className="h-4 w-4" />
@@ -260,52 +320,37 @@ export default function WorkflowEditorPage({ params }: PageProps) {
                     {t("logsTitle")}
                   </Link>
                 </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setExportOpen(true)}>
+                  <Download className="h-4 w-4" />
+                  {t("exportWorkflow")}
+                </DropdownMenuItem>
                 <DropdownMenuItem
                   disabled={exporting.isPending}
                   onSelect={() => exporting.mutate({ id: workflow.id, slug: workflow.slug })}
                 >
                   <Download className="h-4 w-4" />
-                  {t("exportWorkflow")}
+                  {tPortability("exportLegacy")}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-            {/* The run Run started, while it goes: one click stops it. */}
-            {editing && liveRunId !== null && <LiveRunStop runId={liveRunId} />}
-            {editing && (
-              <RunButton workflowId={workflow.id} catalog={nodes} onStarted={startedRun} />
-            )}
-            {editing && (
-              <PublishDialog workflow={workflow} catalog={nodes} publish={publish.mutateAsync} />
-            )}
           </div>
         }
       />
       {canEdit && <ConflictBanner workflowId={workflow.id} />}
       <div data-workflow-editor className={WORKFLOW_EDITOR_CANVAS}>
         <div className="relative min-w-0 flex-1">
-          {liveRunId === null ? (
+          {/* Keep the same canvas (and viewport) as the overlay opens, changes run or closes. */}
+          <LiveRun
+            workflowId={workflow.id}
+            runId={liveRunId}
+            catalog={nodes}
+            onClose={() => setLiveRunId(null)}
+            onContinued={startedRun}
+          >
             <WorkflowCanvas workflow={workflow} catalog={nodes} readOnly={!editing} />
-          ) : (
-            <LiveRun
-              workflowId={workflow.id}
-              runId={liveRunId}
-              onClose={() => setLiveRunId(null)}
-              onStale={() => {
-                setStaleRunId(liveRunId);
-                setLiveRunId(null);
-              }}
-            >
-              <WorkflowCanvas workflow={workflow} catalog={nodes} readOnly={!editing} />
-            </LiveRun>
-          )}
-          {liveRunId === null && staleRunId !== null && (
-            <StaleRun
-              workflowId={workflow.id}
-              runId={staleRunId}
-              onClose={() => setStaleRunId(null)}
-            />
-          )}
+          </LiveRun>
         </div>
+        <WorkflowSummary workflow={workflow} catalog={nodes} editing={editing} />
       </div>
       <NodeEditorDialog workflowId={workflow.id} catalog={nodes} readOnly={!editing} />
       {canEdit && <StepDataFeed workflowId={workflow.id} />}
@@ -335,20 +380,33 @@ export default function WorkflowEditorPage({ params }: PageProps) {
           <div className="space-y-6 p-5">
             <section className="space-y-4 border-b pb-6">
               <p className="text-muted-foreground text-xs">{t("detailsAutosave")}</p>
-              <div className="space-y-1.5">
-                <Label htmlFor="workflow-name">{t("detailsName")}</Label>
+              <FormField
+                htmlFor="workflow-name"
+                label={t("detailsName")}
+                error={nameError}
+                required
+              >
                 <Input
-                  id="workflow-name"
                   defaultValue={workflow.name}
                   disabled={!editing}
                   maxLength={128}
+                  onChange={() => setNameError(null)}
                   onBlur={(event) => {
                     const name = event.target.value.trim();
-                    if (name && name !== workflow.name)
-                      actions.update.mutate({ id: workflow.id, update: { name } });
+                    if (!name) {
+                      setNameError(t("nameRequired"));
+                      return;
+                    }
+                    if (name !== workflow.name)
+                      actions.update.mutate(
+                        { id: workflow.id, update: { name } },
+                        {
+                          onError: (error) => setNameError(getErrorMessage(error, tErrors)),
+                        },
+                      );
                   }}
                 />
-              </div>
+              </FormField>
               <div className="space-y-1.5">
                 <Label htmlFor="workflow-description">{t("detailsDescription")}</Label>
                 <Textarea
@@ -373,21 +431,42 @@ export default function WorkflowEditorPage({ params }: PageProps) {
               </div>
             </section>
             {settingsOpen && (
-              <WorkflowSettingsForm
-                workflow={workflow}
-                disabled={!editing}
-                saving={actions.saveSettings.isPending}
-                onSave={(settings) =>
-                  actions.saveSettings.mutate(
-                    { id: workflow.id, settings },
-                    { onSuccess: () => setSettingsOpen(false) },
-                  )
-                }
-              />
+              <>
+                <section
+                  aria-labelledby="workflow-access-heading"
+                  className="space-y-3 border-b pb-6"
+                >
+                  <h3 id="workflow-access-heading" className="text-sm font-medium">
+                    {tSharing("access")}
+                  </h3>
+                  <SharingPanel
+                    resourceType="workflow"
+                    resourceId={workflow.id}
+                    canManage={editing}
+                  />
+                </section>
+                <WorkflowSettingsForm
+                  workflow={workflow}
+                  disabled={!editing}
+                  saving={actions.saveSettings.isPending}
+                  onSave={(settings) =>
+                    actions.saveSettings.mutate(
+                      { id: workflow.id, settings },
+                      { onSuccess: () => setSettingsOpen(false) },
+                    )
+                  }
+                />
+              </>
             )}
           </div>
         </SheetContent>
       </Sheet>
+      <ExportResourceDialog
+        resourceId={workflow.id}
+        rootKind="workflow"
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+      />
       <Sheet open={historyOpen} onOpenChange={setHistoryOpen}>
         <SheetContent side="right" className="w-full max-w-lg overflow-y-auto">
           <SheetHeader>

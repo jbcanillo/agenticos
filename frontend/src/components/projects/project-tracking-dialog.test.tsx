@@ -41,12 +41,23 @@ vi.mock("@/hooks/use-agents", () => ({
       {
         id: "planner",
         name: "Planner",
+        owner_user_id: "another",
+        can_edit: true,
         slug: "planner",
         has_avatar: true,
         avatar_color: 4,
         current_version_id: "v1",
         status: "published",
         can_run: true,
+      },
+      {
+        id: "read-only",
+        name: "Read only",
+        owner_user_id: "me",
+        can_run: true,
+        can_edit: false,
+        current_version_id: "v2",
+        status: "published",
       },
       { id: "draft", name: "Draft", current_version_id: null, status: "draft", can_run: true },
     ],
@@ -91,6 +102,7 @@ it("shows the source agent portrait in the options and the selected value", asyn
   mount();
   const selector = screen.getByRole("combobox", { name: "Source agent you can edit" });
   await userEvent.click(selector);
+  expect(screen.queryByRole("option", { name: "Read only" })).toBeNull();
   const option = screen.getByRole("option", { name: "Planner" });
   const portrait = within(option).getByTestId("agent-avatar");
   expect(portrait).toHaveAttribute("data-id", "planner");
@@ -215,4 +227,17 @@ it("closes an unsubmitted tracker with Escape", async () => {
   mount();
   await userEvent.keyboard("{Escape}");
   expect(close).toHaveBeenCalledOnce();
+});
+
+it("leaves scrollable padding around focused fields without discarding their edits", async () => {
+  mount();
+  const name = screen.getByRole("textbox", { name: "New tracker agent" });
+  const body = name.closest(".overflow-y-auto");
+  expect(body).toHaveClass("pl-1", "pr-4", "py-1", "-ml-1", "-mr-4");
+  await userEvent.click(name);
+  await userEvent.clear(name);
+  await userEvent.type(name, "Unsent tracking draft");
+  expect(name).toHaveFocus();
+  expect(name).toHaveValue("Unsent tracking draft");
+  expect(save).not.toHaveBeenCalled();
 });

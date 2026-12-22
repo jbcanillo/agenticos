@@ -31,6 +31,10 @@ import type {
 
 const ROOT = "/workflows";
 
+export function checkExpression(expression: string): Promise<{ error: string | null }> {
+  return apiClient.post(`${ROOT}/check-expression`, { expression });
+}
+
 /** What the workflow's real runs did over the last `days` days. */
 export async function getWorkflowStats(workflowId: string, days: number): Promise<WorkflowStats> {
   return apiClient.get<WorkflowStats>(`${ROOT}/${workflowId}/stats`, {
@@ -62,13 +66,15 @@ export async function getNodeCatalog(): Promise<NodeCatalog> {
 export async function listWorkflows(params?: {
   skip?: number;
   limit?: number;
+  projectId?: string | null;
 }): Promise<WorkflowList> {
   const query =
-    params && (params.skip !== undefined || params.limit !== undefined)
+    params && (params.skip !== undefined || params.limit !== undefined || params.projectId)
       ? {
           params: {
             skip: String(params.skip ?? 0),
             limit: String(params.limit ?? 50),
+            ...(params.projectId ? { project_id: params.projectId } : {}),
           },
         }
       : undefined;

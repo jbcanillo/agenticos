@@ -1,10 +1,13 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { NextIntlClientProvider } from "next-intl";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
 import messages from "../../../messages/en.json";
 import { DataTable, type Column } from "./data-table";
+
+vi.mock("@/hooks/use-phone-layout", () => ({ usePhoneLayout: vi.fn(() => false) }));
 
 /**
  * The state this file exists for is **failed, not empty**.
@@ -32,12 +35,90 @@ function renderTable(props: Partial<Parameters<typeof DataTable<Row>>[0]> = {}) 
   );
 }
 
+describe("DataTable phone rows", () => {
+  const rows = [
+    { id: "1", name: "Anna" },
+    { id: "2", name: "Zoe" },
+  ];
+  const phoneRow = (row: Row) => <button type="button">View {row.name}</button>;
+  const columns = [
+    {
+      key: "name",
+      header: "Name",
+      cell: (row: Row) => row.name,
+      sortable: true,
+      sortValue: (row: Row) => row.name,
+    },
+  ];
+
+  afterEach(() => {
+    vi.mocked(usePhoneLayout).mockReset();
+  });
+
+  it("shows a failed request in place of stale phone rows", () => {
+    vi.mocked(usePhoneLayout).mockReturnValue(true);
+    renderTable({ rows, phoneRow, columns, error: "Could not load members" });
+    expect(screen.getByText("Could not load members")).toBeVisible();
+    expect(screen.queryByText("View Anna")).toBeNull();
+  });
+
+  it("keeps summary rows with the table on phones", () => {
+    vi.mocked(usePhoneLayout).mockReturnValue(true);
+    renderTable({
+      rows,
+      phoneRow,
+      columns: columns.map((col) => ({ ...col, footer: "2 people" })),
+    });
+    expect(screen.getByText("2 people")).toBeVisible();
+    expect(screen.queryByText("View Anna")).toBeNull();
+  });
+
+  it("uses the same client sort and page boundaries on a phone", async () => {
+    vi.mocked(usePhoneLayout).mockReturnValue(true);
+    const user = userEvent.setup();
+    renderTable({ rows, phoneRow, columns, pageSize: 1, clientPagination: true });
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.getByRole("button", { name: "View Anna" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: messages.ui.nextPage }));
+    expect(screen.queryByText("View Anna")).toBeNull();
+    expect(screen.getByText("View Zoe")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /Name/ }));
+    expect(screen.getByText("View Zoe")).toBeVisible();
+    expect(screen.getByRole("button", { name: messages.ui.nextPage })).toBeEnabled();
+  });
+
+  it("requests a server sort instead of reordering only the loaded page", async () => {
+    vi.mocked(usePhoneLayout).mockReturnValue(true);
+    const onSort = vi.fn();
+    renderTable({ rows, phoneRow, columns, sort: { by: "name", dir: "desc" }, onSort });
+    await userEvent.click(screen.getByRole("button", { name: /Name/ }));
+    expect(onSort).toHaveBeenCalledWith({ by: "name", dir: "asc" });
+  });
+
+  it("keeps the original table on larger screens", () => {
+    renderTable({ rows, phoneRow, columns });
+    expect(screen.getByRole("cell", { name: "Anna" })).toBeVisible();
+    expect(screen.queryByText("View Anna")).toBeNull();
+  });
+});
+
 describe("DataTable", () => {
+  it("reserves the configured row height while a virtual list is loading", () => {
+    renderTable({ loading: true, skeletonRows: 3, rowHeight: 64, fillHeight: true });
+    const body = screen.getByRole("table").querySelector("tbody");
+    if (!body) throw new Error("The loading table must retain its row group");
+    const rows = within(body).getAllByRole("row");
+    expect(rows).toHaveLength(3);
+    for (const row of rows) expect(row).toHaveStyle({ height: "64px" });
+    expect(screen.getByRole("table")).toHaveAttribute("aria-busy", "true");
+  });
+
   it("keeps table relationships and cell labels when stacked in a narrow container", () => {
     renderTable({ stackOnNarrow: true, rows: [{ id: "one", name: "Existing member" }] });
     expect(screen.getByRole("table")).toHaveAttribute("role", "table");
     expect(screen.getByRole("columnheader")).toHaveTextContent("Name");
     const cell = screen.getByRole("cell");
+    expect(cell).toHaveAttribute("data-column", "name");
     expect(cell).toHaveTextContent("Name");
     expect(cell).toHaveTextContent("Existing member");
   });
@@ -48,7 +129,9 @@ describe("DataTable", () => {
     expect(cells).toHaveLength(2);
     for (const cell of cells) {
       expect(cell).toHaveTextContent("Name");
-      expect(cell.querySelector(".animate-pulse")).toHaveClass("w-24", "max-w-full");
+      // A face and two lines, as tall as a real row; the lines never overflow the cell.
+      expect(cell.querySelector(".animate-pulse.rounded-full")).not.toBeNull();
+      expect(cell.querySelectorAll(".animate-pulse.max-w-full")).toHaveLength(2);
     }
   });
 
@@ -60,6 +143,24 @@ describe("DataTable", () => {
     const action = screen.getByRole("button", { name: "Add row" }).closest("tr");
     expect(action?.parentElement?.tagName).toBe("TBODY");
     expect(action?.previousElementSibling).toHaveTextContent("Existing row");
+  });
+
+  it("pins the add action and the figures to the bottom of a filling table", () => {
+    const view = renderTable({
+      fillHeight: true,
+      columns: [{ key: "name", header: "Name", cell: (row) => row.name, footer: "1 name" }],
+      rows: [{ id: "one", name: "Existing row" }],
+      afterRows: <button>Add row</button>,
+    });
+    const foot = view.container.querySelector("tfoot");
+    const action = screen.getByRole("button", { name: "Add row" }).closest("tr");
+    expect(action?.parentElement).toBe(foot);
+    expect(action?.nextElementSibling).toHaveTextContent("1 name");
+    expect(foot).toHaveClass("sticky", "bottom-0");
+    expect(screen.getByRole("table")).toHaveClass("h-full");
+    const filler = view.container.querySelector('tbody > tr[data-slot="filler"]');
+    expect(filler).toHaveClass("h-full");
+    expect(filler?.previousElementSibling).toHaveTextContent("Existing row");
   });
 
   it("draws the rows it was given", () => {
@@ -198,6 +299,31 @@ describe("the row a panel beside the table is showing", () => {
     renderTable({ rows: [{ id: "1", name: "Billing clerk" }] });
 
     expect(screen.getAllByRole("row")[1]).not.toHaveAttribute("aria-selected");
+  });
+});
+
+describe("rows ticked for a bulk action", () => {
+  it("tints them apart from the open row, and says so to the accessibility tree", () => {
+    renderTable({
+      rows: [
+        { id: "1", name: "Billing clerk" },
+        { id: "2", name: "Answers" },
+        { id: "3", name: "Triage" },
+      ],
+      isRowSelected: (row) => row.id !== "1",
+      isRowActive: (row) => row.id === "3",
+    });
+
+    const rows = screen.getAllByRole("row").slice(1);
+    expect(rows[0]).toHaveAttribute("aria-selected", "false");
+    expect(rows[0]).not.toHaveAttribute("data-selected");
+    expect(rows[1]).toHaveAttribute("aria-selected", "true");
+    expect(rows[1]).toHaveAttribute("data-selected", "true");
+    expect(rows[1]).toHaveClass("bg-primary/5");
+    // The open row keeps its own mark when it is ticked too: which row a panel
+    // shows is the answer that must not be lost under a selection.
+    expect(rows[2]).toHaveClass("bg-accent");
+    expect(rows[2]).not.toHaveClass("bg-primary/5");
   });
 });
 
@@ -375,12 +501,156 @@ it("leaves a read-only row out of the keyboard action order", () => {
 
 it("keeps an empty or failed full-height table inside its row scrollport", () => {
   const view = renderTable({ fillHeight: true, rows: [], empty: "No ratings" });
-  const scroller = view.container.querySelector(".overflow-y-auto");
-  expect(scroller).toHaveClass("min-h-0", "flex-1");
+  const scroller = view.container.querySelector('[data-slot="data-table"] > div');
+  expect(scroller).toHaveClass("md:min-h-0", "md:flex-1", "md:overflow-y-auto");
   expect(scroller).toContainElement(screen.getByText("No ratings"));
   view.unmount();
   const failed = renderTable({ fillHeight: true, error: "Read failed" });
-  expect(failed.container.querySelector(".overflow-y-auto")).toContainElement(
+  expect(failed.container.querySelector('[data-slot="data-table"] > div')).toContainElement(
     screen.getByRole("alert"),
   );
+});
+
+it("lets a phone's page scroll a full-height list, but keeps a windowed table's own scroll", () => {
+  const rows = [{ id: "one", name: "Existing row" }];
+  const plain = renderTable({ fillHeight: true, rows });
+  const scroller = () => document.querySelector('[data-slot="data-table"] > div');
+  // Below md the table is as tall as its rows: no unprefixed scroll or stretch.
+  expect(scroller()).not.toHaveClass("overflow-y-auto");
+  expect(scroller()).not.toHaveClass("flex-1");
+  expect(scroller()).toHaveClass("md:overflow-y-auto");
+  plain.unmount();
+
+  // A window of rows is measured against its own viewport at every width.
+  renderTable({ fillHeight: true, rows, rowHeight: 40 });
+  expect(scroller()).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
+});
+
+describe("DataTable client pagination", () => {
+  const rows = Array.from({ length: 53 }, (_, index) => ({
+    id: String(index),
+    name: `Record ${String(index).padStart(2, "0")}`,
+  }));
+  it("pages the complete sorted collection and keeps both bounds disabled", async () => {
+    const user = userEvent.setup();
+    renderTable({
+      clientPagination: true,
+      fillHeight: true,
+      rows,
+      columns: [
+        {
+          key: "name",
+          header: "Name",
+          cell: (row) => row.name,
+          sortable: true,
+          sortValue: (row) => row.name,
+        },
+      ],
+    });
+    expect(screen.getByText("Record 00")).toBeInTheDocument();
+    expect(screen.queryByText("Record 52")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: messages.ui.nextPage }));
+    expect(screen.getByText("Record 52")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: messages.ui.nextPage })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /Name/ }));
+    expect(screen.getByText("1 / 2")).toBeInTheDocument();
+    expect(screen.getByText("Record 52")).toBeInTheDocument();
+    expect(screen.queryByText("Record 00")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: messages.ui.previousPage })).toBeDisabled();
+  });
+  it("clamps when filtering removes later pages, and drops the pager for one page", async () => {
+    const user = userEvent.setup();
+    const view = renderTable({ clientPagination: true, rows });
+    await user.click(screen.getByRole("button", { name: messages.ui.nextPage }));
+    view.rerender(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <DataTable
+          columns={[{ key: "name", header: "Name", cell: (row: Row) => row.name }]}
+          rows={rows.slice(0, 3)}
+          clientPagination
+          getRowKey={(row) => row.id}
+        />
+      </NextIntlClientProvider>,
+    );
+    expect(screen.getByText("Record 00")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: messages.ui.nextPage })).not.toBeInTheDocument();
+    expect(screen.queryByText("1 / 1")).not.toBeInTheDocument();
+  });
+  it("does not slice embedded or server-paged tables by default", () => {
+    renderTable({ rows });
+    expect(screen.getByText("Record 52")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: messages.ui.nextPage })).not.toBeInTheDocument();
+  });
+});
+
+it("paginates tall account rows with an explicit page size", async () => {
+  renderTable({
+    clientPagination: true,
+    pageSize: 2,
+    rows: [
+      { id: "a", name: "Account A" },
+      { id: "b", name: "Account B" },
+      { id: "c", name: "Account C" },
+    ],
+  });
+  expect(screen.queryByText("Account C")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: messages.ui.nextPage }));
+  expect(screen.getByText("Account C")).toBeVisible();
+  expect(screen.queryByText("Account A")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: messages.ui.previousPage }));
+  expect(screen.getByText("Account A")).toBeVisible();
+});
+
+it("centers a full-height empty catalog inside the scroll body without moving its footer", () => {
+  const view = renderTable({
+    fillHeight: true,
+    empty: <div>Empty catalog</div>,
+    clientPagination: true,
+  });
+  const scroller = view.container.querySelector('[data-slot="data-table"] > div');
+  const message = screen.getByText("Empty catalog").parentElement;
+  expect(scroller).toHaveClass("flex", "flex-col", "md:overflow-y-auto");
+  expect(message).toHaveClass("flex-1", "flex-col", "justify-center");
+  expect(screen.queryByRole("button", { name: "Next page" })).not.toBeInTheDocument();
+});
+
+it("does not stretch inline empty tables or center populated catalog rows", () => {
+  const inline = renderTable({ empty: <div>Inline absence</div> });
+  expect(screen.getByText("Inline absence").parentElement).not.toHaveClass("flex-1");
+  inline.unmount();
+  const populated = renderTable({ fillHeight: true, rows: [{ id: "one", name: "Existing row" }] });
+  expect(populated.container.querySelector('[data-slot="data-table"] > div')).not.toHaveClass(
+    "flex-col",
+  );
+  expect(screen.getByRole("cell")).toHaveTextContent("Existing row");
+});
+
+it("pins a footer row under the records, cell by column, and draws none without records", () => {
+  const columns: Column<Row>[] = [
+    { key: "name", header: "Name", cell: (row) => row.name, footer: "2 names" },
+    { key: "id", header: "Id", cell: (row) => row.id, align: "right", hideBelow: "sm" },
+  ];
+  const rows = [
+    { id: "a", name: "Ada" },
+    { id: "b", name: "Bo" },
+  ];
+  const view = renderTable({ columns, rows, fillHeight: true, stackOnNarrow: true });
+  const foot = view.container.querySelector("tfoot");
+  if (!foot) throw new Error("A column with a footer draws the footer row");
+  expect(foot).toHaveClass("sticky", "bottom-0");
+  const cells = within(foot).getAllByRole("cell");
+  expect(cells[0]).toHaveTextContent("2 names");
+  expect(cells[1]).toHaveClass("text-right", "hidden", "sm:table-cell");
+  view.unmount();
+
+  for (const props of [{ rows: [] }, { rows, loading: true }, { rows, error: "Failed" }]) {
+    const other = renderTable({ columns, ...props });
+    expect(other.container.querySelector("tfoot")).toBeNull();
+    other.unmount();
+  }
+  const unpinned = renderTable({ columns, rows });
+  expect(unpinned.container.querySelector("tfoot")).not.toHaveClass("sticky");
+  unpinned.unmount();
+  renderTable({ rows });
+  expect(screen.getByRole("table").querySelector("tfoot")).toBeNull();
 });

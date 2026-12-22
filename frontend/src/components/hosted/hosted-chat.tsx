@@ -1,7 +1,15 @@
 "use client";
 
 import type { CSSProperties } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { MessageSquarePlus, Mic, MicOff, Paperclip, Send, User, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 
@@ -20,7 +28,7 @@ import { MarkdownContent } from "@/components/chat/markdown-content";
 import { useFollowContent } from "@/hooks/use-follow-content";
 import { TurnParts } from "@/components/chat/turn-parts";
 import { usePublicConfig } from "@/components/public-config/public-config-provider";
-import { Button, Input } from "@/components/ui";
+import { Button, Textarea } from "@/components/ui";
 import { useMicrophone, VoiceGlow } from "@/components/ui/voice-glow";
 import { VoiceCallButton } from "@/components/voice/voice-call-button";
 import { voiceFailureHint } from "@/components/voice/voice-call-strip";
@@ -33,6 +41,7 @@ import {
 import { useChanged } from "@/hooks/use-changed";
 import { useDictation } from "@/hooks/use-dictation";
 import { useFocusAfterCall } from "@/hooks/use-focus-after-call";
+import { useOnScreenKeyboard } from "@/hooks/use-on-screen-keyboard";
 import { useVoiceSession } from "@/hooks/use-voice-session";
 import { dictateOnPage, type DictationSend } from "@/lib/dictation-api";
 import { MediaSurfaceContext, type MediaSurface } from "@/lib/generated-media";
@@ -78,6 +87,8 @@ interface Turn {
    * turn is over.
    */
   live?: boolean;
+  /** How far the live turn had got when the current model request began. */
+  mark?: { parts: number; lastPart: number | null };
 }
 
 /**
@@ -100,6 +111,14 @@ export function fold(said: readonly Turn[], type: string, data: Record<string, n
           at: message.at,
           parts: [{ id: `h${index}`, type: "text", content: message.text }],
         }),
+      );
+    case "model_request_start":
+      return said.map((turn) =>
+        turn.live === true ? { ...turn, mark: markOf(turn.parts) } : turn,
+      );
+    case "response_replaced":
+      return said.map((turn) =>
+        turn.live === true ? { ...turn, parts: rewound(turn.parts, turn.mark) } : turn,
       );
     case "text_delta":
       return intoLive(said, (parts) => extend(parts, "text", String(payload.content)));
@@ -211,6 +230,19 @@ function offered(transport: VoiceTransport): VoiceReadiness {
 /** Now, as the turn records it. Its own function so a test can hold it still. */
 function now(): string {
   return new Date().toISOString();
+}
+
+function markOf(parts: MessagePart[]): NonNullable<Turn["mark"]> {
+  const content = parts.at(-1)?.content;
+  return { parts: parts.length, lastPart: content === undefined ? null : content.length };
+}
+
+function rewound(parts: MessagePart[], mark: Turn["mark"]): MessagePart[] {
+  if (mark === undefined) return [];
+  const kept = parts.slice(0, mark.parts);
+  const last = kept.at(-1);
+  if (last?.content === undefined || mark.lastPart === null) return kept;
+  return [...kept.slice(0, -1), { ...last, content: last.content.slice(0, mark.lastPart) }];
 }
 
 /** Append to the trailing part of this kind, or open one. */
@@ -372,6 +404,7 @@ function suppliedFromUrl(allowed: string[]): Record<string, string> {
  * itself would be one nobody could turn off.
  */
 export function HostedChat({ config }: { config: HostedPageConfig }) {
+  useOnScreenKeyboard();
   const t = useTranslations("hosted");
   const tDictation = useTranslations("hosted.dictation");
   const tVoice = useTranslations("hosted.voice");
@@ -419,10 +452,12 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
   );
   const socketRef = useRef<WebSocket | null>(null);
   const threadRef = useRef<HTMLDivElement | null>(null);
+  const following = useRef(true);
+  const readingHistory = useCallback(() => !following.current, []);
   const threadContentRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<SpeechRecognition | null>(null);
   const filePicker = useRef<HTMLInputElement | null>(null);
-  const draftRef = useRef<HTMLInputElement | null>(null);
+  const draftRef = useRef<HTMLTextAreaElement | null>(null);
   // Whether the server's side of the page's socket is in the visitor's thread:
   // it replayed one, or the visitor wrote in it. Until then a call that creates
   // the thread has the socket reopened, so the next typed turn lands there too.
@@ -555,11 +590,11 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
 
   useEffect(() => {
     const thread = threadRef.current;
-    if (thread !== null) thread.scrollTop = thread.scrollHeight;
+    if (thread !== null && following.current) thread.scrollTop = thread.scrollHeight;
   }, [turns, thinking]);
   // And on growth the turns do not announce: an answer's last words are revealed
   // over frames after its turn has stopped changing.
-  useFollowContent(threadRef, threadContentRef);
+  useFollowContent(threadRef, threadContentRef, readingHistory);
 
   // Reopen the socket on the *same* visitor key, so a dropped connection is
   // resumed rather than replaced: bumping `session` re-runs the effect and
@@ -655,6 +690,7 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
     pageThreadRef.current += 1;
     threadKnownRef.current = false;
     mintVisitorKey(config.public_key);
+    following.current = true;
     setTurns([]);
     setThinking(false);
     setClosed(null);
@@ -734,11 +770,19 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
     [apiUrl, config.public_key, t],
   );
 
+  useLayoutEffect(() => {
+    const field = draftRef.current;
+    if (!field) return;
+    field.style.height = "auto";
+    field.style.height = `${Math.min(field.scrollHeight, 192)}px`;
+  }, [draft, dictating]);
+
   const send = useCallback(() => {
     const text = draft.trim();
     const socket = socketRef.current;
     if ((!text && attached.length === 0) || socket === null || socket.readyState !== WebSocket.OPEN)
       return;
+    following.current = true;
     setTurns((said) => [
       ...said,
       {
@@ -768,10 +812,10 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
     // a hex on both the client field and the server, so interpolating it here is
     // safe.
     <div
-      className="mx-auto flex h-dvh max-w-3xl flex-col px-4"
+      className="h-app-view mx-auto flex max-w-3xl flex-col px-4 pb-[var(--safe-bottom)]"
       style={{ "--hosted-accent": config.accent } as CSSProperties}
     >
-      <header className="flex items-center gap-3 border-b py-4">
+      <header className="flex items-center gap-3 border-b py-3">
         {logoSrc !== null && (
           // A plain `<img>`, not `next/image`: the route below is a proxy, and
           // `next/image` would want it in `next.config` remote patterns - which it
@@ -779,16 +823,23 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
           // eslint-disable-next-line @next/next/no-img-element
           <img src={logoSrc} alt="" className="h-8 w-8 rounded-md object-cover" />
         )}
-        <h1 className="flex-1 text-lg font-semibold">{config.title}</h1>
+        <h1 className="min-w-0 flex-1 text-lg font-medium wrap-anywhere">{config.title}</h1>
         {config.allow_new_conversation && (
-          <Button variant="ghost" size="sm" onClick={startFresh}>
+          <Button variant="ghost" size="sm" onClick={startFresh} className="max-sm:px-2">
             <MessageSquarePlus className="h-4 w-4" />
-            {t("newConversation")}
+            <span className="max-sm:sr-only">{t("newConversation")}</span>
           </Button>
         )}
       </header>
 
-      <div ref={threadRef} className="flex-1 scrollbar-thin overflow-y-auto py-4">
+      <div
+        ref={threadRef}
+        onScroll={(event) => {
+          const thread = event.currentTarget;
+          following.current = thread.scrollHeight - thread.clientHeight - thread.scrollTop <= 48;
+        }}
+        className="flex-1 scrollbar-thin overflow-y-auto py-4"
+      >
         <div ref={threadContentRef} className="space-y-3">
           {/* Markdown, like the answer and for the same reason: the operator writes it
               in a Markdown editor, so printing the asterisks would be the one place on
@@ -857,9 +908,11 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
           {attached.map((file) => (
             <span
               key={file.id}
-              className="border-border flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs"
+              className="border-border flex max-w-full min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs"
             >
-              {file.filename}
+              <span className="min-w-0 truncate" title={file.filename}>
+                {file.filename}
+              </span>
               <button
                 type="button"
                 onClick={() => setAttached((held) => held.filter((one) => one.id !== file.id))}
@@ -915,21 +968,34 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
                 <DictationBar state={dictation} actions={dictationActions} />
               </div>
             ) : (
-              <div className="flex items-center gap-2 px-3 py-2 sm:px-4">
-                <Input
+              <div className="flex flex-col gap-1 px-3 py-2 sm:px-4">
+                <Textarea
                   ref={draftRef}
                   value={draft}
                   onChange={(event) => setDraft(event.target.value)}
                   onKeyDown={(event) => {
                     if (dictation.inserted && movesOn(event.key))
                       dictationActions.dismissInserted();
+                    if (
+                      event.key === "Enter" &&
+                      !event.shiftKey &&
+                      !event.nativeEvent.isComposing &&
+                      event.keyCode !== 229
+                    ) {
+                      event.preventDefault();
+                      send();
+                    }
                   }}
                   placeholder={t("placeholder")}
                   aria-label={t("placeholder")}
                   disabled={closed !== null}
-                  className="min-h-[40px] flex-1 border-0 bg-transparent shadow-none focus-visible:ring-0"
+                  rows={2}
+                  className="max-h-48 min-h-16 resize-none border-0 bg-transparent px-1 py-2 shadow-none focus-visible:ring-0 max-sm:text-base"
                 />
-                <div className="flex shrink-0 items-center gap-0.5">
+                <div
+                  data-hosted-composer-controls
+                  className="flex shrink-0 items-center justify-end gap-0.5 max-sm:[&_button]:size-11"
+                >
                   {config.allow_files && (
                     <>
                       <input
@@ -948,7 +1014,7 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
                         type="button"
                         variant="ghost"
                         size="icon"
-                        className="h-9 w-9"
+                        className="size-9"
                         disabled={closed !== null || uploading}
                         onClick={() => filePicker.current?.click()}
                         aria-label={t("attach")}
@@ -971,7 +1037,7 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
                       type="button"
                       variant="ghost"
                       size="icon"
-                      className="h-9 w-9"
+                      className="size-9"
                       onClick={() => void dictationActions.start()}
                       disabled={closed !== null}
                       aria-label={t("startDictation")}
@@ -984,7 +1050,7 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
                       type="button"
                       variant="ghost"
                       size="icon"
-                      className="h-9 w-9"
+                      className="size-9"
                       onClick={toggleDictation}
                       disabled={closed !== null}
                       aria-label={listening ? t("stopDictation") : t("startDictation")}
@@ -999,7 +1065,7 @@ export function HostedChat({ config }: { config: HostedPageConfig }) {
                   <Button
                     type="submit"
                     size="icon"
-                    className="size-10 shrink-0 rounded-full p-0 text-white hover:opacity-90"
+                    className="size-9 shrink-0 rounded-full p-0 text-white hover:opacity-90"
                     style={{ backgroundColor: "var(--hosted-accent)" }}
                     disabled={
                       !connected ||
@@ -1080,7 +1146,7 @@ function HostedTurn({
       </div>
       <div
         className={cn(
-          "max-w-[88%] flex-1 space-y-2 overflow-hidden sm:max-w-[85%]",
+          "max-w-[88%] min-w-0 flex-1 space-y-2 overflow-hidden sm:max-w-[85%]",
           isUser && "flex flex-col items-end",
         )}
       >

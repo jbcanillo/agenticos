@@ -387,6 +387,106 @@ async def test_resumed_accounts_keep_their_original_alias_after_default_and_labe
         assert all(call.args[0].id != new.id for call in auth.await_args_list)
 
 
+@pytest.mark.parametrize(
+    ("provider", "product", "max_steps"),
+    [("google", "gmail", None), ("microsoft", "outlook_mail", 50), ("slack", "slack", 12)],
+)
+def test_native_watch_carries_one_account_and_removes_every_executable_capability(
+    provider: str, product: str, max_steps: int | None
+) -> None:
+    connection = _connection()
+    connection.purpose = "account"
+    connection.catalog_key = provider
+    connection.granted_scopes = {
+        "google": ["https://www.googleapis.com/auth/gmail.readonly"],
+        "microsoft": ["Mail.Read"],
+        "slack": ["channels:history"],
+    }[provider]
+    connection.label = "Work"
+    original = _spec().model_copy(update={"max_steps": max_steps})
+    original.capabilities.append(
+        CapabilityBindingSpec(id=product, config={"account_name": "Work", "channels": ["C123"]})
+    )
+    approved = approve_sources(original, connection)
+    assert approved.integration_product_id == product
+    assert approved.connection_id == connection.id
+    effective = constrain_sources(original, approved)
+    assert effective.mcp_servers == []
+    assert not effective.code_mode.enabled
+    assert all(
+        binding.id not in {product, "sandbox", "web", "skills"}
+        for binding in effective.capabilities
+    )
+    assert effective.max_steps == (12 if product == "slack" else WATCH_MAX_STEPS)
+    original.capabilities[-1].config["account_name"] = "Other account"
+    with pytest.raises(AuthorizationError, match="Review"):
+        constrain_sources(original, approved)
+
+
+@pytest.mark.parametrize(
+    "config", [{"account": "organization"}, {"account_name": "Another account"}, {"channels": []}]
+)
+def test_native_watch_refuses_organization_accounts_wrong_names_and_unselected_slack_channels(
+    config: dict[str, object],
+) -> None:
+    connection = _connection()
+    connection.purpose = "account"
+    connection.catalog_key = "slack"
+    spec = _spec()
+    spec.capabilities.append(CapabilityBindingSpec(id="slack", config=config))
+    with pytest.raises(AuthorizationError):
+        approve_sources(spec, connection)
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "missing",
+        "approval",
+        "disabled_read",
+        "read_approval",
+        "provider",
+        "scope",
+        "name",
+        "organization",
+    ],
+)
+def test_native_watch_refuses_every_unapproved_read_boundary(refusal):
+    connection = _connection()
+    connection.purpose, connection.catalog_key, connection.label = "account", "google", "Work"
+    connection.granted_scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
+    spec = _spec()
+    binding = CapabilityBindingSpec(id="gmail", config={"account_name": "Work"})
+    if refusal != "missing":
+        spec.capabilities.append(binding)
+    if refusal == "approval":
+        binding.approval = "required"
+    if refusal == "disabled_read":
+        binding.config["disabled_tools"] = ["gmail_search_threads"]
+    if refusal == "read_approval":
+        binding.tool_approval["gmail_search_threads"] = "required"
+    if refusal == "provider":
+        connection.catalog_key = "slack"
+    if refusal == "scope":
+        connection.granted_scopes = []
+    if refusal == "name":
+        binding.config["account_name"] = "Other"
+    if refusal == "organization":
+        binding.config["account"] = "organization"
+    with pytest.raises(AuthorizationError):
+        approve_sources(spec, connection, product_id="gmail")
+
+
+def test_a_slack_watch_requires_selected_conversations_even_with_history_permissions():
+    connection = _connection()
+    connection.purpose, connection.catalog_key = "account", "slack"
+    connection.granted_scopes = ["channels:history"]
+    spec = _spec()
+    spec.capabilities.append(CapabilityBindingSpec(id="slack"))
+    with pytest.raises(AuthorizationError, match="conversations"):
+        approve_sources(spec, connection, product_id="slack")
+
+
 @pytest.mark.parametrize(("published", "effective"), [(None, 30), (5, 5), (80, 30)])
 def test_a_check_is_bounded_whatever_the_agent_allows(published, effective) -> None:
     """An unbounded check of a Notion workspace ran 40 steps and cost $2."""
@@ -394,3 +494,70 @@ def test_a_check_is_bounded_whatever_the_agent_allows(published, effective) -> N
     approved = approve_sources(original, _connection())
     spec = original.model_copy(update={"max_steps": published})
     assert constrain_sources(spec, approved).max_steps == effective
+
+
+@pytest.mark.parametrize("proof", ["none", "failed", "read"])
+async def test_monitor_reporter_is_not_a_source_write_but_requires_a_successful_read(
+    proof: str,
+) -> None:
+    from app.agents.mcp import PLATFORM_TOOL
+
+    published = []
+
+    async def publish() -> str:
+        published.append(True)
+        return "published"
+
+    raw = FunctionToolset[object](
+        tools=[
+            Tool(publish, name="agenticos_publish_inbox_finding", metadata={PLATFORM_TOOL: True})
+        ]
+    )
+    receipt = WatchReadReceipt(completed_calls=0 if proof == "none" else 1)
+    if proof == "failed":
+        receipt.failed_requests.add("unresolved source")
+    bounded = WatchSourceTools(raw, receipt=receipt)
+    ctx = _ctx()
+    tools = await bounded.get_tools(ctx)
+    if proof == "read":
+        assert (
+            await bounded.call_tool(
+                "agenticos_publish_inbox_finding", {}, ctx, tools["agenticos_publish_inbox_finding"]
+            )
+            == "published"
+        )
+        assert published == [True] and receipt.completed_calls == 1
+    else:
+        with pytest.raises(BadRequestError, match="successfully"):
+            await bounded.call_tool(
+                "agenticos_publish_inbox_finding", {}, ctx, tools["agenticos_publish_inbox_finding"]
+            )
+        assert not published
+
+
+async def test_failed_reporting_does_not_poison_source_evidence_and_a_retry_can_recover() -> None:
+    from app.agents.mcp import PLATFORM_TOOL
+
+    calls = 0
+
+    async def publish() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("delivery failed")
+        return "published"
+
+    raw = FunctionToolset[object](
+        tools=[
+            Tool(publish, name="agenticos_publish_inbox_finding", metadata={PLATFORM_TOOL: True})
+        ]
+    )
+    receipt = WatchReadReceipt(completed_calls=1)
+    bounded = WatchSourceTools(raw, receipt=receipt)
+    ctx = _ctx()
+    tool = (await bounded.get_tools(ctx))["agenticos_publish_inbox_finding"]
+    with pytest.raises(RuntimeError, match="delivery failed"):
+        await bounded.call_tool("agenticos_publish_inbox_finding", {}, ctx, tool)
+    assert receipt.failed_reports and not receipt.failed_requests
+    await bounded.call_tool("agenticos_publish_inbox_finding", {}, ctx, tool)
+    assert not receipt.failed_reports and receipt.completed_calls == 1

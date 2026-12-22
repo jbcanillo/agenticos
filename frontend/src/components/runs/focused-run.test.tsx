@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,8 +24,11 @@ import type { AgentRun } from "@/types/runs";
  * friction this view exists to remove.
  */
 
+vi.mock("@/hooks/use-agent-card", () => ({ useAgentCard: () => ({ data: undefined }) }));
+
 const useRunMock = vi.fn();
 const prefetched = vi.fn();
+const refetch = vi.fn();
 const useResumeRunMock = vi.fn();
 vi.mock("@/hooks", () => ({
   useRun: (runId: string) => useRunMock(runId),
@@ -33,7 +36,6 @@ vi.mock("@/hooks", () => ({
   usePermissions: () => ({ can: () => true, isLoading: false }),
   usePrefetchRuns: (ids: unknown[]) => prefetched(ids),
   useResumeRun: (options?: unknown) => useResumeRunMock(options),
-  useAgent: () => ({ agent: undefined }),
 }));
 vi.mock("@/components/runs/run-timeline", () => ({
   RunTimeline: ({ runId }: { runId: string }) => <div data-testid="timeline">{runId}</div>,
@@ -85,6 +87,7 @@ function serve(answer: { run?: AgentRun; isLoading?: boolean; error?: unknown })
     run: answer.run,
     isLoading: answer.isLoading ?? false,
     error: answer.error ?? null,
+    refetch,
   });
 }
 
@@ -147,10 +150,73 @@ describe("stepping to a neighbour", () => {
     expect(screen.getByRole("link", { name: "legacy" })).toBeVisible();
   });
 
+  it("lists what came of the run, reported after it ended (#3959)", () => {
+    serve({
+      run: run({
+        outcomes: [
+          {
+            id: "o1",
+            run_id: "run-2",
+            agent_id: "a1",
+            label: "deal_lost",
+            verdict: "bad",
+            value: null,
+            note: "Too expensive",
+            source: "api",
+            reported_by_user_id: null,
+            observed_at: "2026-12-09T10:00:00Z",
+            created_at: "2026-12-09T10:00:00Z",
+          },
+        ],
+      }),
+    });
+    renderRun();
+
+    const outcomes = screen.getByRole("region", { name: "Outcomes" });
+    expect(outcomes).toHaveTextContent("deal_lost");
+    expect(outcomes).toHaveTextContent("bad");
+    expect(outcomes).toHaveTextContent("Too expensive");
+  });
+
+  it("shows no outcomes for a run nobody reported on", () => {
+    serve({ run: run() });
+    renderRun();
+
+    expect(screen.queryByRole("region", { name: "Outcomes" })).toBeNull();
+  });
+
   it("says nothing about repairs for a run that needed none", () => {
     serve({ run: run() });
     renderRun();
     expect(screen.queryByText(/malformed arguments/)).toBeNull();
+  });
+
+  it("says why an answer was not delivered (#2076)", () => {
+    serve({ run: run({ undelivered_reason: "window_no_template" }) });
+    renderRun();
+    expect(
+      screen.getByText(
+        "Not delivered: outside WhatsApp's 24-hour window and no late-answer template is set.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("says why a late template failed", () => {
+    serve({ run: run({ undelivered_reason: "window_template_failed" }) });
+    renderRun();
+    expect(screen.getByText(/the late-answer template could not be sent/i)).toBeInTheDocument();
+  });
+
+  it("falls back to a general line for a reason added later", () => {
+    serve({ run: run({ undelivered_reason: "something_new" }) });
+    renderRun();
+    expect(screen.getByText(/answer was not delivered/i)).toBeInTheDocument();
+  });
+
+  it("says nothing for a delivered run", () => {
+    serve({ run: run({ undelivered_reason: null }) });
+    renderRun();
+    expect(screen.queryByText(/not delivered/i)).toBeNull();
   });
 
   it("says how much of the input the cache served, when it did (#2170)", () => {
@@ -159,6 +225,18 @@ describe("stepping to a neighbour", () => {
     expect(
       screen.getByText(/900 read from the provider's cache and 100 written to it/),
     ).toBeVisible();
+  });
+
+  it("shows the tokens a run used, and no 0 → 0 for one that never reached the model", () => {
+    serve({ run: run() });
+    renderRun();
+    expect(screen.getByText("Tokens")).toBeVisible();
+    cleanup();
+
+    serve({ run: run({ input_tokens: 0, output_tokens: 0 }) });
+    renderRun();
+    expect(screen.queryByText("Tokens")).toBeNull();
+    expect(screen.getByText("Cost")).toBeVisible();
   });
 
   it("warms both neighbours on arrival, so the step is a cache hit", () => {
@@ -425,4 +503,46 @@ describe("scoring a run against a case", () => {
     renderRun();
     expect(screen.queryByRole("button", { name: "More actions for this run" })).toBeNull();
   });
+});
+
+it.each(["loading", "error", "gone"] as const)(
+  "keeps a visible close action for %s run details",
+  async (state) => {
+    serve(
+      state === "loading"
+        ? { isLoading: true }
+        : { error: state === "gone" ? new ApiError(404, "gone") : new Error("down") },
+    );
+    const close = vi.fn();
+    render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <FocusedRun runId="run-2" onFocusRun={vi.fn()} onClose={close} />
+      </NextIntlClientProvider>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Close the run detail" }));
+    expect(close).toHaveBeenCalledOnce();
+  },
+);
+it("retries a run read without leaving the inspector", async () => {
+  serve({ error: new Error("down") });
+  renderRun();
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(refetch).toHaveBeenCalled();
+});
+
+it("shows the recorded reason a run stopped before its timeline", () => {
+  serve({ run: run({ status: "failed", error: "Provider refused this model" }) });
+  renderRun();
+  const failure = screen.getByRole("region", { name: "Why this run stopped" });
+  expect(failure).toHaveTextContent("Provider refused this model");
+  expect(
+    failure.compareDocumentPosition(screen.getByTestId("timeline")) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+});
+
+it("does not invent a failure reason for a completed run", () => {
+  serve({ run: run() });
+  renderRun();
+  expect(screen.queryByRole("region", { name: "Why this run stopped" })).not.toBeInTheDocument();
 });

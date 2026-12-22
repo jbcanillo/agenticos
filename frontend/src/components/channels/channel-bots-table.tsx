@@ -1,14 +1,39 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { Pause, Pencil, Play, Trash2, Users, Stethoscope } from "lucide-react";
+import { PhoneResourceIcon } from "@/components/ui/phone-resource-row";
+import { PhoneResourceDetails, PhoneTableDetails } from "@/components/ui/phone-resource-details";
 
+import { Fragment, useMemo, useState, type ReactNode } from "react";
+import {
+  MoreHorizontal,
+  Pause,
+  Pencil,
+  Play,
+  Trash2,
+  Users,
+  Stethoscope,
+  type LucideIcon,
+} from "lucide-react";
+
+import { BotAgentCell } from "./bot-agent-cell";
+import type { PublishAnswer } from "./unbind-slot";
 import { ChannelDiagnosticsDialog } from "./channel-diagnostics-dialog";
-import { AgentAvatar } from "@/components/agents/agent-avatar";
 import { ChannelPlatformIcon } from "@/components/channels/channel-platform-icon";
-import { Badge, Button, DataTable, type Column } from "@/components/ui";
+import {
+  ActionTooltip,
+  Badge,
+  Button,
+  DataTable,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  TooltipProvider,
+  type Column,
+} from "@/components/ui";
 import { cn } from "@/lib/utils";
-import type { ChannelBot, ChannelPlatform } from "@/types/channels";
+import type { BotAgent, ChannelBot, ChannelPlatform } from "@/types/channels";
 import { useTranslations } from "next-intl";
 
 const PLATFORM_LABEL: Record<ChannelPlatform, string> = {
@@ -25,12 +50,17 @@ const PLATFORM_LABEL: Record<ChannelPlatform, string> = {
 
   discord: "Discord",
   matrix: "Matrix",
+  // i18n-exempt: a product\'s own name, written the same in every language
+  whatsapp: "WhatsApp",
+  // i18n-exempt: a product's own name, written the same in every language
+  google_chat: "Google Chat",
 };
 
 interface ChannelBotsTableProps {
   bots: readonly ChannelBot[];
   busy: boolean;
   loading?: boolean;
+  empty?: ReactNode;
   onEdit: (bot: ChannelBot) => void;
   onToggleActive: (bot: ChannelBot) => void;
   onDelete: (bot: ChannelBot) => void;
@@ -39,6 +69,13 @@ interface ChannelBotsTableProps {
    * `members:manage`, which every mapping call takes, so nobody else sees the button.
    */
   onMapRoles?: (bot: ChannelBot) => void;
+  /** Opens a WhatsApp bot's customers; offered on that platform's rows only. */
+  onCustomers?: (bot: ChannelBot) => void;
+  /** Passed only to somebody who may bind: `channels:manage` and `agents:view`. */
+  onBind?: (bot: ChannelBot) => void;
+  onUnbind?: (bot: ChannelBot, agent: BotAgent) => void;
+  /** Which agents the viewer may publish, once the agents read has answered. */
+  mayPublish?: PublishAnswer;
 }
 
 /**
@@ -89,16 +126,44 @@ function paused(bot: ChannelBot): string | false {
  * on it, which is about to shout a cost footer into a busy channel - and cards
  * put those answers in a different place on every row.
  */
+/** A row's action: an icon button beside the row on a wide screen, a menu row on a phone. */
+interface BotAction {
+  key: string;
+  label: string;
+  icon: LucideIcon;
+  onSelect: () => void;
+  tour?: string;
+  destructive?: boolean;
+}
+
+/**
+ * On a phone a bot is one compact block - its name with "…" at the end, its
+ * delivery and the agent answering under it - instead of four labelled rows
+ * ending in a line of five icons.
+ */
+const NARROW = {
+  bot: "@max-md/table:min-w-0 @max-md/table:flex-1 @max-md/table:basis-[calc(100%-3rem)] @max-md/table:pb-1",
+  rest: "@max-md/table:order-1 @max-md/table:pt-0",
+  actions: "@max-md/table:w-10 @max-md/table:px-1",
+  label: "@max-md/table:[&>[data-slot=stacked-column-label]]:hidden",
+};
+
 export function ChannelBotsTable({
   bots,
   busy,
   loading = false,
+  empty,
   onEdit,
   onToggleActive,
   onDelete,
   onMapRoles,
+  onCustomers,
+  onBind,
+  onUnbind,
+  mayPublish,
 }: ChannelBotsTableProps) {
   const t = useTranslations("pages.channels");
+  const tCommon = useTranslations("common");
 
   const [diagnosticBot, setDiagnosticBot] = useState<ChannelBot | null>(null);
   const rows = useMemo(() => [...bots], [bots]);
@@ -108,7 +173,7 @@ export function ChannelBotsTable({
       {
         key: "bot",
         header: t("columnBot"),
-        className: "pl-5",
+        className: cn("pl-5", NARROW.bot, NARROW.label),
         cell: (bot) => (
           <div className={cn("flex items-center gap-3", paused(bot))}>
             <ChannelPlatformIcon platform={bot.platform} />
@@ -129,19 +194,37 @@ export function ChannelBotsTable({
       {
         key: "delivery",
         header: t("columnDelivery"),
+        className: cn(NARROW.rest, NARROW.label),
         cell: (bot) => {
           const missing = missingCredential(bot);
           return (
-            <div className={cn("flex flex-col items-start gap-1", paused(bot))}>
+            <div
+              className={cn(
+                "flex flex-col items-start gap-1 @max-md/table:flex-row @max-md/table:flex-wrap",
+                paused(bot),
+              )}
+            >
               <Badge variant="outline">{bot.webhook_mode ? t("webhook") : t("polling")}</Badge>
               {missing && <Badge variant="secondary">{t(missing)}</Badge>}
+              {/* A live WhatsApp bot with no template holds any answer that
+                  is ready after the customer's 24-hour window (#2076). */}
+              {bot.is_active && bot.platform === "whatsapp" && !bot.whatsapp_late_template && (
+                <Badge variant="secondary">{t("whatsappNoLateTemplate")}</Badge>
+              )}
               {/* Only "down", and only on a live bot. A paused one has no
                   connection by design and already says so on the next line, and
-                  an unknown state is not a fault to report. */}
+                  an unknown state is not a fault to report. A WhatsApp bot has
+                  no socket: its "down" is Meta refusing a send. */}
               {bot.is_active && bot.connection?.state === "down" && (
                 <Badge variant="destructive" title={bot.connection.reason ?? undefined}>
-                  {t("connectionDown")}
+                  {bot.platform === "whatsapp" ? t("whatsappSendDown") : t("connectionDown")}
                 </Badge>
+              )}
+              {/* Customers with no account are answered here. Whether a spending
+                  limit stands behind it is not worked out per row: the edit
+                  dialog's warning says so. */}
+              {bot.platform === "whatsapp" && bot.access_policy.answer_unlinked_direct === true && (
+                <Badge variant="outline">{t("publicLineBadge")}</Badge>
               )}
               {!bot.is_active && <Badge variant="secondary">{t("paused")}</Badge>}
             </div>
@@ -151,93 +234,140 @@ export function ChannelBotsTable({
       {
         key: "answering",
         header: t("columnAnswering"),
-        cell: (bot) =>
-          bot.agents.length === 0 ? (
-            // The state this column exists for: a bot registered, live,
-            // and answering nobody, which from a chat window is
-            // indistinguishable from a broken one.
-            <span className={cn("text-muted-foreground text-xs", paused(bot))}>
-              {t("noAgentBound")}
-            </span>
-          ) : (
-            <div className={cn("flex flex-wrap items-center gap-2", paused(bot))}>
-              {bot.agents.map((agent) => (
-                <span key={agent.id} className="flex items-center gap-1.5">
-                  <AgentAvatar
-                    agentId={agent.id}
-                    slug={agent.slug}
-                    hasAvatar={agent.has_avatar}
-                    size="sm"
-                  />
-                  <span className="truncate text-xs">@{agent.slug}</span>
-                </span>
-              ))}
-            </div>
-          ),
+        className: cn(NARROW.rest, "@max-md/table:min-w-0 @max-md/table:basis-full", NARROW.label),
+        cell: (bot) => (
+          <BotAgentCell
+            bot={bot}
+            className={paused(bot) || undefined}
+            busy={busy}
+            onBind={onBind}
+            onUnbind={onUnbind}
+            mayPublish={mayPublish}
+          />
+        ),
       },
       {
         key: "actions",
         header: t("columnActions"),
         align: "right",
-        className: "w-40 pr-5 @max-md/table:text-left",
-        cell: (bot) => (
-          <div className={cn("flex justify-end gap-1 @max-md/table:justify-start", paused(bot))}>
-            <Button
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              data-tour="channels-diagnostics"
-              aria-label={t("diagnostics.open", { bot: bot.name })}
-              onClick={() => setDiagnosticBot(bot)}
-            >
-              <Stethoscope className="h-4 w-4" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              aria-label={t("editBot", { bot: bot.name })}
-              onClick={() => onEdit(bot)}
-            >
-              <Pencil className="h-4 w-4" />
-            </Button>
-            {onMapRoles && bot.platform === "discord" && (
-              <Button
-                variant="ghost"
-                size="icon"
-                disabled={busy}
-                data-tour="channels-discord-roles"
-                aria-label={t("mapDiscordRoles", { bot: bot.name })}
-                onClick={() => onMapRoles(bot)}
-              >
-                <Users className="h-4 w-4" />
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              aria-label={
-                bot.is_active ? t("pauseBot", { bot: bot.name }) : t("resumeBot", { bot: bot.name })
-              }
-              onClick={() => onToggleActive(bot)}
-            >
-              {bot.is_active ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              aria-label={t("removeBot", { bot: bot.name })}
-              onClick={() => onDelete(bot)}
-            >
-              <Trash2 className="h-4 w-4" />
-            </Button>
-          </div>
-        ),
+        className: cn("w-40 pr-5", NARROW.actions, NARROW.label),
+        cell: (bot) => {
+          const actions: BotAction[] = [
+            ...(bot.platform === "whatsapp" && onCustomers
+              ? [
+                  {
+                    key: "customers",
+                    label: t("customersOf", { bot: bot.name }),
+                    icon: Users,
+                    tour: "channels-customers",
+                    onSelect: () => onCustomers(bot),
+                  },
+                ]
+              : []),
+            {
+              key: "diagnostics",
+              label: t("diagnostics.open", { bot: bot.name }),
+              icon: Stethoscope,
+              tour: "channels-diagnostics",
+              onSelect: () => setDiagnosticBot(bot),
+            },
+            {
+              key: "edit",
+              label: t("editBot", { bot: bot.name }),
+              icon: Pencil,
+              onSelect: () => onEdit(bot),
+            },
+            ...(onMapRoles && bot.platform === "discord"
+              ? [
+                  {
+                    key: "roles",
+                    label: t("mapDiscordRoles", { bot: bot.name }),
+                    icon: Users,
+                    tour: "channels-discord-roles",
+                    onSelect: () => onMapRoles(bot),
+                  },
+                ]
+              : []),
+            {
+              key: "toggle",
+              label: bot.is_active
+                ? t("pauseBot", { bot: bot.name })
+                : t("resumeBot", { bot: bot.name }),
+              icon: bot.is_active ? Pause : Play,
+              onSelect: () => onToggleActive(bot),
+            },
+            {
+              key: "remove",
+              label: t("removeBot", { bot: bot.name }),
+              icon: Trash2,
+              destructive: true,
+              onSelect: () => onDelete(bot),
+            },
+          ];
+          return (
+            <>
+              <TooltipProvider>
+                <div className={cn("flex justify-end gap-1 @max-md/table:hidden", paused(bot))}>
+                  {actions.map(({ key, label, icon: Icon, onSelect, tour, destructive }) => (
+                    <ActionTooltip key={key} label={label} disabled={busy}>
+                      <Button
+                        variant={destructive ? "destructive-ghost" : "ghost"}
+                        size="icon"
+                        disabled={busy}
+                        data-tour={tour}
+                        aria-label={label}
+                        onClick={onSelect}
+                      >
+                        <Icon className="h-4 w-4" />
+                      </Button>
+                    </ActionTooltip>
+                  ))}
+                </div>
+              </TooltipProvider>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    disabled={busy}
+                    className="hidden @max-md/table:inline-flex"
+                    aria-label={tCommon("resourceActions", { name: bot.name })}
+                  >
+                    <MoreHorizontal className="h-4 w-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" data-phone-actions>
+                  {actions.map(({ key, label, icon: Icon, onSelect, destructive }) => (
+                    <Fragment key={key}>
+                      {destructive && <DropdownMenuSeparator />}
+                      <DropdownMenuItem
+                        onSelect={onSelect}
+                        className={destructive ? "text-destructive" : undefined}
+                      >
+                        <Icon className="h-4 w-4" /> {label}
+                      </DropdownMenuItem>
+                    </Fragment>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </>
+          );
+        },
       },
     ],
-    [busy, onEdit, onToggleActive, onDelete, onMapRoles, t],
+    [
+      busy,
+      onEdit,
+      onToggleActive,
+      onDelete,
+      onMapRoles,
+      onCustomers,
+      onBind,
+      onUnbind,
+      mayPublish,
+      t,
+      tCommon,
+    ],
   );
 
   return (
@@ -246,7 +376,25 @@ export function ChannelBotsTable({
         <ChannelDiagnosticsDialog bot={diagnosticBot} onClose={() => setDiagnosticBot(null)} />
       )}
       <DataTable
+        // Paged only past one page: the card's header already counts the bots,
+        // and a "0-0 of 0 · 1/1" bar under an empty list said nothing.
+        clientPagination
+        empty={empty}
+        fillHeight
         columns={columns}
+        phoneRow={(bot) => (
+          <PhoneResourceDetails
+            name={bot.name}
+            avatar={
+              <PhoneResourceIcon>
+                <ChannelPlatformIcon platform={bot.platform} />
+              </PhoneResourceIcon>
+            }
+            subtitle={bot.is_active ? (PLATFORM_LABEL[bot.platform] ?? bot.platform) : t("paused")}
+          >
+            <PhoneTableDetails row={bot} columns={columns} />
+          </PhoneResourceDetails>
+        )}
         rows={rows}
         loading={loading}
         skeletonRows={3}

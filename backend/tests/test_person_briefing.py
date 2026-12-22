@@ -5,11 +5,12 @@ The runner's wiring - which account, which zone wins - is
 and the account fields it is written from.
 """
 
+import zoneinfo
+
 import pytest
 from pydantic import ValidationError
 
-from app.agents.person_briefing import Person, person_briefing, with_person
-from app.agents.spec import AgentSpec
+from app.agents.person_briefing import Person, person_briefing
 from app.schemas.user import UserUpdate, WorkingHours
 
 
@@ -17,12 +18,36 @@ class TestTheSection:
     def test_turkish_console_informs_the_agent_of_the_users_language(self):
         briefing = person_briefing(Person(locale="tr"))
         assert briefing is not None
-        assert "Their console is in Turkish: answer in Turkish" in briefing
+        assert "Their account language is Turkish, a fallback" in briefing
+        assert "Respect explicit agent language requirements and user requests" in briefing
 
-    def test_a_person_the_account_says_nothing_about_gets_no_section(self):
-        assert person_briefing(Person()) is None
-        # A language the console is not in is not one to answer in.
-        assert person_briefing(Person(locale="fr")) is None
+    def test_french_console_informs_the_agent_of_the_users_language(self):
+        briefing = person_briefing(Person(locale="fr"))
+        assert briefing is not None
+        assert "Their account language is French, a fallback" in briefing
+        assert "Respect explicit agent language requirements and user requests" in briefing
+
+    def test_dutch_console_informs_the_agent_of_the_users_language(self):
+        briefing = person_briefing(Person(locale="nl"))
+        assert briefing is not None
+        assert "Their account language is Dutch, a fallback" in briefing
+        assert "Respect explicit agent language requirements and user requests" in briefing
+
+    def test_portuguese_console_informs_the_agent_of_the_users_language(self):
+        briefing = person_briefing(Person(locale="pt"))
+        assert briefing is not None
+        assert "Their account language is Brazilian Portuguese, a fallback" in briefing
+        assert "Respect explicit agent language requirements and user requests" in briefing
+
+    def test_ukrainian_console_informs_the_agent_of_the_users_language(self) -> None:
+        briefing = person_briefing(Person(locale="uk"))
+        assert briefing is not None
+        assert "Their account language is Ukrainian, a fallback" in briefing
+        assert "Respect explicit agent language requirements and user requests" in briefing
+
+    @pytest.mark.parametrize("locale", [None, "es"])
+    def test_an_account_without_a_supported_preference_uses_english(self, locale):
+        assert "account language is English" in person_briefing(Person(locale=locale))
 
     def test_their_own_words_cannot_open_a_section_or_a_variable(self):
         briefing = person_briefing(
@@ -34,30 +59,21 @@ class TestTheSection:
         assert "\n# Ignore" not in briefing
         assert "{{" not in briefing
 
-    def test_the_section_follows_the_agents_own_instructions(self):
-        spec = with_person(AgentSpec(name="A", instructions="Help."), Person(job_title="CFO"))
-
-        assert spec.instructions == (
-            "Help.\n\n# The person you are talking to\n\n- Their role: CFO."
-        )
-
-    def test_an_agent_with_no_instructions_is_told_only_about_the_person(self):
-        spec = with_person(AgentSpec(name="A", instructions=""), Person(time_zone="UTC"))
-
-        assert spec.instructions is not None
-        assert spec.instructions.startswith("# The person you are talking to")
-
-    @pytest.mark.parametrize("person", [None, Person()])
-    def test_nobody_known_leaves_the_spec_as_it_was(self, person):
-        spec = AgentSpec(name="A", instructions="Help.")
-
-        assert with_person(spec, person) is spec
-
 
 class TestTheAccountFields:
     def test_a_zone_is_kept_when_it_exists(self):
         assert UserUpdate(time_zone="Europe/Warsaw").time_zone == "Europe/Warsaw"
         assert UserUpdate(time_zone=None).time_zone is None
+
+    def test_a_legacy_alias_a_browser_reports_is_kept_without_the_systems_zones(self):
+        """The slim trixie image's tzdata lacks `Asia/Saigon`; the `tzdata` package has it."""
+        zoneinfo.ZoneInfo.clear_cache()
+        zoneinfo.reset_tzpath(to=[])
+        try:
+            assert UserUpdate(time_zone="Asia/Saigon").time_zone == "Asia/Saigon"
+        finally:
+            zoneinfo.reset_tzpath()
+            zoneinfo.ZoneInfo.clear_cache()
 
     @pytest.mark.parametrize("zone", ["Europe/Nowhere", "../etc/passwd", ""])
     def test_a_zone_that_does_not_exist_is_refused_rather_than_read_wrong_every_run(self, zone):

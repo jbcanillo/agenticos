@@ -30,16 +30,14 @@ class PinShortcutPlugin: Plugin {
       invoke.reject("The agent's face is not an image.")
       return
     }
-    guard let defaults = AppGroup.defaults, let faces = AppGroup.faces else {
-      invoke.reject("The app group is missing from this build.")
-      return
-    }
-    do {
+    // Dev shares just the pin's id and name. The regular app keeps the full face in its App Group.
+    if WidgetStore.devGroup == nil {
+      guard let faces = AppGroup.faces else {
+        invoke.reject("The app group is missing from this build.")
+        return
+      }
       try FileManager.default.createDirectory(at: faces, withIntermediateDirectories: true)
       try face.write(to: faces.appendingPathComponent("\(args.id).png"), options: .atomic)
-    } catch {
-      invoke.reject("The agent's face could not be kept: \(error.localizedDescription)")
-      return
     }
     var pinned = PinnedAgent.all().filter { $0.id != args.id }
     pinned.insert(PinnedAgent(id: args.id, name: args.name), at: 0)
@@ -47,7 +45,7 @@ class PinShortcutPlugin: Plugin {
       if let url = dropped.faceURL { try? FileManager.default.removeItem(at: url) }
     }
     pinned = Array(pinned.prefix(maxPinned))
-    defaults.set(try JSONEncoder().encode(pinned), forKey: AppGroup.pinnedAgents)
+    try WidgetStore.write(.pinned, pinned)
     WidgetCenter.shared.reloadAllTimelines()
     DispatchQueue.main.async { Self.showQuickActions(pinned) }
     invoke.resolve(["pinned": false])
@@ -77,10 +75,17 @@ class PinShortcutPlugin: Plugin {
 ///
 /// The app delegate is Tauri's (tao's `AppDelegate`), which answers links but
 /// not quick actions, so the method is added to its class here - as the
-/// desktop shell adds `applicationDockMenu:` to its own. iOS calls it after
-/// launching, so it is in place for a cold start from the menu as well.
+/// desktop shell adds `applicationDockMenu:` to its own.
+///
+/// tao runs the app with scenes, though: its configuration names its own
+/// `TaoSceneDelegate`, and iOS hands a quick action chosen while the app runs
+/// to the window scene's delegate instead - so the same handler goes on that
+/// class too, once a scene has connected. A launch from the menu delivers the
+/// item with the scene's connection options, before either is in place, so
+/// that first choice only opens the app.
 enum QuickActions {
   private static var installed = false
+  private static var sceneAttempts = 0
 
   static func install() {
     guard !installed, let delegate = UIApplication.shared.delegate else { return }
@@ -94,6 +99,33 @@ enum QuickActions {
         }
     class_addMethod(
       type(of: delegate), selector, imp_implementationWithBlock(block), "v@:@@@?")
+    DispatchQueue.main.async { installOnScene() }
+  }
+
+  /// `windowScene(_:performActionFor:completionHandler:)` on the connected
+  /// scene's delegate class, unless tao answers it itself.
+  private static func installOnScene() {
+    guard
+      let delegate = UIApplication.shared.connectedScenes
+        .compactMap({ $0.delegate })
+        .first
+    else {
+      // No scene has connected yet: look again shortly, for a while.
+      sceneAttempts += 1
+      if sceneAttempts < 40 {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { installOnScene() }
+      }
+      return
+    }
+    let cls: AnyClass = type(of: delegate)
+    let selector = NSSelectorFromString("windowScene:performActionForShortcutItem:completionHandler:")
+    guard class_getInstanceMethod(cls, selector) == nil else { return }
+    let block:
+      @convention(block) (AnyObject, UIWindowScene, UIApplicationShortcutItem, @escaping (Bool) -> Void)
+        -> Void = { _, _, item, done in
+          done(open(item, in: UIApplication.shared))
+        }
+    class_addMethod(cls, selector, imp_implementationWithBlock(block), "v@:@@@?")
   }
 
   static func open(_ item: UIApplicationShortcutItem, in application: UIApplication) -> Bool {

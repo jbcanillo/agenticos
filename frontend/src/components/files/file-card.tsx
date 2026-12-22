@@ -4,8 +4,9 @@ import Image from "next/image";
 import { X } from "lucide-react";
 import { useTranslations } from "next-intl";
 
+import { CONTROL_FOCUS } from "@/components/ui/control-styles";
 import { FileIcon } from "./file-icon";
-import { DocPeek, Spinner, TextPeek } from "@/components/ui";
+import { IconButton, DocPeek, Spinner, TextPeek } from "@/components/ui";
 import { resolveFileKind, suffixOf } from "@/lib/file-kinds";
 import { cn, formatBytes } from "@/lib/utils";
 
@@ -73,6 +74,12 @@ interface FileCardProps {
    * collapsed four of those into this one.
    */
   compact?: boolean;
+  /**
+   * What is happening to it, said in place of the type and size on a chip: being
+   * read by a document parser, or not read at all. `detail` is the whole reason,
+   * on hover, when the line has to truncate it.
+   */
+  status?: { label: string; tone: "busy" | "failed"; detail?: string };
   onOpen?: () => void;
   onRemove?: () => void;
   /** Removing it, in the words of whichever surface holds it. */
@@ -91,7 +98,7 @@ const CARD =
  * so the row never overflows and the arrows never appear.
  */
 const CHIP =
-  "border-foreground/10 bg-card relative flex w-56 shrink-0 items-center gap-2.5 rounded-xl border px-2.5 py-2 shadow-none";
+  "border-foreground/10 bg-foreground/[0.02] relative flex w-56 shrink-0 items-center gap-2.5 rounded-xl border p-2 shadow-none";
 
 export function FileCard({
   name,
@@ -101,6 +108,7 @@ export function FileCard({
   imageUrl,
   typeLabel,
   compact = false,
+  status,
   onOpen,
   onRemove,
   removeLabel,
@@ -171,7 +179,7 @@ export function FileCard({
   if (compact) {
     const compactBody = (
       <>
-        <span className="bg-foreground/[0.04] relative flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg">
+        <span className="bg-foreground/[0.04] relative flex h-10 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg">
           {isImage && imageUrl != null ? (
             <Image src={imageUrl} alt={name} fill className="object-cover" unoptimized />
           ) : (
@@ -189,8 +197,22 @@ export function FileCard({
           <span title={name} className="truncate text-xs leading-tight font-medium">
             {name}
           </span>
-          {meta !== "" && (
-            <span className="text-muted-foreground truncate text-[11px]">{meta}</span>
+          {status ? (
+            <span
+              role="status"
+              title={status.detail ?? status.label}
+              className={cn(
+                "flex min-w-0 items-center gap-1 text-[11px]",
+                status.tone === "failed" ? "text-destructive" : "text-muted-foreground",
+              )}
+            >
+              {status.tone === "busy" && <Spinner className="h-3 w-3 shrink-0" />}
+              <span className="truncate">{status.label}</span>
+            </span>
+          ) : (
+            meta !== "" && (
+              <span className="text-muted-foreground truncate text-[11px]">{meta}</span>
+            )
           )}
         </span>
       </>
@@ -209,7 +231,10 @@ export function FileCard({
             type="button"
             onClick={onOpen}
             aria-label={t("openFile", { name })}
-            className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-left"
+            className={cn(
+              CONTROL_FOCUS,
+              "flex min-w-0 flex-1 items-center gap-2.5 rounded-lg text-left",
+            )}
           >
             {compactBody}
           </button>
@@ -220,27 +245,30 @@ export function FileCard({
         {onRemove !== undefined && (
           // Its own hit area rather than a 12px glyph in a corner: at chip height
           // the card is the size the icon used to sit in.
-          <button
+          <IconButton
             type="button"
             onClick={onRemove}
             aria-label={removeLabel ?? t("removeFile", { name })}
-            className="hover:bg-muted text-muted-foreground hover:text-foreground absolute top-1/2 right-1 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded"
+            className="text-muted-foreground absolute top-1/2 right-1 size-8 -translate-y-1/2"
           >
             <X className="h-3.5 w-3.5" />
-          </button>
+          </IconButton>
         )}
       </div>
     );
   }
 
   return (
-    <div className={cn(CARD, onRemove !== undefined && "pr-7", className)}>
+    <div className={cn(CARD, onRemove !== undefined && "pr-10", className)}>
       {onOpen !== undefined ? (
         <button
           type="button"
           onClick={onOpen}
           title={t("openFile", { name })}
-          className="hover:border-foreground/30 -m-2 flex flex-col gap-1.5 rounded-lg border border-transparent p-2 text-left transition-colors"
+          className={cn(
+            CONTROL_FOCUS,
+            "hover:border-foreground/30 -m-2 flex flex-col gap-1.5 rounded-lg border border-transparent p-2 text-left transition-colors",
+          )}
         >
           {body}
         </button>
@@ -251,14 +279,14 @@ export function FileCard({
       {onRemove !== undefined && (
         // Always rendered, never on hover: a hover-only control is unreachable on a
         // touch screen and invisible to anybody who does not think to try.
-        <button
+        <IconButton
           type="button"
           onClick={onRemove}
           aria-label={removeLabel ?? t("removeFile", { name })}
-          className="hover:bg-muted text-muted-foreground hover:text-foreground absolute top-1.5 right-1.5 rounded p-0.5"
+          className="text-muted-foreground absolute top-1 right-1 size-8"
         >
           <X className="h-3 w-3" />
-        </button>
+        </IconButton>
       )}
     </div>
   );
@@ -271,13 +299,17 @@ export function FileCard({
  * finished card, so uploading a second file made the first one appear to move.
  */
 export function PendingFileCard({
+  percent,
   name,
   size,
   compact = false,
+  imageUrl,
 }: {
   name: string;
   size: number;
   compact?: boolean;
+  imageUrl?: string;
+  percent?: number;
 }) {
   const t = useTranslations("files");
 
@@ -286,8 +318,13 @@ export function PendingFileCard({
   if (compact) {
     return (
       <div className={CHIP}>
-        <span className="bg-foreground/[0.04] flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
-          <Spinner className="text-muted-foreground h-3.5 w-3.5" />
+        <span className="bg-foreground/[0.04] relative flex h-10 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg">
+          {imageUrl && (
+            <Image src={imageUrl} alt={name} fill className="object-cover opacity-50" unoptimized />
+          )}
+          <span className="bg-card/90 relative flex size-6 items-center justify-center rounded-full">
+            <Spinner className="text-muted-foreground h-3.5 w-3.5" />
+          </span>
         </span>
         <span className="flex min-w-0 flex-col">
           <span title={name} className="truncate text-xs leading-tight font-medium">
@@ -295,6 +332,7 @@ export function PendingFileCard({
           </span>
           <span className="text-muted-foreground truncate text-[11px]">
             {t("uploading", { size: formatBytes(size) })}
+            {percent !== undefined && <span className="ml-1 tabular-nums">{percent}%</span>}
           </span>
         </span>
       </div>

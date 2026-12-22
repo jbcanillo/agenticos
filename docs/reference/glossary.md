@@ -30,7 +30,7 @@ rename.
 | Knowledge base | Documents an agent searches and cites | `collection` |
 | Knowledge gap | A topic of questions a knowledge base could not answer, grouped by meaning; Improve counts them as **Missing from the knowledge base** | `knowledge_gap_topic` |
 | App | A page an agent publishes, such as a report or a small dashboard | `artifact` |
-| Architect | The assistant in the corner of every page, which can build agents with you | `platform-assistant` |
+| Architect | The optional assistant in the corner of every page, off by default, which can build agents with you | `platform-assistant` |
 | System agent | An agent the platform runs itself, such as a judge, the gap drafter or the gap classifier; listed apart under **System agents** | `kind` other than `agent` |
 | Authoring assistant | Suggests changes to an agent, a skill or a context file from rated-down answers; a person decides each | `authoring` |
 | Suggestion | One proposed change to a draft, accepted, edited or dismissed on its own | `spec_proposal_hunk` |
@@ -43,7 +43,7 @@ rename.
 | In the console | What it is | In the API and spec |
 |---|---|---|
 | Chat | The web conversation with an agent | `conversation` |
-| Channel | Slack, Telegram, Mattermost, Discord or Matrix, where people reach an agent | `channel_bot` |
+| Channel | Slack, Telegram, Mattermost, Teams, Discord, Matrix or WhatsApp, where people reach an agent | `channel_bot` |
 | Routine | An agent running on its own, on a schedule or an event | `trigger` |
 | Eval suite | A dataset an agent is held to, run on a schedule, on publish or promotion, or after a change | `eval_suite` |
 | Run | One time an agent answered, with its cost and steps | `agent_run` |
@@ -61,9 +61,13 @@ rename.
 | In the console | What it is | In the API and spec |
 |---|---|---|
 | Organization | The company or team everything belongs to | `organization` |
+| Deployment admin | An account that administers the deployment and has all organization permissions wherever it holds membership | `users.is_app_admin` |
+| Organization admin | A member with the Admin role in a particular organization | `organization_members.role = admin` |
 | Group | A department or team that agents, skills and knowledge are shared with | `group` |
 | Lead | A group member who manages who else is in it | `is_lead` |
 | Approval | A tool call waiting for a person to allow it | `approval` |
+| Routine access | What a routine may reach and, per tool, Run freely, Ask first or Off | `GET`/`PUT /agents/{id}/triggers/{trigger_id}/access` |
+| Trust the agent | A schedule that follows its agent's sources without a new review | `mode: trust_agent`, `routines_may_trust_agent` |
 | Budget | A spending limit that stops runs when it is reached | `budget` |
 | Guardrails | Checks that redact or block what flows through a run | `guardrails` |
 | Vault | Where keys and tokens are stored, sealed and never shown again | `secret` |
@@ -87,6 +91,8 @@ rename.
 | Noise | Answers graded differently when asked again with nothing changed; a result it could explain is within noise, and **Ask each question twice** measures it | `measurement_noise`, `purpose: stability` |
 | Review | Scores waiting for a person to confirm or overrule them | `review_state` |
 | Case generator | The system agent that drafts cases from an agent, its knowledge, real chats and red teaming | `kind: generator` |
+| Key extractor | The system agent that lists the facts of a case's reference answer for its keys check | `kind: extractor` |
+| Source coverage | The system agent that says which of a dataset's keys none of an agent's sources holds | `kind: coverage` |
 | Proposed case | A drafted case waiting under **Generated** until a person accepts or dismisses it | `case_proposal` |
 | Red teaming | Cases checking that an agent refuses what it must | `red-team` tag |
 
@@ -122,6 +128,26 @@ in [Capabilities](capabilities.md).
 | Ask the user | `ask_user` |
 | Drafts | `drafts` |
 | Web browser | `browser_use` |
+| Word | `word` |
+| IMAP mail | `imap_mail` |
+| Odoo Contacts | `odoo_contacts` |
+| Odoo CRM | `odoo_crm` |
+| Odoo Sales | `odoo_sales` |
+| Odoo Invoicing | `odoo_accounting` |
+| Odoo Inventory | `odoo_inventory` |
+| Odoo Projects | `odoo_projects` |
+| Slack | `slack` |
+| Teams | `teams` |
+| Excel | `excel` |
+| OneDrive / SharePoint | `microsoft_files` |
+| Outlook Calendar | `outlook_calendar` |
+| Outlook mail | `outlook_mail` |
+| Google Slides | `google_slides` |
+| Google Sheets | `google_sheets` |
+| Google Docs | `google_docs` |
+| Google Drive | `google_drive` |
+| Google Calendar | `google_calendar` |
+| Gmail | `gmail` |
 | Chat channel lookup | `channel_tools` |
 | Connected chat apps | `channel_actions` |
 | Telephone calls | `phone_calls` |
@@ -129,6 +155,7 @@ in [Capabilities](capabilities.md).
 | Date and time | `clock` |
 | Calculations | `code_execution` |
 | Coding agent | `coding_agent` |
+| External ACP agent | `external_acp` |
 | Long conversations | `compaction` |
 | Computer use | `computer_use` |
 | Context | `context` |
@@ -151,6 +178,9 @@ in [Capabilities](capabilities.md).
 | Text to speech | `text_to_speech` |
 | Thinking | `thinking` |
 | Tool output limits | `tool_output_limits` |
+| Run limits | `run_limits` |
+| Require verification | `require_verification` |
+| Completion check | `completion_check` |
 | Tool search | `tool_search` |
 | Video generation | `video_generation` |
 | Visuals | `visuals` |

@@ -1,5 +1,6 @@
 import { test, expect } from "./fixtures";
 import { AUTH_STATE, SEEDED_CONTEXT_NAME, nowMatching, submitDialog } from "./helpers";
+import { expectTouchTarget } from "./touch-hit";
 import type { Page } from "@playwright/test";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
@@ -56,6 +57,7 @@ test("phone project creation preserves refusal and leads to stored instructions 
     await page.getByRole("button", { name: "New project", exact: true }).first().click();
     const form = page.getByRole("dialog");
     await form.getByLabel("Name", { exact: true }).fill(name);
+    await form.getByRole("button", { name: "Instructions and defaults", exact: true }).click();
     await form.getByLabel("Description", { exact: true }).fill("Review customer policy questions.");
     await form.getByLabel("Instructions", { exact: true }).fill("Always include the next action.");
     await form.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -109,7 +111,7 @@ test("phone project creation preserves refusal and leads to stored instructions 
     expect((await uploaded).ok()).toBe(true);
     await page.reload();
     await expect(page.getByRole("main").getByText("brief.md", { exact: true })).toBeVisible();
-    await page.getByRole("tab", { name: "Instructions", exact: true }).click();
+    await page.getByRole("tab", { name: "Settings", exact: true }).click();
     await expect(page.getByRole("textbox", { name: "Instructions", exact: true })).toHaveValue(
       "Always include the next action.",
     );
@@ -127,7 +129,10 @@ test("phone context creation preserves its source, then saves and reopens an edi
   let release: (() => void) | undefined;
   try {
     await page.goto("/context");
-    await page.getByRole("button", { name: "New context file", exact: true }).first().click();
+    await page
+      .getByRole("button", { name: "New context file", exact: true })
+      .filter({ visible: true })
+      .tap();
     const form = page.getByRole("dialog");
     await form.getByLabel("Name", { exact: true }).fill(name);
     const details = form.getByRole("button", { name: "Details · Everyone", exact: true });
@@ -162,12 +167,16 @@ test("phone context creation preserves its source, then saves and reopens an edi
     });
     const file = await nowMatching(page.request, "/api/context", (row) => row.name === name, name);
     id = String(file.id);
-    await page.reload();
-    await page
-      .getByRole("button", { name: new RegExp(name) })
-      .first()
-      .click();
-    const editor = page.getByRole("dialog", { name, exact: true });
+    const editor = page.getByRole("main");
+    const entry = editor.getByRole("button", { name, exact: true });
+    const reopen = async () => {
+      await page.reload();
+      await expectTouchTarget(entry);
+      await entry.tap();
+      await expect(page).toHaveURL((url) => url.searchParams.get("file") === id);
+      await expect(editor.getByRole("heading", { name, exact: true })).toBeVisible();
+    };
+    await reopen();
     const body = editor.getByRole("textbox", { name: `${name}.md source`, exact: true });
     await expect(body).toHaveValue("Returns are accepted within 30 days.");
     await body.fill("Returns are accepted within 30 days. Include the next action.");
@@ -178,14 +187,16 @@ test("phone context creation preserves its source, then saves and reopens an edi
     );
     await guard.getByRole("button", { name: "Save", exact: true }).click();
     expect((await saved).ok()).toBe(true);
-    await expect(editor).toBeHidden();
-    await page.reload();
-    await page
-      .getByRole("button", { name: new RegExp(name) })
-      .first()
-      .click();
+    await expect(page).toHaveURL(/\/context$/);
+    await expect(entry).toBeVisible();
+    await reopen();
     await expect(body).toHaveValue("Returns are accepted within 30 days. Include the next action.");
-    await editor.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page
+      .getByRole("banner")
+      .getByRole("button", { name: "Context files", exact: true })
+      .tap();
+    await expect(page).toHaveURL(/\/context$/);
+    await expect(entry).toBeVisible();
   } finally {
     release?.();
     if (id) expect((await page.request.delete(`/api/context/${id}`)).ok()).toBe(true);
@@ -201,7 +212,15 @@ test("phone dataset creation reaches settings, versioned cases and a real CSV do
   const releases: (() => void)[] = [];
   try {
     await page.goto("/datasets");
-    await page.getByRole("button", { name: "New dataset", exact: true }).first().click();
+    // The empty state replaces the floating action once the list arrives.
+    const list = page.locator('[data-tour="datasets-list"]');
+    await expect(list).toBeVisible();
+    await expect(list.getByRole("status")).toHaveCount(0);
+    const create = page
+      .getByRole("button", { name: "New dataset", exact: true })
+      .filter({ visible: true });
+    await expectTouchTarget(create);
+    await create.tap();
     let form = page.getByRole("dialog");
     await form.getByRole("textbox", { name: /^Name/ }).fill(name);
     await form.getByRole("button", { name: "Cancel", exact: true }).click();

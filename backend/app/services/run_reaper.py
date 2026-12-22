@@ -21,7 +21,9 @@ from uuid import UUID
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.failures import REAPED_ERROR
 from app.core.config import settings
+from app.db.models.eval_run import EvalRun
 from app.repositories import agent_run_repo, authoring_repo, eval_run_repo
 from app.services.change_feed import ChangeEvent, run_event
 from app.services.notifications import NotificationService
@@ -29,13 +31,6 @@ from app.services.routine_health import RoutineHealthService
 from app.worker.jobs import RUN_EVAL, SettleLater
 
 logger = logging.getLogger(__name__)
-
-# Stored on `agent_runs.error` and rendered in run history, so it is a
-# controlled sentence about the run, never anything a process wrote on the way
-# down (the log carries nothing extra either - the process that knew more died).
-_REAPED_ERROR = (
-    "The process running this run died before recording an outcome; ended by the stale-run sweep."
-)
 
 _LOCK_NOT_AVAILABLE = "55P03"
 
@@ -99,7 +94,7 @@ class RunReaperService:
             self.db,
             older_than=now - timedelta(seconds=seconds),
             ended_at=now,
-            error=_REAPED_ERROR,
+            error=REAPED_ERROR,
         )
         for run in reaped:
             await RoutineHealthService(self.db).run_result(run)
@@ -135,7 +130,7 @@ class RunReaperService:
         )
         attempts = await eval_run_repo.close_orphaned_attempts(self.db, ended_before=idle_since)
         for run in runs:
-            await NotificationService(self.db).eval_run_finished(run)
+            await self._closed_eval(run)
         return len(runs) + attempts
 
     async def settle_lost_eval(self, eval_run_id: UUID, *, organization_id: UUID, why: str) -> None:
@@ -162,8 +157,16 @@ class RunReaperService:
         if closed:
             run = await eval_run_repo.get(self.db, eval_run_id, organization_id=organization_id)
             if run is not None:
-                await NotificationService(self.db).eval_run_finished(run)
+                await self._closed_eval(run)
             logger.warning("eval_run_job_lost", extra={"eval_run_id": str(eval_run_id), "why": why})
+
+    async def _closed_eval(self, run: EvalRun) -> None:
+        """Tell whoever started an eval run that it ended, and move on the skill check it
+        was a stage of: its worker, which would have, did not close it."""
+        from app.services.skill_check import SkillCheckService
+
+        await NotificationService(self.db).eval_run_finished(run)
+        await SkillCheckService(self.db).after_run(run.organization_id, run.id)
 
     async def settle_lost_authoring(
         self, request_id: UUID, *, organization_id: UUID, why: str
@@ -180,6 +183,7 @@ class RunReaperService:
                 request_id,
                 organization_id=organization_id,
                 error=_AUTHORING_WITHDRAWN if why == _WITHDRAWN else _AUTHORING_JOB_ENDED,
+                error_code="withdrawn" if why == _WITHDRAWN else "stalled",
                 now=datetime.now(UTC),
             )
         except DBAPIError as refused:

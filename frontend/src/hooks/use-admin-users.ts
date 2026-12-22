@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { useReauthenticate } from "@/hooks/use-auth";
@@ -66,9 +66,11 @@ export function useAdminUsers() {
   );
 
   const updateUser = useCallback(
-    async (userId: string, patch: Partial<AdminUser>) => {
+    async (userId: string, patch: Pick<AdminUser, "is_active">) => {
       try {
-        const updated = await apiClient.patch<AdminUser>(`/admin/users/${userId}`, patch);
+        const updated = await apiClient.patch<AdminUser>(`/admin/users/${userId}`, {
+          is_active: patch.is_active,
+        });
         setUsers((prev) => prev.map((u) => (u.id === userId ? updated : u)));
         toast.success(t("userUpdated"));
       } catch {
@@ -92,6 +94,28 @@ export function useAdminUsers() {
         // the generic toast.
         toast.error(
           error instanceof ApiError ? getErrorMessage(error, tError) : t("failedDeleteUser"),
+        );
+      }
+    },
+    [t, tError],
+  );
+
+  /**
+   * Mark an account's address confirmed, or no longer confirmed. Unconfirming
+   * makes the person's next sign-in link the first confirmation again.
+   */
+  const setEmailConfirmation = useCallback(
+    async (userId: string, confirmed: boolean) => {
+      try {
+        await apiClient.put(`/admin/users/${userId}/email-confirmation`, { confirmed });
+        const at = confirmed ? new Date().toISOString() : null;
+        setUsers((prev) =>
+          prev.map((u) => (u.id === userId ? { ...u, email_verified_at: at } : u)),
+        );
+        toast.success(t(confirmed ? "emailMarkedConfirmed" : "emailMarkedUnconfirmed"));
+      } catch (error) {
+        toast.error(
+          error instanceof ApiError ? getErrorMessage(error, tError) : t("failedUpdateUser"),
         );
       }
     },
@@ -137,6 +161,7 @@ export function useAdminUsers() {
     fetchUsers,
     updateUser,
     deleteUser,
+    setEmailConfirmation,
     impersonateUser,
   };
 }

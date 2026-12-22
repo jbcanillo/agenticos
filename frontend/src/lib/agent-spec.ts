@@ -66,6 +66,14 @@ export const TEXT_TO_SPEECH_ID = "text_to_speech";
 export const VIDEO_GENERATION_ID = "video_generation";
 export const CODING_AGENT_ID = "coding_agent";
 
+function initialCapabilityConfig(capabilityId: string): CapabilityBindingSpec["config"] {
+  if (capabilityId === "computer_use")
+    return { desktop: "sandbox", session_lifetime: "conversation", session_idle_seconds: 900 };
+  if (capabilityId === "browser_use")
+    return { session_lifetime: "conversation", session_idle_seconds: 900 };
+  return {};
+}
+
 /**
  * The binding a capability would get if somebody switched it on.
  *
@@ -79,8 +87,11 @@ export const CODING_AGENT_ID = "coding_agent";
 export function unboundBinding(capabilityId: string): CapabilityBindingSpec {
   return {
     id: capabilityId,
-    config: capabilityId === "computer_use" ? { desktop: "sandbox" } : {},
-    approval: "required",
+    config: initialCapabilityConfig(capabilityId),
+    approval:
+      capabilityId === KNOWLEDGE_ID || capabilityId === "conversation_search"
+        ? "never"
+        : "required",
     tool_approval: {},
     tool_overrides: {},
     secret_id: null,
@@ -149,23 +160,58 @@ export function withCapability(
   capabilityId: string,
   on: boolean,
 ): CapabilityBindingSpec[] {
-  if (!on) return bindings.filter((binding) => binding.id !== capabilityId);
+  if (!on)
+    return withoutSharedCapability(
+      bindings.filter((binding) => binding.id !== capabilityId),
+      capabilityId,
+    );
   if (bindings.some((binding) => binding.id === capabilityId)) return bindings;
-  return [
-    ...bindings,
-    {
-      id: capabilityId,
-      config: capabilityId === "computer_use" ? { desktop: "sandbox" } : {},
-      approval: "required",
-      tool_approval: {},
-      tool_overrides: {},
-      // Nothing chosen yet, which is what the settings say out loud for a
-      // capability that needs one: it is the state publishing refuses, and it
-      // is reached by switching the capability on.
-      secret_id: null,
-      enabled: true,
-    },
-  ];
+  return [...bindings, { ...unboundBinding(capabilityId), enabled: true }];
+}
+
+/** Replace a capability's settings without moving or adding a binding. */
+export function withCapabilitySettings(
+  bindings: readonly CapabilityBindingSpec[],
+  updated: CapabilityBindingSpec,
+  published: readonly CapabilityBindingSpec[] | undefined,
+): CapabilityBindingSpec[] {
+  const publishedToolSearch =
+    updated.id === "tool_search" && updated.config.strategy === "auto"
+      ? published?.find((binding) => binding.id === updated.id)
+      : undefined;
+  const inheritsAuto =
+    publishedToolSearch !== undefined && !Object.hasOwn(publishedToolSearch.config, "strategy");
+
+  const changed = bindings.map((binding) => {
+    if (binding.id !== updated.id) return binding;
+    if (!inheritsAuto || binding.config.strategy === "auto") return updated;
+
+    // Returning to Auto restores the published omission, not an explicit override.
+    // Keep this specific to Tool search: other capability defaults can depend on
+    // sibling fields and mean something different when explicitly set.
+    const { strategy: _implicit, ...config } = updated.config;
+    return { ...updated, config };
+  });
+  return updated.enabled ? changed : withoutSharedCapability(changed, updated.id);
+}
+
+/** Removing a binding also withdraws that explicit delegation grant, in the same edit. */
+function withoutSharedCapability(
+  bindings: CapabilityBindingSpec[],
+  capabilityId: string,
+): CapabilityBindingSpec[] {
+  return bindings.map((binding) => {
+    const shared = binding.config.share_with_delegates;
+    if (binding.id !== SUBAGENTS_ID || !Array.isArray(shared) || !shared.includes(capabilityId))
+      return binding;
+    return {
+      ...binding,
+      config: {
+        ...binding.config,
+        share_with_delegates: shared.filter((id: unknown) => id !== capabilityId),
+      },
+    };
+  });
 }
 
 /** Enable MCP deferral while preserving existing Tool search settings and exclusions. */
@@ -267,6 +313,7 @@ export const SUBAGENTS_ID = "subagents";
 /** What the delegation capability does when nothing has said otherwise. */
 export const DEFAULT_SUBAGENTS_CONFIG: SubagentsConfig = {
   inline: [],
+  allow_any_agent: false,
   mode: "sync",
   allow_dynamic: false,
   max_depth: 1,
@@ -291,6 +338,17 @@ export function readSubagentsConfig(binding: CapabilityBindingSpec | undefined):
   // reads every one of them. Filled here, once, rather than guarded at each read.
   return {
     ...config,
+    // Draft configs are saved before publish-time schema validation. Display only
+    // IDs here; the panel offers explicit repair without rewriting stored JSON.
+    share_with_delegates: Array.isArray(config.share_with_delegates)
+      ? [
+          ...new Set(
+            config.share_with_delegates.filter(
+              (id: unknown): id is string => typeof id === "string",
+            ),
+          ),
+        ]
+      : [],
     inline: config.inline.map((specialist) => ({ ...newSpecialist(), ...specialist })),
   };
 }
@@ -478,7 +536,7 @@ export function withResource(spec: AgentSpec, resource: AgentResourceRef): Agent
       account: "organization",
       connection_id: resource.id,
       allowed_tools: null,
-      approval: "none",
+      approval: "writes",
     };
     return { ...spec, mcp_servers: [...spec.mcp_servers, bound] };
   }

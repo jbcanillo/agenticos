@@ -1,7 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import * as layout from "@/hooks/use-phone-layout";
 import { ConnectionsTable } from "./connections-table";
 import type { SandboxConnectionRecord } from "@/lib/sandbox-connections-api";
 
@@ -28,6 +29,34 @@ function mount(rows: SandboxConnectionRecord[]) {
 }
 
 describe("ConnectionsTable", () => {
+  it("lets a phone reader inspect a host without exposing its credentials or edit actions", async ({
+    onTestFinished,
+  }) => {
+    const phone = vi.spyOn(layout, "usePhoneLayout").mockReturnValue(true);
+    onTestFinished(() => phone.mockRestore());
+    const host = connection();
+    const inspect = vi.fn();
+    render(
+      <ConnectionsTable
+        connections={[host, connection({ id: "c-2", name: "Spare", is_active: false })]}
+        canManage={false}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+        onInspect={inspect}
+      />,
+    );
+    const row = screen.getByRole("button", { name: "Local Docker" });
+    expect(row).toHaveAccessibleDescription(/Container service/);
+    expect(screen.getByRole("button", { name: "Spare" })).toHaveAccessibleDescription(/Off/);
+    await userEvent.click(row);
+    const details = within(screen.getByRole("dialog", { name: /Local Docker/ }));
+    expect(details.getByText("In the vault")).toBeVisible();
+    expect(details.queryByText("s-1")).toBeNull();
+    expect(details.queryByRole("button", { name: /Edit|Delete/ })).toBeNull();
+    await userEvent.click(details.getByRole("button", { name: "What Local Docker allows" }));
+    expect(inspect).toHaveBeenCalledWith(host);
+  });
+
   it("keeps the real column headers while the rows are loading", () => {
     render(
       <ConnectionsTable
@@ -137,6 +166,13 @@ it("identifies E2B as a cloud connection without showing a fake address", () => 
   expect(screen.getByText("their API")).toBeVisible();
 });
 
+it("identifies boxd as a cloud connection without showing a fake address", () => {
+  mount([connection({ kind: "boxd", base_url: null, default_runtime: "data-tools" })]);
+  expect(screen.getByText("boxd cloud")).toBeVisible();
+  expect(screen.getByText("their API")).toBeVisible();
+  expect(screen.getByText("data-tools")).toBeVisible();
+});
+
 it("names an OpenSandbox server and shows its configured address", () => {
   mount([
     connection({
@@ -147,4 +183,19 @@ it("names an OpenSandbox server and shows its configured address", () => {
   ]);
   expect(screen.getByText("OpenSandbox")).toBeInTheDocument();
   expect(screen.getByText("https://sandbox.example")).toBeInTheDocument();
+});
+
+it("pages all held connections and preserves row actions on later pages", async () => {
+  const user = userEvent.setup();
+  const handlers = mount(
+    Array.from({ length: 51 }, (_, index) =>
+      connection({ id: `host-${index}`, name: `Host ${String(index).padStart(2, "0")}` }),
+    ),
+  );
+  expect(screen.getByText("1 / 2")).toBeInTheDocument();
+  expect(screen.queryByText("Host 50")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Next page" }));
+  expect(screen.getByText("Host 50")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: /Edit/ }));
+  expect(handlers.onEdit).toHaveBeenCalledWith(expect.objectContaining({ id: "host-50" }));
 });

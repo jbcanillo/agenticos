@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createTranslator } from "next-intl";
 import { parse, TYPE, type MessageFormatElement } from "@formatjs/icu-messageformat-parser";
 
 import { CHAT_NOTIFICATION_CHANNELS } from "../src/lib/notification-preferences-api";
@@ -7,6 +8,13 @@ import de from "./de.json";
 import en from "./en.json";
 import pl from "./pl.json";
 import tr from "./tr.json";
+import fr from "./fr.json";
+import nl from "./nl.json";
+import pt from "./pt.json";
+import uk from "./uk.json";
+import vi from "./vi.json";
+import zhHans from "./zh-hans.json";
+import zhHant from "./zh-hant.json";
 
 /**
  * That the catalog holds copy, and only copy.
@@ -157,6 +165,13 @@ describe.each([
   ["pl.json", pl],
   ["de.json", de],
   ["tr.json", tr],
+  ["fr.json", fr],
+  ["nl.json", nl],
+  ["pt.json", pt],
+  ["uk.json", uk],
+  ["vi.json", vi],
+  ["zh-hans.json", zhHans],
+  ["zh-hant.json", zhHant],
 ])("%s", (_name, catalog) => {
   const all = entries(catalog);
 
@@ -338,6 +353,132 @@ function icuContract(message: string): IcuContract {
   };
 }
 
+it("French covers the visual workspace, preview tool and onboarding messages", () => {
+  const translated = new Map(entries(fr));
+  const prefixes = [
+    "chat.workspace.",
+    "chat.visuals.",
+    "capabilityConfig.visuals.",
+    "onboarding.steps.chat-workspace-tabs.",
+    "onboarding.steps.chat-visual-workspace.",
+  ];
+  const missing = entries(en)
+    .map(([key]) => key)
+    .filter(
+      (key) =>
+        prefixes.some((prefix) => key.startsWith(prefix)) ||
+        key === "chat.tools.previewVisual" ||
+        key === "chat.tools.previewingVisual",
+    )
+    .filter((key) => !translated.has(key));
+  expect(missing).toEqual([]);
+});
+
+it("French preserves the arguments, rich-text links and selector values supplied by callers", () => {
+  const translated = new Map(entries(fr));
+  const mismatches = entries(en).flatMap(([key, message]) => {
+    const value = translated.get(key);
+    if (value === undefined) return [];
+    return JSON.stringify(icuContract(message)) === JSON.stringify(icuContract(value)) ? [] : [key];
+  });
+  expect(mismatches).toEqual([]);
+});
+
+it.each([
+  ["Dutch", nl],
+  ["Portuguese", pt],
+  ["Ukrainian", uk],
+])(
+  "%s preserves the arguments, rich-text links and selector values supplied by callers",
+  (_language, catalog) => {
+    const translated = new Map(entries(catalog));
+    const mismatches = entries(en).flatMap(([key, message]) => {
+      const value = translated.get(key);
+      if (value === undefined) return [];
+      return JSON.stringify(icuContract(message)) === JSON.stringify(icuContract(value))
+        ? []
+        : [key];
+    });
+    expect(mismatches).toEqual([]);
+  },
+);
+
+describe.each([
+  ["Dutch", nl],
+  ["Portuguese", pt],
+])("%s catalog completeness", (_language, catalog) => {
+  it("covers every current console message without obsolete keys", () => {
+    const expected = entries(en)
+      .map(([key]) => key)
+      .filter((key) => !key.startsWith("legal.pl."))
+      .sort();
+    expect(
+      entries(catalog)
+        .map(([key]) => key)
+        .sort(),
+    ).toEqual(expected);
+  });
+});
+
+it("covers the Ukrainian console and consent controls", () => {
+  const sourceKeys = new Set(entries(en).map(([key]) => key));
+  const translatedKeys = new Set(entries(uk).map(([key]) => key));
+  expect([...translatedKeys].filter((key) => !sourceKeys.has(key))).toEqual([]);
+  expect(
+    [...sourceKeys].filter((key) => !key.startsWith("legal.") && !translatedKeys.has(key)),
+  ).toEqual([]);
+
+  const t = createTranslator({ locale: "uk", messages: uk.legal });
+  expect(t("acceptAll")).toBe("Прийняти всі");
+  expect(t("rejectOptional")).toBe("Відхилити необов’язкові");
+  expect(t("savePreferences")).toBe("Зберегти налаштування");
+});
+
+it("keeps technical identifiers and all choices in the Ukrainian onboarding example", () => {
+  expect(uk.eventSources.auth.hmac).toContain("SHA-256");
+  expect(uk.start.examples.compare.prompt.match(/€\d+/g)).toEqual(
+    en.start.examples.compare.prompt.match(/€\d+/g),
+  );
+});
+
+it("formats Ukrainian plural branches with the actual count", () => {
+  const t = createTranslator({ locale: "uk", messages: { inboxCount: uk.nav.inboxCount } });
+
+  expect(t("inboxCount", { count: 1 })).toBe("1 очікує");
+  expect(t("inboxCount", { count: 21 })).toBe("21 очікує");
+  expect(t("inboxCount", { count: 22 })).toBe("22 очікують");
+  expect(t("inboxCount", { count: 25 })).toBe("25 очікують");
+  expect(t("inboxCount", { count: 1.5 })).toBe("1,5 очікує");
+});
+
+describe.each([
+  ["French", fr],
+  ["Turkish", tr],
+])("%s catalog for Improve, the assistant and evals", (_language, catalog) => {
+  it("covers every message of those screens without obsolete keys", () => {
+    const screens = ["improvement.", "skillImprovement.", "authoring.", "evals."];
+    const ofScreens = (messages: unknown) =>
+      entries(messages)
+        .map(([key]) => key)
+        .filter((key) => screens.some((prefix) => key.startsWith(prefix)))
+        .sort();
+    expect(ofScreens(catalog)).toEqual(ofScreens(en));
+  });
+  it("preserves the current screen arguments and selector branches", () => {
+    const translated = new Map(entries(catalog));
+    const prefixes = ["improvement.", "skillImprovement.", "authoring.", "evals."];
+    const mismatches = entries(en).flatMap(([key, message]) => {
+      if (!prefixes.some((prefix) => key.startsWith(prefix))) return [];
+      const value = translated.get(key);
+      return value !== undefined &&
+        JSON.stringify(icuContract(message)) === JSON.stringify(icuContract(value))
+        ? []
+        : [key];
+    });
+    expect(mismatches).toEqual([]);
+  });
+});
+
 describe("Turkish ICU contracts", () => {
   it("preserves the arguments, rich-text links and selector values supplied by callers", () => {
     const translated = new Map(entries(tr));
@@ -376,4 +517,235 @@ it.each([en, pl, de])("names every selectable private notification platform", (c
   for (const channel of CHAT_NOTIFICATION_CHANNELS) {
     expect(messages.get(`notificationRoutes.${channel}`), channel).toBeTruthy();
   }
+});
+
+it.each([en, pl, de, tr])(
+  "translates the new composer and builder summaries without fallback",
+  (catalog) => {
+    const messages = new Map(entries(catalog));
+    for (const key of [
+      "chat.homeInbox.position",
+      "agents.buildSummary.variables",
+      "agents.buildSummary.voice",
+      "agents.buildSummary.starters",
+    ]) {
+      expect(messages.get(key), key).toBeTruthy();
+    }
+  },
+);
+
+describe.each([
+  ["en", en],
+  ["pl", pl],
+  ["de", de],
+  ["fr", fr],
+  ["nl", nl],
+  ["pt", pt],
+  ["tr", tr],
+])("%s protected-source copy", (_locale, catalog) => {
+  it("provides localized masked labels for both case lists and answer review", () => {
+    const messages = new Map(entries(catalog));
+    for (const key of ["datasets.maskedConversation", "datasets.scoring.maskedConversation"]) {
+      expect(messages.get(key), key).toBeTruthy();
+    }
+  });
+});
+
+describe.each([
+  ["en", en],
+  ["pl", pl],
+  ["de", de],
+  ["tr", tr],
+])("%s native Odoo node descriptions", (_locale, catalog) => {
+  it("renders payload field names as literal copy without ICU arguments", () => {
+    const descriptions = Object.entries(catalog.workflowNodes.node)
+      .filter(([key]) => key.startsWith("integration_odoo_"))
+      .map(([, entry]) => entry.description);
+    expect(descriptions.length).toBeGreaterThan(0);
+    for (const description of descriptions) {
+      expect(icuContract(description).arguments).toEqual([]);
+    }
+  });
+});
+
+it("names Ukrainian breadcrumb navigation accessibly", () => {
+  const t = createTranslator({ locale: "uk", messages: uk });
+  expect(t("dashboard.breadcrumb")).toBe("Навігаційний шлях");
+  expect(t("layout.breadcrumb")).toBe("Навігаційний шлях");
+  expect(t("workflows.scopeBreadcrumbLabel")).toBe("Область робочого процесу");
+});
+
+it("describes Ukrainian agent edits without changing their meaning", () => {
+  const t = createTranslator({ locale: "uk", messages: uk.agents });
+  expect(t("editedWhen", { when: "30 листопада" })).toBe("Змінено 30 листопада");
+});
+
+it("keeps Ukrainian setup reminder copy meaningful at one and twenty-one days", () => {
+  const t = createTranslator({ locale: "uk", messages: uk.start.sidebarReminder });
+  expect(t("manualTitle")).toBe("Покрокове налаштування");
+  expect(t("snoozeDays", { days: 1 })).toBe("Нагадати через 1 день");
+  expect(t("snoozeDays", { days: 21 })).toBe("Нагадати через 21 день");
+  expect(t("snoozeDays", { days: 22 })).toBe("Нагадати через 22 дні");
+  expect(t("snoozeDays", { days: 25 })).toBe("Нагадати через 25 днів");
+});
+
+describe("Vietnamese catalogue", () => {
+  it("covers the current English catalogue without fallback or removed keys", () => {
+    expect(
+      entries(vi)
+        .map(([key]) => key)
+        .sort(),
+    ).toEqual(
+      entries(en)
+        .map(([key]) => key)
+        .sort(),
+    );
+  });
+
+  it("preserves every caller argument, rich-text tag and selector", () => {
+    const translated = new Map(entries(vi));
+    const mismatches = entries(en).flatMap(([key, message]) => {
+      const value = translated.get(key);
+      return value !== undefined &&
+        JSON.stringify(icuContract(message)) === JSON.stringify(icuContract(value))
+        ? []
+        : [key];
+    });
+    expect(mismatches).toEqual([]);
+  });
+
+  it("translates readable labels while keeping product names and identifiers", () => {
+    expect(vi.agents.signingSecret).toBe("Bí mật ký");
+    expect(vi.pages.runs.systemPrompt).toBe("Prompt hệ thống");
+    expect(vi.tables.cells.true).toBe("Đúng");
+    expect(vi.tables.cells.false).toBe("Sai");
+    expect(vi.desktop.blobby.lines.byte["1"]).toBe("Mã thoát 0.");
+    expect(vi.artifacts.embedSnippet).toContain("embed");
+    expect(vi.notifications.kind.routineBudgetPaused).toContain("budget");
+  });
+});
+
+describe.each([
+  ["Simplified", zhHans],
+  ["Traditional", zhHant],
+] as const)("%s Chinese catalogue", (_script, chinese) => {
+  it("covers the current English catalogue, except the legal documents, without removed keys", () => {
+    const sourceKeys = new Set(entries(en).map(([key]) => key));
+    const translatedKeys = new Set(entries(chinese).map(([key]) => key));
+    expect([...translatedKeys].filter((key) => !sourceKeys.has(key))).toEqual([]);
+    // The legal documents stay in English, as in Ukrainian: only the cookie banner is
+    // translated, because a contract translated without a lawyer is worse than none.
+    expect(
+      [...sourceKeys].filter((key) => !key.startsWith("legal.") && !translatedKeys.has(key)),
+    ).toEqual([]);
+    expect([...translatedKeys].filter((key) => key.startsWith("legal.")).sort()).toEqual(
+      entries(uk)
+        .map(([key]) => key)
+        .filter((key) => key.startsWith("legal."))
+        .sort(),
+    );
+  });
+
+  it("preserves every caller argument, rich-text tag, selector and exact count", () => {
+    const translated = new Map(entries(chinese));
+    const mismatches = entries(en).flatMap(([key, message]) => {
+      const value = translated.get(key);
+      if (value === undefined) return [];
+      return JSON.stringify(icuContract(message)) === JSON.stringify(icuContract(value))
+        ? []
+        : [key];
+    });
+    expect(mismatches).toEqual([]);
+  });
+
+  it("writes Chinese without the plural categories Chinese does not have", () => {
+    // CLDR gives Chinese the single category `other`; `=N` branches stay for exact counts.
+    const foreignCategories = (nodes: MessageFormatElement[]): string[] =>
+      nodes.flatMap((node) => {
+        if (node.type === TYPE.tag) return foreignCategories(node.children);
+        if (node.type !== TYPE.plural && node.type !== TYPE.select) return [];
+        const own =
+          node.type === TYPE.plural
+            ? Object.keys(node.options).filter((key) => !key.startsWith("=") && key !== "other")
+            : [];
+        return [...own, ...Object.values(node.options).flatMap((o) => foreignCategories(o.value))];
+      });
+    const offenders = entries(chinese)
+      .filter(([, value]) => foreignCategories(parse(value)).length > 0)
+      .map(([key]) => key);
+    expect(offenders).toEqual([]);
+  });
+
+  it("separates Latin words and numbers from Chinese in message text", () => {
+    const missingSpace = (nodes: MessageFormatElement[]): boolean =>
+      nodes.some((node) => {
+        if (node.type === TYPE.tag) return missingSpace(node.children);
+        if (node.type === TYPE.select || node.type === TYPE.plural) {
+          return Object.values(node.options).some((option) => missingSpace(option.value));
+        }
+        if (node.type !== TYPE.literal) return false;
+        return node.value
+          .split(/`[^`]*`/)
+          .some((text) => /[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff]/.test(text));
+      });
+    const offenders = entries(chinese)
+      .filter(([key]) => !key.startsWith("legal."))
+      .filter(([, value]) => missingSpace(parse(value)))
+      .map(([key]) => key);
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe("Simplified Chinese catalogue", () => {
+  it("translates readable labels while keeping the product's own nouns in English", () => {
+    expect(zhHans.agents.signingSecret).toBe("签名密钥");
+    expect(zhHans.pages.runs.systemPrompt).toBe("系统 prompt");
+    expect(zhHans.tables.cells.true).toBe("是");
+    expect(zhHans.tables.cells.false).toBe("否");
+    expect(zhHans.desktop.blobby.lines.byte["1"]).toBe("退出码 0。");
+    expect(zhHans.artifacts.embedSnippet).toBe("embed 代码");
+  });
+
+  it("formats counts with the actual number", () => {
+    const t = createTranslator({
+      locale: "zh-hans",
+      messages: { inboxCount: zhHans.nav.inboxCount },
+    });
+    expect(t("inboxCount", { count: 1 })).toBe("1 项待处理");
+    expect(t("inboxCount", { count: 12 })).toBe("12 项待处理");
+  });
+
+  it("holds the legal consent controls in Chinese", () => {
+    const t = createTranslator({ locale: "zh-hans", messages: zhHans.legal });
+    expect(t("acceptAll")).toBe("全部接受");
+    expect(t("savePreferences")).toBeTruthy();
+  });
+});
+
+describe("Traditional Chinese catalogue", () => {
+  it("uses Taiwan wording and traditional characters, not converted Simplified wording", () => {
+    expect(zhHant.agents.signingSecret).toBe("簽名金鑰");
+    expect(zhHant.pages.runs.systemPrompt).toBe("系統 prompt");
+    expect(zhHant.tables.cells.true).toBe("是");
+    expect(zhHant.tables.cells.false).toBe("否");
+    expect(zhHant.artifacts.embedSnippet).toBe("embed 程式碼");
+    expect(zhHant.nav.inboxCount).toContain("項待處理");
+    expect(createTranslator({ locale: "zh-hant", messages: zhHant.legal })("acceptAll")).toBe(
+      "全部接受",
+    );
+  });
+
+  it("holds no Simplified-only character or mainland term", () => {
+    // Characters that exist only in Simplified, and the mainland words OpenCC leaves behind.
+    const simplified =
+      /[这个为们来时间书门东车见长风马鸟鱼龙网页]|賬|許可權|默認|訪問|構建|計算機|控制檯|信息/;
+    const offenders = entries(zhHant)
+      .filter(([, value]) => simplified.test(value))
+      .map(([key]) => key);
+    expect(offenders).toEqual([]);
+  });
+
+  it("agrees with the Simplified catalogue on which messages exist", () => {
+    expect(entries(zhHant).map(([key]) => key)).toEqual(entries(zhHans).map(([key]) => key));
+  });
 });

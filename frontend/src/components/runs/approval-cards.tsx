@@ -1,15 +1,21 @@
 "use client";
 
+import { useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
-import { CheckCircle2, ExternalLink, XCircle } from "lucide-react";
+import { CheckCircle2, XCircle } from "lucide-react";
 
 import { AgentFace } from "@/components/dashboard/agent-face";
+import { OperatorPlanProposal } from "@/components/chat/operator-plan";
 import { ApprovalDelegate } from "@/components/runs/approval-delegate";
-import { AccountBadge, ApprovalDetails, useActionPhrase } from "@/components/runs/approval-request";
+import { AccountBadge, ApprovalDetails } from "@/components/runs/approval-request";
+import { useActionPhrase } from "@/hooks/use-approval-action";
+import { RejectionFeedback } from "@/components/runs/rejection-feedback";
 import { surfaceLabel } from "@/components/runs/surface-icon";
 import { Button, SwipeToDecide } from "@/components/ui";
+import { visibleHandle } from "@/lib/asked-in-chat";
 import { approvalSummary } from "@/lib/agent-step-captions";
 import { callSummary } from "@/lib/approval-view";
+import { OPERATOR_PLAN_TOOL, readOperatorPlan } from "@/lib/operator-plan";
 import { isTableTool } from "@/lib/table-tool-calls";
 import { cn, formatDateTime, timeAgo } from "@/lib/utils";
 import type { ToolApproval } from "@/types/runs";
@@ -28,7 +34,10 @@ function useCallLine(approval: ToolApproval, withArguments: boolean): string | n
   // only as the fallback of `TableCallReadout`, which names the table instead.
   const argumentLine =
     withArguments && !isTableTool(approval.tool_id) ? callSummary(approval.tool_args) : null;
-  return approvalSummary(approval.capability_tool_id, approval.context, tTools) ?? argumentLine;
+  return (
+    approvalSummary(approval.capability_tool_id, approval.context, tTools, approval.tool_id) ??
+    argumentLine
+  );
 }
 
 /**
@@ -43,6 +52,8 @@ function useAskedLine(approval: ToolApproval): string | null {
     return t(chat.bot_name ? "askedInChatThrough" : "askedInChat", {
       platform: surfaceLabel(chat.platform, t),
       name: chat.name,
+      hasHandle: visibleHandle(chat) ? "yes" : "no",
+      handle: visibleHandle(chat) ?? "",
       bot: chat.bot_name ?? "",
     });
   }
@@ -55,25 +66,34 @@ function useActor(approval: ToolApproval): string {
   return approval.subagent_name ?? approval.agent_name ?? t("anAgent");
 }
 
+function isChannelMessage(approval: ToolApproval): boolean {
+  return (approval.capability_tool_id ?? approval.tool_id) === "send_chat_message";
+}
+
 /**
  * One call waiting on a person: who wants to do what, for whom, with what -
  * and the two answers.
  *
  * A sentence leads rather than a tool id: "Architect wants to Save to memory"
  * is a request somebody can weigh; `write_memory` in a table cell is one they
- * stamp. The arguments are open, because approving without them is the same
- * stamp.
+ * stamp. Channel messages keep their arguments under Details.
  */
 export function PendingApproval({
   approval,
   deciding,
   onDecide,
   onOpenRun,
+  review = false,
+  className,
 }: {
+  className?: string;
   approval: ToolApproval;
   deciding: boolean;
-  onDecide: (approved: boolean) => void;
-  onOpenRun: () => void;
+  /** A direct link opens the arguments and requires a button press to decide. */
+  review?: boolean;
+  onDecide: (approved: boolean, note?: string) => void;
+  /** Absent where the reader may not open the run's page. */
+  onOpenRun?: () => void;
 }) {
   const t = useTranslations("pages.runs");
   const tTime = useTranslations("time");
@@ -81,7 +101,12 @@ export function PendingApproval({
   const actor = useActor(approval);
   const phrase = useActionPhrase();
   const ago = approval.created_at ? timeAgo(approval.created_at, tTime, locale) : null;
-  const summary = useCallLine(approval, true);
+  const channelMessage = isChannelMessage(approval);
+  const summary = useCallLine(approval, !channelMessage);
+  const plan =
+    approval.tool_id === OPERATOR_PLAN_TOOL
+      ? readOperatorPlan(approval.tool_args, approval.context?.covered ?? null)
+      : null;
   // Kept for a table write whose table this approver cannot read, so the card
   // still says what it targets; replaced by the named summary when it can.
   const tableLine =
@@ -89,7 +114,14 @@ export function PendingApproval({
       ? callSummary(approval.tool_args)
       : null;
   const askedLine = useAskedLine(approval);
-  const mayApprove = !(approval.always_asks && approval.content_hidden);
+  const hiddenFromThem = Boolean(approval.always_asks && approval.content_hidden);
+  const mayApprove = approval.may_approve ?? !hiddenFromThem;
+  const [unfolded, setUnfolded] = useState(review);
+  const request = t.rich("wantsTo", {
+    actor,
+    tool: lowerFirst(phrase(approval.tool_id)),
+    strong: (chunks) => <span className="text-foreground font-medium">{chunks}</span>,
+  });
 
   return (
     <li>
@@ -98,69 +130,96 @@ export function PendingApproval({
         onReject={() => onDecide(false)}
         approveLabel={t("approve")}
         rejectLabel={t("reject")}
-        disabled={deciding}
+        disabled={deciding || review}
         rejectOnly={!mayApprove}
-        className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-start"
+        className={cn("flex items-start gap-3 px-5 py-4", className)}
       >
-        <div className="flex min-w-0 flex-1 gap-3">
-          <AgentFace agentId={approval.agent_id} className="size-9 shrink-0" />
-          <div className="min-w-0 flex-1 space-y-2">
+        <AgentFace agentId={approval.agent_id} className="size-9 shrink-0" />
+        <div className="grid min-w-0 flex-1 gap-3" data-approval-body>
+          <div className="min-w-0 space-y-3">
             <div>
-              <p className="text-sm">
-                {t.rich("wantsTo", {
-                  actor,
-                  tool: lowerFirst(phrase(approval.tool_id)),
-                  strong: (chunks) => <span className="text-foreground font-medium">{chunks}</span>,
-                })}
-              </p>
-              {summary !== null && (
-                <p className="text-foreground/80 mt-1 truncate text-sm" title={summary}>
-                  {summary}
-                </p>
-              )}
+              {/* The request itself unfolds the call's arguments, in the inbox
+                  and in Activity alike: a Details button beside it was one
+                  more control on every card. */}
+              <button
+                type="button"
+                aria-expanded={unfolded}
+                onClick={() => setUnfolded((shown) => !shown)}
+                className="hover:decoration-muted-foreground focus-visible:ring-ring rounded-sm text-left text-sm decoration-transparent underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:outline-none"
+              >
+                {request}
+              </button>
               <p className="text-muted-foreground mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                 <AccountBadge account={approval.account} />
                 {askedLine && <span>{askedLine}</span>}
                 {ago !== null && (
                   <span title={formatDateTime(approval.created_at as string, locale)}>{ago}</span>
                 )}
-                <button
-                  type="button"
-                  onClick={onOpenRun}
-                  className="hover:text-foreground inline-flex items-center gap-1 underline underline-offset-4"
-                >
-                  {t("openTheRun")}
-                  <ExternalLink className="h-3 w-3" aria-hidden />
-                </button>
+                {onOpenRun && (
+                  <button
+                    type="button"
+                    onClick={onOpenRun}
+                    className="hover:text-foreground inline-flex items-center gap-1 underline underline-offset-4"
+                  >
+                    {t("openTheRun")}
+                  </button>
+                )}
               </p>
             </div>
-            <ApprovalDelegate approval={approval} />
-            <ApprovalDetails
-              toolName={approval.tool_id}
-              args={approval.tool_args}
-              fallback={
-                tableLine !== null && (
-                  <p className="text-foreground/80 truncate text-sm" title={tableLine}>
-                    {tableLine}
-                  </p>
-                )
-              }
+            {summary !== null && (
+              <p className="text-foreground/80 line-clamp-2 text-sm wrap-anywhere" title={summary}>
+                {summary}
+              </p>
+            )}
+            <ApprovalDelegate name={approval.subagent_name} agentId={approval.subagent_agent_id} />
+            {plan !== null ? (
+              <OperatorPlanProposal plan={plan} />
+            ) : (
+              <ApprovalDetails
+                toolName={approval.tool_id}
+                args={approval.tool_args}
+                platformCall={approval.platform_call}
+                channelMessage={channelMessage}
+                open={unfolded}
+                fallback={
+                  tableLine !== null && (
+                    <p className="text-foreground/80 truncate text-sm" title={tableLine}>
+                      {tableLine}
+                    </p>
+                  )
+                }
+              />
+            )}
+          </div>
+          <div
+            data-approval-actions
+            className="touch:[&>button]:min-h-11 touch:[&>button]:min-w-11 flex flex-wrap items-center gap-2"
+          >
+            {mayApprove ? (
+              <Button size="sm" disabled={deciding} onClick={() => onDecide(true)}>
+                <CheckCircle2 className="h-4 w-4" aria-hidden />
+                {t("approve")}
+              </Button>
+            ) : (
+              <p className="text-muted-foreground max-w-48 text-xs">
+                {hiddenFromThem
+                  ? t("approveNeedsTheRun")
+                  : approval.tool_id === "agenticos_change_deployment"
+                    ? t("approveNeedsItsAdminPerson")
+                    : t("approveNeedsItsPerson")}
+              </p>
+            )}
+            <Button size="sm" variant="outline" disabled={deciding} onClick={() => onDecide(false)}>
+              <XCircle className="h-4 w-4" aria-hidden />
+              {t("reject")}
+            </Button>
+            <RejectionFeedback
+              requests={[{ id: approval.id }]}
+              disabled={deciding}
+              onReject={([note]) => onDecide(false, note)}
+              compact
             />
           </div>
-        </div>
-        <div className="flex shrink-0 gap-2 sm:flex-col">
-          {mayApprove ? (
-            <Button size="sm" disabled={deciding} onClick={() => onDecide(true)}>
-              <CheckCircle2 className="h-4 w-4" aria-hidden />
-              {t("approve")}
-            </Button>
-          ) : (
-            <p className="text-muted-foreground max-w-48 text-xs">{t("approveNeedsTheRun")}</p>
-          )}
-          <Button size="sm" variant="outline" disabled={deciding} onClick={() => onDecide(false)}>
-            <XCircle className="h-4 w-4" aria-hidden />
-            {t("reject")}
-          </Button>
         </div>
       </SwipeToDecide>
     </li>
@@ -226,6 +285,11 @@ export function DecidedApproval({
           {summary}
         </p>
       )}
+      {approval.status === "rejected" && approval.note && (
+        <p className="text-foreground/80 mt-1 pl-10 text-sm break-words whitespace-pre-wrap">
+          {approval.note}
+        </p>
+      )}
       <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 pl-10 text-xs">
         <AccountBadge account={approval.account} />
         {askedLine && <span>{askedLine}</span>}
@@ -236,13 +300,20 @@ export function DecidedApproval({
             approvals is `approved` like any other, and nobody read these
             arguments before they ran - so the line says so (#925). */}
         {approval.decided_via === "standing" && <span>{t("decidedByStandingConsent")}</span>}
+        {approval.decided_via === "plan" && <span>{t("decidedByPlan")}</span>}
         {approval.created_at && (
           <span title={formatDateTime(approval.created_at, locale)}>
             {timeAgo(approval.created_at, tTime, locale)}
           </span>
         )}
         <div className="w-full pt-1">
-          <ApprovalDetails toolName={approval.tool_id} args={approval.tool_args} />
+          <ApprovalDetails
+            toolName={approval.tool_id}
+            args={approval.tool_args}
+            platformCall={approval.platform_call}
+            channelMessage={isChannelMessage(approval)}
+            folded
+          />
         </div>
       </div>
     </li>

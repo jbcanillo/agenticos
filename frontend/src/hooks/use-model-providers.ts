@@ -1,21 +1,30 @@
 "use client";
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import {
   queryOptions,
   useMutation,
   useQueries,
   useQuery,
   useQueryClient,
+  type RefetchOptions,
 } from "@tanstack/react-query";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { ApiError, getErrorMessage } from "@/lib/api-error";
 import { apiClient } from "@/lib/api-client";
 import { invalidateSpeechSettings } from "@/lib/dictation-api";
-import { modelInUse, runsAgents } from "@/lib/model-profiles";
+import {
+  LISTED_ONLY_AT_ENDPOINT,
+  LISTED_WITH_KEY,
+  modelInUse,
+  runsAgents,
+} from "@/lib/model-profiles";
+import { keepPersisted, persistedQuery } from "@/lib/persisted-query";
 import { qk } from "@/lib/query-keys";
+import { useOrgStore } from "@/stores/org-store";
 import type {
+  TokenPricing,
   ModelApi,
   ModelProfile,
   ModelProfileList,
@@ -23,6 +32,8 @@ import type {
   ProviderCatalog,
 } from "@/types/providers";
 export interface NewModelProfile {
+  custom_pricing?: TokenPricing | null;
+  params?: Record<string, unknown>;
   label: string;
   provider: string;
   model: string;
@@ -56,6 +67,8 @@ export interface NewModelProfile {
  * clears a key, an endpoint or an API choice where the server allows it.
  */
 export interface ModelProfileChanges {
+  custom_pricing?: TokenPricing | null;
+  params?: Record<string, unknown>;
   secret_id?: string | null;
   base_url?: string | null;
   api?: ModelApi | null;
@@ -94,11 +107,30 @@ function profilesStatus(query: { isSuccess: boolean; isError: boolean }): Profil
  * reason to read the organization's model profiles beside it.
  */
 export function useProviderCatalog() {
-  return useQuery({
+  return useQuery(providerCatalogQuery());
+}
+
+/** How old a kept provider list may be: it changes on redeploy, read again hourly. */
+const KEPT_CATALOG_AGE = 7 * 24 * 60 * 60 * 1000;
+
+export function providerCatalogQuery() {
+  return queryOptions({
     queryKey: qk.providers.catalog(),
-    queryFn: () => apiClient.get<ProviderCatalog>("/providers/catalog"),
-    // Fixed until the platform is redeployed.
-    staleTime: Infinity,
+    // Kept in the browser, so the model picker's provider list is there at once.
+    ...persistedQuery(
+      qk.providers.catalog(),
+      () => apiClient.get<ProviderCatalog>("/providers/catalog"),
+      KEPT_CATALOG_AGE,
+    ),
+    // Fixed until the platform is redeployed; an hour bounds a kept copy's age.
+    staleTime: 60 * 60 * 1000,
+  });
+}
+
+export function modelProfilesQuery() {
+  return queryOptions({
+    queryKey: qk.providers.modelProfiles(),
+    queryFn: () => apiClient.get<ModelProfileList>("/providers/model-profiles"),
   });
 }
 
@@ -116,10 +148,10 @@ export function useModelProfiles({ enabled = true }: { enabled?: boolean } = {})
     retry: (failureCount, cause) =>
       !(cause instanceof ApiError && cause.status === 403) && failureCount < 1,
   });
-  return { profiles: query.data?.items ?? [] };
+  return { profiles: query.data?.items ?? [], loaded: query.isSuccess };
 }
 
-export function useModelProviders() {
+export function useModelProviders({ silentCreate = false }: { silentCreate?: boolean } = {}) {
   const tErrors = useTranslations("errors");
   const t = useTranslations("settings");
   const queryClient = useQueryClient();
@@ -174,7 +206,7 @@ export function useModelProviders() {
       apiClient.post<ModelProfile>("/providers/model-profiles", data),
     onSuccess: async (profile) => {
       await invalidate();
-      toast.success(t("modelAdded", { label: profile.label }));
+      if (!silentCreate) toast.success(t("modelAdded", { label: profile.label }));
     },
   });
 
@@ -243,6 +275,7 @@ export function useModelProviders() {
 
 /** One model a provider offers, as a picker needs it. */
 export interface ProviderModel {
+  automatic_pricing?: TokenPricing | null;
   id: string;
   name: string;
   /** Tokens the model accepts, when the provider says. */
@@ -264,29 +297,105 @@ interface ProviderModelList {
   source: "live" | "curated" | "unlisted";
 }
 
-function providerModelsQuery(
+function requestProviderModels(
+  providerId: string,
+  baseUrl: string | undefined,
+  secretId: string | undefined,
+  decision: boolean,
+  region: ModelRegion | null,
+  refresh = false,
+): Promise<ProviderModelList> {
+  const params = new URLSearchParams();
+  if (decision) params.set("api", "decisions");
+  if (region) params.set("region", region);
+  if (baseUrl) params.set("base_url", baseUrl);
+  if (secretId) params.set("secret_id", secretId);
+  if (refresh) params.set("refresh", "true");
+  const query = params.size > 0 ? `?${params.toString()}` : "";
+  return apiClient.get<ProviderModelList>(`/providers/${providerId}/models${query}`);
+}
+
+/** Listings that follow a signed-in account, read afresh every time. */
+const LIVE_LISTINGS = ["openai_chatgpt", "subscription_accounts"];
+
+/** How old a listing kept in this browser may be and still be shown while it is read again. */
+const KEPT_LISTING_AGE = 24 * 60 * 60 * 1000;
+
+export function providerModelsQuery(
   providerId: string,
   baseUrl?: string,
   secretId?: string,
   decision = false,
+  region: ModelRegion | null = null,
 ) {
-  const params = new URLSearchParams();
-  if (decision) params.set("api", "decisions");
-  if (baseUrl) params.set("base_url", baseUrl);
-  if (secretId) params.set("secret_id", secretId);
-  const query = params.size > 0 ? `?${params.toString()}` : "";
+  const queryKey = listingKey(providerId, baseUrl, secretId, decision, region);
+  const fetch = () => requestProviderModels(providerId, baseUrl, secretId, decision, region);
+  // A sign-in's listing changes with the account behind it, so never cached.
+  const live = LIVE_LISTINGS.includes(providerId);
   return queryOptions({
-    queryKey: [
-      ...qk.providers.models(providerId, baseUrl, secretId),
-      ...(decision ? ["decisions"] : []),
-    ],
-    queryFn: () => apiClient.get<ProviderModelList>(`/providers/${providerId}/models${query}`),
-    staleTime: 60 * 60 * 1000,
+    queryKey,
+    // Any other listing is kept in the browser, so the model picker opens on
+    // the last list after a reload instead of waiting on the provider.
+    ...(live
+      ? { queryFn: fetch }
+      : persistedQuery(keptListingKey(queryKey), fetch, KEPT_LISTING_AGE)),
+    staleTime: live ? 0 : 60 * 60 * 1000,
+    gcTime: 30 * 60 * 1000,
     // An empty dropdown is the fallback the field is built for, so a provider
     // that cannot be reached must not retry three times behind an open form.
     retry: false,
   });
 }
+
+function listingKey(
+  providerId: string,
+  baseUrl: string | undefined,
+  secretId: string | undefined,
+  decision: boolean,
+  region: ModelRegion | null,
+) {
+  return [
+    ...qk.providers.models(providerId, baseUrl, secretId),
+    ...(decision ? ["decisions"] : []),
+    // A region narrows what is listed (Stav.ai): each one is its own list.
+    ...(region ? ["region", region] : []),
+  ];
+}
+
+/**
+ * Where a listing is kept: per organization, because a listing read without a
+ * key of its own is read with the organization's.
+ */
+function keptListingKey(queryKey: readonly unknown[]): unknown[] {
+  return [useOrgStore.getState().activeOrgId, ...queryKey];
+}
+
+/**
+ * Plan providers whose regional endpoint is set in the form: the listing goes to
+ * that endpoint with the selected key, never to the vendor's general API.
+ */
+export const KEYED_PLAN_ENDPOINTS = [
+  "zai",
+  "kimi_code",
+  "alibaba_coding_plan",
+  "opencode_go",
+  "ollama_cloud",
+];
+
+/** Providers whose catalog is read at a named endpoint with the profile's own key. */
+export const KEYED_LISTINGS = [
+  "stav",
+  "otari",
+  "cliproxyapi",
+  "martllm",
+  "requesty",
+  "atlara",
+  "straitly",
+  "bf16",
+  "worldrouter",
+  "cheaper_inference",
+  ...KEYED_PLAN_ENDPOINTS,
+];
 
 /**
  * The models one provider offers, for the field where a model id is typed.
@@ -299,20 +408,55 @@ function providerModelsQuery(
  * Cached for an hour rather than indefinitely: a catalog changes when a provider
  * ships something, which is on the order of weeks, but a deployment that added
  * its first key should not have to reload to see a list.
+ *
+ * `region` is the form's region for a provider that takes one (Stav.ai): the
+ * list is then the models a profile in that region can run, so changing the
+ * region lists again.
  */
 export function useProviderModels(
   providerId: string,
   baseUrl?: string,
   secretId?: string,
   decision = false,
+  region: ModelRegion | null = null,
 ) {
-  const { data, isFetching } = useQuery({
-    ...providerModelsQuery(providerId, baseUrl, secretId, decision),
-    enabled:
-      providerId !== "" &&
-      !(providerId === "otari" && !baseUrl) &&
-      !(["stav", "otari"].includes(providerId) && baseUrl && !secretId),
+  const nextRefresh = useRef(false);
+  const canRefresh =
+    providerId !== "" &&
+    !(providerId === "openai_chatgpt" && !secretId) &&
+    !(LISTED_ONLY_AT_ENDPOINT.includes(providerId) && !baseUrl) &&
+    !([...LISTED_WITH_KEY, ...KEYED_LISTINGS].includes(providerId) && baseUrl && !secretId);
+  const { data, isFetching, refetch, error } = useQuery({
+    ...providerModelsQuery(providerId, baseUrl, secretId, decision, region),
+    queryFn: async () => {
+      const requested = nextRefresh.current;
+      nextRefresh.current = false;
+      const listing = await requestProviderModels(
+        providerId,
+        baseUrl,
+        secretId,
+        decision,
+        region,
+        requested,
+      );
+      // A refresh asked for here is kept too, as the query's own read would be.
+      if (!LIVE_LISTINGS.includes(providerId))
+        keepPersisted(
+          keptListingKey(listingKey(providerId, baseUrl, secretId, decision, region)),
+          listing,
+        );
+      return listing;
+    },
+    enabled: canRefresh,
   });
+
+  const refreshModels = useCallback(
+    (options?: RefetchOptions) => {
+      nextRefresh.current = true;
+      return refetch(options);
+    },
+    [refetch],
+  );
 
   // Both fields this fills choose a model to talk to, so a speech or embedding
   // model is not a suggestion (#2487). The field stays free text, so the ids
@@ -322,7 +466,16 @@ export function useProviderModels(
   const refused = decision
     ? []
     : items.filter((entry) => !runsAgents(entry)).map((entry) => entry.id);
-  return { models, refused, source: data?.source ?? null, isLoading: isFetching };
+  return {
+    models,
+    refused,
+    source: data?.source ?? null,
+    isLoading: isFetching,
+    hasCachedListing: data !== undefined,
+    error,
+    refetch: refreshModels,
+    canRefresh,
+  };
 }
 
 /** One model that draws. */

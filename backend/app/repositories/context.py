@@ -10,12 +10,14 @@ from collections.abc import Sequence
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import and_, false, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import Scope
 from app.db.models.context import ContextFile
 from app.db.models.resource_grant import Visibility
 from app.repositories._search import contains_ci
+from app.repositories._visibility import visible_to_caller
 
 ContextSort = Literal["name", "updated"]
 
@@ -27,6 +29,16 @@ async def get(db: AsyncSession, context_id: UUID, *, organization_id: UUID) -> C
         )
     )
     return result.scalar_one_or_none()
+
+
+async def get_by_library_key(
+    db: AsyncSession, *, organization_id: UUID, key: str
+) -> ContextFile | None:
+    return await db.scalar(
+        select(ContextFile).where(
+            ContextFile.organization_id == organization_id, ContextFile.library_key == key
+        )
+    )
 
 
 async def get_by_name(db: AsyncSession, name: str, *, organization_id: UUID) -> ContextFile | None:
@@ -57,7 +69,7 @@ async def list_visible(
     *,
     organization_id: UUID,
     user_id: UUID,
-    see_all: bool,
+    view_scope: Scope,
     shared_ids: list[UUID],
     shared_with_me: bool = False,
     search: str | None = None,
@@ -69,8 +81,7 @@ async def list_visible(
     """The context files one member may see, filtered and paged, with the total.
 
     Args:
-        see_all: True when the caller's role reaches the whole organization; the
-            ownership predicate is then skipped entirely.
+        view_scope: How far the caller may see before explicit grants.
         shared_ids: File ids explicitly shared with this member.
         shared_with_me: Narrow to rows deliberately shared with the caller -
             org-visible or explicitly granted, and not their own.
@@ -84,24 +95,17 @@ async def list_visible(
     null, so a file written and never edited still sorts by when it arrived.
     """
     where = [ContextFile.organization_id == organization_id]
-    if shared_with_me:
-        where.append(
-            and_(
-                or_(
-                    ContextFile.visibility == Visibility.ORG.value,
-                    ContextFile.id.in_(shared_ids) if shared_ids else false(),
-                ),
-                ContextFile.owner_user_id.is_distinct_from(user_id),
-            )
+    where.append(
+        visible_to_caller(
+            ContextFile.owner_user_id,
+            ContextFile.visibility,
+            ContextFile.id,
+            user_id=user_id,
+            scope=view_scope,
+            shared_ids=shared_ids,
+            shared_with_me=shared_with_me,
         )
-    elif not see_all:
-        where.append(
-            or_(
-                ContextFile.owner_user_id == user_id,
-                ContextFile.visibility == Visibility.ORG.value,
-                ContextFile.id.in_(shared_ids) if shared_ids else false(),
-            )
-        )
+    )
     if search:
         where.append(
             or_(

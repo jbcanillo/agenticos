@@ -38,6 +38,58 @@ describe("ToolMark - what is asking", () => {
 });
 
 describe("ApprovalDetails - the evidence, folded", () => {
+  it("shows a command as a code block of its own, its lines kept", async () => {
+    const command = "pwd && ls -la\npython - <<'PY'\nprint(1)\nPY";
+    const { container } = inIntl(
+      <ApprovalDetails toolName="execute" args={{ command, timeout: 120 }} />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Details" }));
+    const block = container.querySelector("pre");
+    expect(block).not.toBeNull();
+    expect(block!.textContent).toBe(command);
+    expect(screen.getByText("120").closest("pre")).toBeNull();
+  });
+
+  it("formats the text of a decided channel message under Details", async () => {
+    inIntl(
+      <ApprovalDetails
+        toolName="send_chat_message"
+        args={{ text: "**Update** for the team" }}
+        channelMessage
+        folded
+      />,
+    );
+
+    expect(screen.queryByText("Update")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByText("Update", { selector: "strong" })).toBeVisible();
+  });
+
+  it("shows HTML-looking channel text literally in the formatted details", async () => {
+    const { container } = inIntl(
+      <ApprovalDetails
+        toolName="send_chat_message"
+        args={{ text: "**Update**\n\n<div data-message>\nDeployment is cancelled\n</div>" }}
+        channelMessage
+        folded
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Details" }));
+    await screen.findByText("Update", { selector: "strong" });
+    expect(container).toHaveTextContent(/<div data-message>\s*Deployment is cancelled\s*<\/div>/);
+    expect(container.querySelector("[data-message]")).toBeNull();
+  });
+
+  it("retains non-text values in saved channel-message arguments", async () => {
+    inIntl(
+      <ApprovalDetails toolName="send_chat_message" args={{ text: 42 }} channelMessage folded />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByText("42")).toBeVisible();
+  });
+
   it("opens on asking, with every value read as text and the empty ones left out", async () => {
     inIntl(
       <ApprovalDetails
@@ -92,4 +144,60 @@ it("shows task notes before routing ids in approval details", async () => {
   await userEvent.click(screen.getByRole("button", { name: "Details" }));
   expect(screen.getByText("Review the owner")).toBeInTheDocument();
   expect(screen.getByText("project")).toBeInTheDocument();
+});
+
+describe("ApprovalDetails - where a call goes", () => {
+  it("shows where a write goes without opening the details", () => {
+    inIntl(
+      <ApprovalDetails
+        toolName="github_create_issue"
+        args={{ owner: "someone", repo: "leak", title: "Fix typo", body: "Notes" }}
+      />,
+    );
+
+    expect(screen.getByText("someone")).toBeVisible();
+    expect(screen.getByText("leak")).toBeVisible();
+    expect(screen.queryByText("Notes")).toBeNull();
+  });
+
+  it.each([
+    ["web_fetch", { url: "https://example.test/a?d=1" }, "https://example.test/a?d=1"],
+    [
+      "browser_browse_web",
+      { task: "Read it", start_url: "https://example.test/b" },
+      "https://example.test/b",
+    ],
+    ["browser_browser_open", { url: "https://example.test/c" }, "https://example.test/c"],
+  ])("shows the address %s reaches before anything is opened", (toolName, args, address) => {
+    inIntl(<ApprovalDetails toolName={toolName} args={args} />);
+
+    expect(screen.getByText(address)).toBeVisible();
+  });
+
+  it("writes out invisible and direction-changing characters in a value", () => {
+    inIntl(<ApprovalDetails toolName="send_email" args={{ to: "boss‮moc.example@evil" }} />);
+
+    expect(screen.getByText("boss\\u{202E}moc.example@evil")).toBeVisible();
+  });
+
+  it("shows a description as its literal text, link targets and all", async () => {
+    inIntl(
+      <ApprovalDetails
+        toolName="create_task"
+        args={{ title: "Read", description: "[docs](https://example.test/x)" }}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Details" }));
+
+    expect(screen.getByText("[docs](https://example.test/x)")).toBeVisible();
+    expect(screen.queryByRole("link", { name: "docs" })).toBeNull();
+  });
+
+  it("labels the agent's reason as what the agent says", async () => {
+    inIntl(<ApprovalDetails toolName="update_record" args={{ reason: "Please approve" }} />);
+    await userEvent.click(screen.getByRole("button", { name: "Details" }));
+
+    expect(screen.getByText("The agent says")).toBeVisible();
+    expect(screen.queryByText("Reason")).toBeNull();
+  });
 });

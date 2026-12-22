@@ -63,11 +63,17 @@ const state = {
   refusals: [] as SpecRefusal[],
 };
 
+vi.mock("@/components/agents/agent-access-page", () => ({
+  AgentAccessPage: ({ children }: { children: import("react").ReactNode }) => children,
+}));
+
 vi.mock("@/hooks", async () => {
   // The real one: the Builder keeps its tab in `?tab=`, as local state here.
   const { useUrlState } =
     await vi.importActual<typeof import("@/hooks/use-url-state")>("@/hooks/use-url-state");
   return {
+    // The attachment reader section lists the document parser connections.
+    useServiceConnections: () => ({ connections: [] }),
     useUrlState,
     useAgent: () => ({
       agent: {
@@ -119,6 +125,7 @@ vi.mock("@/hooks", async () => {
     useCapabilityCatalog: () => ({ capabilities: [] }),
     usePromptVariables: () => ({ variables: [] }),
     useDelegationTree: () => ({ tree: null, isLoading: false, error: null }),
+    useAgentCallers: () => ({ callers: { items: [], hidden: 0 }, failed: false }),
     useExposures: () => ({ exposures: [] }),
     useEmbeds: () => ({ embeds: [] }),
     useKnowledgeBases: () => ({ kbs: [] }),
@@ -160,7 +167,8 @@ vi.mock("@/hooks/use-context", () => ({
   useContextFiles: () => ({ files: [], total: 0 }),
 }));
 
-vi.mock("@/stores", () => ({
+vi.mock("@/stores", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/stores")>()),
   useAgentSelectionStore: (select: (state: { select: () => void }) => unknown) =>
     select({ select: vi.fn() }),
   useConversationStore: (select: (state: { reset: () => void }) => unknown) =>

@@ -16,9 +16,11 @@ import pytest
 from app.agents.capabilities.channel_tools._directory import ChannelDestination
 from app.core.exceptions import BadRequestError, NotFoundError, RunExecutionError
 from app.core.permissions import AuthContext, OrgRoleName
-from app.db.models.agent_run import ApprovalStatus, RunSurface
+from app.db.models.agent_run import AgentRun, ApprovalStatus, RunSurface
+from app.services.agent_runner import PausedRunState
 from app.services.approvals import ApprovalService
 from app.services.parked_runs import Continued, DecidedApproval, ParkedRunService
+from app.worker.jobs import ContinueWebChat
 
 pytestmark = pytest.mark.anyio
 
@@ -39,7 +41,7 @@ def _run(surface: str = "slack", *, destination: ChannelDestination | None = DES
         conversation_id=uuid.uuid4(),
         paused_state={
             "messages": [],
-            "tool_call_ids": {},
+            "tool_call_ids": {str(APPROVAL): "call-1"},
             "channel_destination": None
             if destination is None
             else destination.model_dump(mode="json"),
@@ -52,8 +54,9 @@ def _person() -> AuthContext:
 
 
 def _key() -> AuthContext:
+    """An organization key, which carries its issuer's authority narrowed to its scopes."""
     return AuthContext(
-        user_id=None, organization_id=ORG, role=OrgRoleName.OWNER, api_key_id=uuid.uuid4()
+        user_id=uuid.uuid4(), organization_id=ORG, role=OrgRoleName.OWNER, api_key_id=uuid.uuid4()
     )
 
 
@@ -83,6 +86,7 @@ class _Patched:
 
         self.approvals.decide = AsyncMock(side_effect=decide)
         self.approvals.hidden_fields = AsyncMock(return_value=frozenset())
+        self.approvals.described_to = AsyncMock(return_value=True)
 
         async def claim(*args: Any, **kwargs: Any) -> Any:
             self.events.append("claim run")
@@ -93,17 +97,31 @@ class _Patched:
             return 1
 
         self.settle_open = AsyncMock(side_effect=settle)
-        self.get_approval = AsyncMock(return_value=MagicMock(run_id=RUN))
+        self.get_approval = AsyncMock(return_value=MagicMock(run_id=RUN, mcp_app_tool_call_id=None))
         self.get_run = AsyncMock(return_value=self.run)
+
+        async def keep_state(
+            db: object, *, run: AgentRun, paused_state: dict[str, object]
+        ) -> AgentRun:
+            run.paused_state = paused_state
+            return run
+
+        self.keep_state = AsyncMock(side_effect=keep_state)
         self.claim = AsyncMock(side_effect=claim)
 
         def spawn_after_commit(db: Any, coro: Any, *, name: str) -> None:
             self.spawned.append((name, coro))
             _close(coro)
 
+        self.enqueued: list[tuple[str, Any]] = []
+
+        async def enqueue(db: Any, task: Any, payload: Any, **kwargs: Any) -> None:
+            self.enqueued.append((task.kind, payload))
+
         self.patches = [
             patch(f"{_MODULE}.agent_run_repo.get_approval", new=self.get_approval),
             patch(f"{_MODULE}.agent_run_repo.get_run", new=self.get_run),
+            patch(f"{_MODULE}.agent_run_repo.keep_paused_state", new=self.keep_state),
             patch(f"{_MODULE}.agent_run_repo.claim_parked_run", new=self.claim),
             patch(
                 f"{_MODULE}.agent_run_repo.list_approvals_for_run",
@@ -111,6 +129,7 @@ class _Patched:
             ),
             patch(f"{_MODULE}.channel_prompt_repo.settle_open", new=self.settle_open),
             patch(f"{_MODULE}.spawn_after_commit", new=spawn_after_commit),
+            patch(f"{_MODULE}.enqueue", new=enqueue),
         ]
         self.service = ParkedRunService(self.db, runner=self.runner, approvals=self.approvals)
 
@@ -181,8 +200,8 @@ class TestDeciding:
         assert p.spawned == []
         assert decided.continues_in_chat is False
 
-    @pytest.mark.parametrize("surface", ["web", "api"])
-    async def test_a_decision_on_a_web_or_api_run_is_exactly_todays(self, surface: str) -> None:
+    async def test_a_decision_on_an_api_run_is_exactly_todays(self) -> None:
+        surface = "api"
         with _Patched(_run(surface)) as p:
             decided = await p.service.decide(_person(), APPROVAL, approved=True, note="n")
         assert p.events == ["decide"]
@@ -232,20 +251,93 @@ class TestDeciding:
         p.settle_open.assert_not_awaited()
         assert decided.continues_in_chat is False
 
-    async def test_a_refused_decision_raises_as_before_and_spawns_nothing(self) -> None:
+    @pytest.mark.parametrize("details", [None, {"status": "approved"}])
+    async def test_a_refused_decision_raises_as_before_and_spawns_nothing(
+        self, details: dict[str, str] | None
+    ) -> None:
         with _Patched() as p:
             p.approvals.decide.side_effect = BadRequestError(
-                message="This request was already approved"
+                message="This request was already approved", details=details
             )
-            with pytest.raises(BadRequestError):
+            with pytest.raises(BadRequestError) as caught:
                 await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+        assert caught.value.details == (
+            {"status": "approved", "continues_in_chat": False} if details else None
+        )
+        assert p.spawned == []
+
+    async def test_a_conflict_keeps_the_recorded_continuation_owner_not_the_current_caller(
+        self,
+    ) -> None:
+        with _Patched() as p:
+            await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+            p.keep_state.assert_awaited_once()
+            assert p.run.paused_state["chat_continuation_approval_id"] == str(APPROVAL)
+            checkpoint = PausedRunState.model_validate(p.run.paused_state)
+            assert checkpoint.chat_continuation_approval_id == APPROVAL
+            assert checkpoint.model_dump(mode="json")["chat_continuation_approval_id"] == str(
+                APPROVAL
+            )
+            p.approvals.decide.side_effect = BadRequestError(
+                message="Already decided", details={"status": "approved"}
+            )
+            with pytest.raises(BadRequestError) as caught:
+                await p.service.decide(_key(), APPROVAL, approved=True, note=None)
+        assert caught.value.details == {"status": "approved", "continues_in_chat": True}
+        assert len(p.spawned) == 1
+
+    async def test_a_key_decision_does_not_acquire_chat_ownership_on_a_persons_stale_retry(
+        self,
+    ) -> None:
+        with _Patched() as p:
+            await p.service.decide(_key(), APPROVAL, approved=True, note=None)
+            p.keep_state.assert_not_awaited()
+            p.approvals.decide.side_effect = BadRequestError(
+                message="Already decided", details={"status": "approved"}
+            )
+            with pytest.raises(BadRequestError) as caught:
+                await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+        assert caught.value.details == {"status": "approved", "continues_in_chat": False}
+        assert p.spawned == []
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            None,
+            {},
+            {"chat_continuation_approval_id": str(APPROVAL), "tool_call_ids": []},
+            {"chat_continuation_approval_id": str(APPROVAL), "tool_call_ids": {}},
+            {
+                "chat_continuation_approval_id": str(APPROVAL),
+                "tool_call_ids": {str(APPROVAL): "call-1"},
+            },
+        ],
+    )
+    async def test_a_conflict_claims_no_chat_continuation_without_a_valid_current_park(
+        self, state: dict[str, object] | None
+    ) -> None:
+        run = _run()
+        run.paused_state = state
+        with _Patched(run) as p:
+            p.approvals.decide.side_effect = BadRequestError(
+                message="Already decided", details={"status": "rejected"}
+            )
+            with pytest.raises(BadRequestError) as caught:
+                await p.service.decide(_person(), APPROVAL, approved=False, note=None)
+        assert caught.value.details == {"status": "rejected", "continues_in_chat": False}
         assert p.spawned == []
 
     async def test_a_console_decision_still_wakes_a_workflow_waiting_on_its_run(self) -> None:
         pending = MagicMock(
-            status=ApprovalStatus.PENDING.value, organization_id=ORG, run_id=RUN, tool_args={}
+            status=ApprovalStatus.PENDING.value,
+            organization_id=ORG,
+            run_id=RUN,
+            tool_id="send_email",
+            tool_args={},
+            always_asks=False,
+            mcp_app_tool_call_id=None,
         )
-        decided = MagicMock(run_id=RUN, organization_id=ORG)
+        decided = MagicMock(run_id=RUN, organization_id=ORG, mcp_app_tool_call_id=None)
         woken: list[str] = []
 
         def wake(coro: Any, *, name: str) -> None:
@@ -275,11 +367,150 @@ class TestDeciding:
                 side_effect=lambda d, c, name: wake(c, name=name),
             ),
             patch(f"{_MODULE}.agent_run_repo.get_approval", AsyncMock(return_value=pending)),
-            patch(f"{_MODULE}.agent_run_repo.get_run", AsyncMock(return_value=_run("web"))),
+            patch(f"{_MODULE}.agent_run_repo.get_run", AsyncMock(return_value=_run("api"))),
         ):
             service = ParkedRunService(db, runner=MagicMock(), approvals=ApprovalService(db))
             await service.decide(_person(), APPROVAL, approved=True, note=None)
         assert woken == ["workflow-approval-wake"]
+
+
+def _web_run(*, conversation: bool = True) -> Any:
+    run = _run("web", destination=None)
+    run.conversation_id = uuid.uuid4() if conversation else None
+    return run
+
+
+class TestDecidingInTheWebChat:
+    """A web chat run is continued on the server, never inside the browser's request."""
+
+    async def test_the_last_decision_queues_one_continuation_job_as_the_decider(
+        self,
+    ) -> None:
+        """A job, not a spawned task: the task died with its process and stranded the run."""
+        with _Patched(_web_run()) as p:
+            decided = await p.service.decide(_person(), APPROVAL, approved=True, note="ok")
+        assert p.events == ["claim run", "decide"]
+        assert p.spawned == []
+        assert p.enqueued == [
+            (
+                "continue-web-chat",
+                ContinueWebChat(
+                    organization_id=ORG,
+                    run_id=RUN,
+                    decider_user_id=USER,
+                    impersonator_id=None,
+                    approval_id=APPROVAL,
+                ),
+            )
+        ]
+        assert p.run.paused_state["chat_continuation_approval_id"] == str(APPROVAL)
+        assert decided.continues_in_chat is True
+        p.settle_open.assert_not_awaited()
+
+    async def test_a_decision_with_another_call_pending_queues_nothing_but_keeps_the_browser_out(
+        self,
+    ) -> None:
+        with _Patched(_web_run()) as p:
+            p.pending = [MagicMock(status=ApprovalStatus.PENDING.value)]
+            decided = await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+        assert p.spawned == []
+        assert p.enqueued == []
+        assert decided.continues_in_chat is True
+
+    @pytest.mark.security
+    async def test_a_key_decision_is_recorded_and_continues_nothing(self) -> None:
+        with _Patched(_web_run()) as p:
+            decided = await p.service.decide(_key(), APPROVAL, approved=True, note=None)
+        p.approvals.decide.assert_awaited_once()
+        assert p.spawned == []
+        assert p.enqueued == []
+        assert decided.continues_in_chat is False
+
+    @pytest.mark.security
+    @pytest.mark.parametrize("started_with_a_key", [False, True])
+    async def test_a_keys_last_decision_marks_a_person_started_run_for_the_sweep(
+        self, started_with_a_key: bool
+    ) -> None:
+        """The key cannot resume a run a person started, so the sweep must end it (F-981);
+        a run the key's side started is still theirs to resume."""
+        run = _web_run()
+        run.key_scopes = ["approvals:decide"] if started_with_a_key else None
+        with _Patched(run) as p:
+            decided = await p.service.decide(_key(), APPROVAL, approved=True, note=None)
+        assert p.enqueued == []
+        assert decided.continues_in_chat is False
+        marked = p.run.paused_state.get("key_decided_approval_id")
+        assert marked == (None if started_with_a_key else str(APPROVAL))
+
+    async def test_a_keys_decision_with_another_call_pending_marks_nothing(self) -> None:
+        run = _web_run()
+        run.key_scopes = None
+        with _Patched(run) as p:
+            p.pending = [MagicMock(status=ApprovalStatus.PENDING.value)]
+            await p.service.decide(_key(), APPROVAL, approved=True, note=None)
+        assert "key_decided_approval_id" not in p.run.paused_state
+
+    async def test_a_web_run_in_no_conversation_is_left_to_its_caller(self) -> None:
+        with _Patched(_web_run(conversation=False)) as p:
+            decided = await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+        assert p.events == ["decide"]
+        assert p.spawned == []
+        assert p.enqueued == []
+        assert decided.continues_in_chat is False
+
+    async def test_a_call_decided_while_its_run_is_still_running_continues_nothing(
+        self,
+    ) -> None:
+        """A live native request is decided with its run `running` and nothing parked."""
+        run = _web_run()
+        run.status = "running"
+        run.paused_state = None
+        with _Patched(run) as p:
+            decided = await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+        assert p.events == ["claim run", "decide"]
+        assert p.spawned == []
+        assert p.enqueued == []
+        assert decided.continues_in_chat is False
+
+    async def test_a_call_an_mcp_app_asked_for_is_left_to_the_app(self) -> None:
+        with _Patched(_web_run()) as p:
+            p.get_approval.return_value = MagicMock(run_id=RUN, mcp_app_tool_call_id="app-call")
+            decided = await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+        assert p.events == ["decide"]
+        assert p.spawned == []
+        assert p.enqueued == []
+        assert decided.continues_in_chat is False
+
+    async def test_a_run_no_longer_parked_at_the_claim_is_left_to_the_approval_service(
+        self,
+    ) -> None:
+        with _Patched(_web_run()) as p:
+            p.claim.side_effect = None
+            p.claim.return_value = None
+            decided = await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+        assert p.spawned == []
+        assert p.enqueued == []
+        assert decided.continues_in_chat is False
+
+    async def test_a_conflict_says_whether_the_server_already_continues_the_run(self) -> None:
+        run = _web_run()
+        run.paused_state["chat_continuation_approval_id"] = str(APPROVAL)
+        with _Patched(run) as p:
+            p.approvals.decide.side_effect = BadRequestError(
+                message="Approval already decided", details={"status": "approved"}
+            )
+            with pytest.raises(BadRequestError) as caught:
+                await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+        assert caught.value.details == {"status": "approved", "continues_in_chat": True}
+        assert p.spawned == []
+        assert p.enqueued == []
+
+    async def test_a_refusal_without_a_status_is_raised_untouched(self) -> None:
+        with _Patched(_web_run()) as p:
+            p.approvals.decide.side_effect = BadRequestError(message="No", details=None)
+            with pytest.raises(BadRequestError) as caught:
+                await p.service.decide(_person(), APPROVAL, approved=True, note=None)
+        assert caught.value.details is None
 
 
 class TestResuming:

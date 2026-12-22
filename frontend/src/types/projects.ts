@@ -37,6 +37,8 @@ export interface Project {
   shared_groups: string[];
   /** May chat in it and add files. */
   can_use: boolean;
+  /** Detail only. Includes a grant on the existing board. */
+  can_edit_task_board?: boolean | null;
   /** May change, share or delete it. */
   can_edit: boolean;
   created_at: string | null;
@@ -63,3 +65,19 @@ export interface ProjectCreate {
 export type ProjectUpdate = Partial<
   Pick<Project, "name" | "description" | "instructions" | "default_agent_id">
 >;
+
+export type ProjectExecutionStatus =
+  | "ready"
+  | "transport_unchecked"
+  | "files_only"
+  | "private_workspace_required"
+  | "docker_required"
+  | "mounts_disabled"
+  | "connection_unavailable"
+  | "gateway_unavailable"
+  | "new_conversation_required";
+
+export interface ProjectExecutionReadiness {
+  status: ProjectExecutionStatus;
+  result_directory: "PROJECT_DIR";
+}

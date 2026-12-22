@@ -18,12 +18,17 @@ export type SecretKind =
   | "gcp_service_account"
   | "github_oauth_app"
   | "google_oauth_app"
+  | "mcp_oauth_client"
+  | "slack_oauth_app"
   | "git_token"
   | "entra_app"
+  | "dropbox_app"
   | "http_credential"
+  | "webhook_credentials"
   | "smtp_account"
   | "microsoft_oauth_app"
-  | "openai_codex";
+  | "openai_codex"
+  | "openai_chatgpt";
 
 /**
  * Every kind a person can save. `none` is not one of them: it says "there is no
@@ -83,6 +88,18 @@ export interface SecretRequirement {
    * `required_when` and `purpose`. Optional here, always on the wire.
    */
   purposes_by?: PurposesByValue | null;
+  /**
+   * Config fields naming an address the key is sent to - the coding agent's
+   * gateway, a browser's hosted service or proxy. The key goes there only when
+   * it is stored for it. Optional here, always on the wire.
+   */
+  sent_to?: SentTo[];
+}
+
+/** A config field holding an address the key goes to. Mirrors `SentTo`. */
+export interface SentTo {
+  field: string;
+  when: SecretCondition | null;
 }
 
 /** Purposes per value of one config field. Mirrors `PurposesByValue`. */
@@ -193,9 +210,18 @@ export interface SecretPurposeList {
 /** How far a secret reaches. The same scale every shared resource here uses. */
 export type SecretVisibility = "private" | "team" | "org";
 
+/**
+ * What the server did about the Dropbox authorization a rotation replaced; see
+ * `PATCH /secrets/{id}`. `revoking`: a background job asks Dropbox once the change
+ * is saved. `kept`: another credential here still uses it.
+ */
+export type PreviousAuthorization = "revoking" | "kept";
+
 export interface Secret {
   /** Effective edit access in listings; absent on older deployments or write responses. */
   can_edit?: boolean;
+  /** Effective credential rotation access in vault listings. */
+  can_rotate?: boolean;
   id: string;
   name: string;
   description: string | null;
@@ -212,6 +238,11 @@ export interface Secret {
   owner_user_id?: string | null;
   /** Whose key it is, when it belongs to one person rather than the team. */
   owner_email?: string | null;
+  /**
+   * Base URLs a member may point this key at - a gateway, a self-hosted server.
+   * Set only together with the value; a provider's own API needs none.
+   */
+  endpoints?: string[];
   /**
    * Who stored it, by id - the seed the fallback avatar's colour comes from, so
    * the author wears the same hue here as in member and run lists. Still set once
@@ -251,6 +282,8 @@ export interface NewSecret {
   /** What it is for. Drives which providers the model picker can offer. */
   purpose?: string;
   visibility?: SecretVisibility;
+  /** Where the key may be sent when a member types the address. */
+  endpoints?: string[];
 }
 
 /**
@@ -260,9 +293,36 @@ export interface NewSecret {
  * by id, so replacing the value leaves all of them working. The kind cannot
  * change - the server answers 400 - so it is not offered.
  */
+/** A saved secret as `PATCH /secrets/{id}` answers it. */
+export interface SecretUpdated extends Secret {
+  /** Set when a Dropbox credential's refresh token changed. */
+  previous_authorization?: PreviousAuthorization | null;
+}
+
 export interface SecretEdit {
   id: string;
   name?: string;
   description?: string | null;
   value?: SecretPayload;
+  /** Sent only with `value`: a key's addresses change only with its value. */
+  endpoints?: string[];
+}
+
+export type ChatGPTSignInKind = "openai_codex" | "openai_chatgpt";
+
+export function isChatGPTSignInKind(value: unknown): value is ChatGPTSignInKind {
+  return value === "openai_codex" || value === "openai_chatgpt";
+}
+
+/** The address a binding's configuration sends its key to, when it names one. */
+export function addressOf(
+  requirement: SecretRequirement,
+  config: Readonly<Record<string, unknown>>,
+): string | undefined {
+  for (const target of requirement.sent_to ?? []) {
+    if (target.when && !target.when.equals.includes(String(config[target.when.field]))) continue;
+    const address = config[target.field];
+    if (typeof address === "string" && address.trim()) return address.trim();
+  }
+  return undefined;
 }

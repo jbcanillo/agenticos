@@ -21,10 +21,12 @@ nobody, so those are retained rather than exported or removed.
 """
 
 import logging
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
+from pydantic import BaseModel, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit
@@ -32,8 +34,18 @@ from app.core.config import settings
 from app.core.exceptions import BadRequestError
 from app.core.memory_keys import person_owner_key
 from app.db.locks import LockScope, hold_subject
-from app.repositories import personal_data_repo, user_repo
+from app.db.models.notification import Notification
+from app.db.models.virtual_table import VirtualTableSchemaVersion
+from app.repositories import (
+    message_reaction_repo,
+    oidc_username_repo,
+    personal_data_repo,
+    run_outcome_repo,
+    user_repo,
+)
+from app.repositories import personal_context as context_repo
 from app.schemas.personal_data import (
+    ChatGPTRegistrationRead,
     CodingTaskChangeExport,
     ConnectedAccountExport,
     OutcomeExport,
@@ -52,15 +64,29 @@ from app.schemas.personal_data import (
     RoutineHealthExport,
     RoutineSourceExport,
 )
-from app.schemas.personal_model_key import PersonalModelKeyRead
+from app.schemas.personal_model_key import PersonalModelGenerationRead, PersonalModelKeyRead
 from app.services.dataset import redact_credentials
+from app.services.mfa import require_organization_session
+from app.services.tool_visibility import view_exported_call
 
 logger = logging.getLogger(__name__)
 
 _CONVERSATION_FIELDS = ("id", "title", "created_at", "updated_at", "is_archived")
 _MESSAGE_FIELDS = ("id", "conversation_id", "role", "content", "ordinal", "created_at")
-_TOOL_CALL_FIELDS = ("id", "message_id", "tool_name", "args", "result", "status", "started_at")
+_TOOL_CALL_FIELDS = (
+    "id",
+    "message_id",
+    "tool_name",
+    "args",
+    "result",
+    "script_calls",
+    "status",
+    "started_at",
+    "ui_visibility",
+)
 _RATING_FIELDS = ("id", "message_id", "rating", "comment", "created_at")
+_REACTION_FIELDS = ("id", "message_id", "emoji", "created_at")
+_OUTCOME_FIELDS = ("id", "run_id", "label", "verdict", "value", "note", "observed_at", "created_at")
 _VERDICT_FIELDS = ("id", "dataset_id", "case_id", "human_passed", "human_note", "reviewed_at")
 _SCORED_ANSWER_FIELDS = ("id", "dataset_id", "case_id", "run_id", "answer", "created_at")
 _SESSION_FIELDS = ("id", "device_name", "device_type", "ip_address", "created_at", "last_used_at")
@@ -198,14 +224,126 @@ _PROFILE_FIELDS = (
 )
 
 
+class _OrganizationContent(Protocol):
+    @property
+    def organization_id(self) -> UUID: ...
+
+
+class _MembershipContent(BaseModel):
+    id: UUID
+    personal_starters: list[str] | None
+
+
+class _ExportContentMfa:
+    """Check selected content before projection loses organization provenance.
+
+    Account metadata and bare memberships do not require organization access.
+    App-admin exports of another account retain their deployment-authority path.
+    """
+
+    def __init__(self, db: AsyncSession, *, required: bool) -> None:
+        self.db = db
+        self.required = required
+        self.checked: set[UUID] = set()
+
+    async def organization(self, organization_id: UUID) -> None:
+        if self.required and organization_id not in self.checked:
+            await require_organization_session(self.db, organization_id, verified=False)
+            self.checked.add(organization_id)
+
+    async def rows[T: _OrganizationContent](self, rows: list[T]) -> list[T]:
+        if self.required:
+            for row in rows:
+                await self.organization(row.organization_id)
+        return rows
+
+    async def task_schemas(
+        self, rows: list[VirtualTableSchemaVersion]
+    ) -> list[VirtualTableSchemaVersion]:
+        if self.required:
+            provenance = await personal_data_repo.organizations_for_task_tables(
+                self.db, [row.table_id for row in rows]
+            )
+            for row in rows:
+                await self.organization(provenance[row.table_id])
+        return rows
+
+    async def notifications(self, rows: list[Notification]) -> list[Notification]:
+        if self.required:
+            for row in rows:
+                # Deployment-wide account notices have no organization.
+                if row.organization_id is not None:
+                    await self.organization(row.organization_id)
+        return rows
+
+    async def memberships[T: Mapping[str, object]](self, rows: list[T]) -> list[T]:
+        if self.required:
+            selected = [_MembershipContent.model_validate(row) for row in rows]
+            content_ids = [row.id for row in selected if row.personal_starters]
+            provenance = await personal_data_repo.organizations_for_memberships(
+                self.db, content_ids
+            )
+            for membership_id in content_ids:
+                # Query only provenance, never re-read starters: a concurrent
+                # clear cannot unprotect words already selected for this export.
+                await self.organization(provenance[membership_id])
+        return rows
+
+    async def work_context(self, rows: list[dict[str, JsonValue]]) -> list[dict[str, JsonValue]]:
+        if self.required:
+            for row in rows:
+                # This service constructs the outer dictionary; payload fields
+                # supplied by a user never determine its organization.
+                value = row["organization_id"]
+                if not isinstance(value, str):
+                    raise TypeError("Export work context requires organization provenance")
+                await self.organization(UUID(value))
+        return rows
+
+
 class PersonalDataService:
     """One person's data, read out or removed."""
 
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
+    async def _work_context(self, user_id: UUID) -> list[dict[str, JsonValue]]:
+        from pydantic import TypeAdapter
+
+        from app.services.authz import PrincipalService
+        from app.services.conversation import ConversationService
+
+        result: list[dict[str, JsonValue]] = []
+        for row in await context_repo.for_user(self.db, user_id=user_id):
+            ctx = await PrincipalService(self.db).for_member(
+                organization_id=row.organization_id, user_id=user_id
+            )
+            if ctx is None:
+                continue
+            if row.source_key.startswith(("conversation:", "part:")):
+                conversation_id = UUID(row.source_key.split(":")[1])
+                if conversation_id not in await ConversationService(
+                    self.db
+                ).visible_conversation_ids(ctx, {conversation_id}):
+                    continue
+            result.append(
+                TypeAdapter(dict[str, JsonValue]).validate_python(
+                    {
+                        "organization_id": str(row.organization_id),
+                        "source_key": row.source_key,
+                        "payload": row.payload,
+                    }
+                )
+            )
+        return result
+
     async def export(
-        self, user_id: UUID, *, actor_user_id: UUID, reason: str | None = None
+        self,
+        user_id: UUID,
+        *,
+        actor_user_id: UUID,
+        reason: str | None = None,
+        mfa_verified: bool = False,
     ) -> PersonalDataExport:
         """Everything this deployment holds about `user_id`, as one document.
 
@@ -219,6 +357,8 @@ class PersonalDataService:
             user_id: Whose data.
             actor_user_id: Who is asking. The same person, or an app admin.
             reason: Why, recorded when an administrator exports somebody else's.
+            mfa_verified: Trusted current-session proof for a self-export. Protected
+                organization content refuses the entire export without it.
         """
         user = await user_repo.get_by_id(self.db, user_id)
         if user is None:
@@ -226,28 +366,51 @@ class PersonalDataService:
 
             raise NotFoundError(message="User not found", details={"user_id": user_id})
 
-        conversations = await personal_data_repo.conversations_of(self.db, user_id)
+        content_mfa = _ExportContentMfa(
+            self.db, required=actor_user_id == user_id and not mfa_verified
+        )
+        conversations = await content_mfa.rows(
+            await personal_data_repo.conversations_of(self.db, user_id)
+        )
         conversation_ids = [conversation.id for conversation in conversations]
         await self._refuse_if_too_large(conversation_ids, user_id=user_id)
         messages = await personal_data_repo.messages_in(self.db, conversation_ids, user_id=user_id)
         profile = personal_data_repo.as_rows([user], _PROFILE_FIELDS)[0]
         profile["id"] = str(user.id)
+        # The identity provider's username, which links their Matrix account
+        # (#3736): held about them, so theirs to see.
+        profile["oidc_username"] = await oidc_username_repo.current_of(self.db, user_id=user_id)
+        ratings = await personal_data_repo.ratings_of(self.db, user_id)
+        if content_mfa.required:
+            provenance = await personal_data_repo.organizations_for_messages(
+                self.db, [rating.message_id for rating in ratings]
+            )
+            for rating in ratings:
+                await content_mfa.organization(provenance[rating.message_id])
         export = PersonalDataExport(
             private_task_history=[
                 PrivateTaskHistoryExport.model_validate(row)
-                for row in await personal_data_repo.private_task_history_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.private_task_history_of(self.db, user_id)
+                )
             ],
             private_task_schemas=[
                 PrivateTaskSchemaExport.model_validate(row)
-                for row in await personal_data_repo.private_task_schemas_of(self.db, user_id)
+                for row in await content_mfa.task_schemas(
+                    await personal_data_repo.private_task_schemas_of(self.db, user_id)
+                )
             ],
             private_task_boards=[
                 PrivateTaskBoardExport.model_validate(row)
-                for row in await personal_data_repo.private_task_boards_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.private_task_boards_of(self.db, user_id)
+                )
             ],
             private_task_records=[
                 PrivateTaskRecordExport.model_validate(row)
-                for row in await personal_data_repo.private_task_records_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.private_task_records_of(self.db, user_id)
+                )
             ],
             connected_accounts=[
                 ConnectedAccountExport.model_validate(row)
@@ -255,81 +418,123 @@ class PersonalDataService:
             ],
             coding_task_changes=[
                 CodingTaskChangeExport.model_validate(row)
-                for row in await personal_data_repo.coding_changes_in(self.db, conversation_ids)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.coding_changes_in(self.db, conversation_ids)
+                )
             ],
             outcomes=[
                 OutcomeExport.model_validate(row)
-                for row in await personal_data_repo.outcomes_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.outcomes_of(self.db, user_id)
+                )
             ],
             phone_case_attempts=[
                 PhoneCaseAttemptExport.model_validate(row)
-                for row in await personal_data_repo.phone_case_attempts_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.phone_case_attempts_of(self.db, user_id)
+                )
             ],
             phone_contacts=[
                 PhoneContactExport.model_validate(row)
-                for row in await personal_data_repo.phone_contacts_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.phone_contacts_of(self.db, user_id)
+                )
             ],
             phone_calls=[
                 PhoneCallExport.model_validate(row)
-                for row in await personal_data_repo.phone_calls_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.phone_calls_of(self.db, user_id)
+                )
             ],
             project_trackers=[
                 ProjectTrackingExport.model_validate(row)
-                for row in await personal_data_repo.project_trackers_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.project_trackers_of(self.db, user_id)
+                )
             ],
             routine_sources=[
                 RoutineSourceExport.model_validate(row)
-                for row in await personal_data_repo.routine_sources_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.routine_sources_of(self.db, user_id)
+                )
             ],
             routine_health=[
                 RoutineHealthExport.model_validate(row)
-                for row in await personal_data_repo.routine_health_of(self.db, user_id)
+                for row in await content_mfa.rows(
+                    await personal_data_repo.routine_health_of(self.db, user_id)
+                )
             ],
             routine_device_waits=[
                 RoutineDeviceWaitExport.model_validate(wait)
-                for wait in await personal_data_repo.routine_device_waits_of(self.db, user_id)
+                for wait in await content_mfa.rows(
+                    await personal_data_repo.routine_device_waits_of(self.db, user_id)
+                )
             ],
             routine_deliveries=[
                 RoutineAnswerExport.model_validate(receipt)
-                for receipt in await personal_data_repo.routine_deliveries_of(self.db, user_id)
+                for receipt in await content_mfa.rows(
+                    await personal_data_repo.routine_deliveries_of(self.db, user_id)
+                )
             ],
             exported_at=datetime.now(UTC),
             profile=profile,
             conversations=personal_data_repo.as_rows(conversations, _CONVERSATION_FIELDS),
             messages=personal_data_repo.as_rows(messages, _MESSAGE_FIELDS),
-            tool_calls=personal_data_repo.as_rows(
-                await personal_data_repo.tool_calls_in(
-                    self.db, [message.id for message in messages]
-                ),
-                _TOOL_CALL_FIELDS,
+            tool_calls=[
+                exported
+                for row in personal_data_repo.as_rows(
+                    await personal_data_repo.tool_calls_in(
+                        self.db, [message.id for message in messages]
+                    ),
+                    _TOOL_CALL_FIELDS,
+                )
+                if (exported := view_exported_call(row)) is not None
+            ],
+            memberships=await content_mfa.memberships(
+                await personal_data_repo.memberships_of(self.db, user_id)
             ),
-            memberships=await personal_data_repo.memberships_of(self.db, user_id),
-            ratings=personal_data_repo.as_rows(
-                await personal_data_repo.ratings_of(self.db, user_id), _RATING_FIELDS
+            personal_work_context=await content_mfa.work_context(await self._work_context(user_id)),
+            ratings=personal_data_repo.as_rows(ratings, _RATING_FIELDS),
+            reactions=personal_data_repo.as_rows(
+                await message_reaction_repo.of_user(self.db, user_id), _REACTION_FIELDS
+            ),
+            run_outcomes=personal_data_repo.as_rows(
+                await content_mfa.rows(await run_outcome_repo.reported_by(self.db, user_id)),
+                _OUTCOME_FIELDS,
             ),
             case_verdicts=personal_data_repo.as_rows(
-                await personal_data_repo.verdicts_of(self.db, user_id), _VERDICT_FIELDS
+                await content_mfa.rows(await personal_data_repo.verdicts_of(self.db, user_id)),
+                _VERDICT_FIELDS,
             ),
             scored_answers=personal_data_repo.as_rows(
-                await personal_data_repo.scored_answers_of(self.db, user_id),
+                await content_mfa.rows(
+                    await personal_data_repo.scored_answers_of(self.db, user_id)
+                ),
                 _SCORED_ANSWER_FIELDS,
             ),
             sessions=personal_data_repo.as_rows(
                 await personal_data_repo.sessions_of(self.db, user_id), _SESSION_FIELDS
             ),
             runs=personal_data_repo.as_rows(
-                await personal_data_repo.runs_started_by(self.db, user_id), _RUN_FIELDS
+                await content_mfa.rows(await personal_data_repo.runs_started_by(self.db, user_id)),
+                _RUN_FIELDS,
             ),
             knowledge_searches=personal_data_repo.as_rows(
-                await personal_data_repo.knowledge_searches_of(self.db, user_id),
+                await content_mfa.rows(
+                    await personal_data_repo.knowledge_searches_of(self.db, user_id)
+                ),
                 _KNOWLEDGE_SEARCH_FIELDS,
             ),
             memory=personal_data_repo.as_rows(
-                await personal_data_repo.memory_about(self.db, person_owner_key(user_id)),
+                await content_mfa.rows(
+                    await personal_data_repo.memory_about(self.db, person_owner_key(user_id))
+                ),
                 _MEMORY_FIELDS,
             ),
             memory_claims=personal_data_repo.as_rows(
-                await personal_data_repo.claims_about(self.db, person_owner_key(user_id)),
+                await content_mfa.rows(
+                    await personal_data_repo.claims_about(self.db, person_owner_key(user_id))
+                ),
                 _CLAIM_FIELDS,
             ),
             channel_identities=personal_data_repo.as_rows(
@@ -342,7 +547,10 @@ class PersonalDataService:
                 await personal_data_repo.dashboard_layouts_of(self.db, user_id), _LAYOUT_FIELDS
             ),
             notifications=personal_data_repo.as_rows(
-                await personal_data_repo.notifications_of(self.db, user_id), _NOTIFICATION_FIELDS
+                await content_mfa.notifications(
+                    await personal_data_repo.notifications_of(self.db, user_id)
+                ),
+                _NOTIFICATION_FIELDS,
             ),
             notification_preferences=personal_data_repo.as_rows(
                 await personal_data_repo.notification_preferences_of(self.db, user_id),
@@ -352,9 +560,17 @@ class PersonalDataService:
                 await personal_data_repo.notification_routes_of(self.db, user_id),
                 ("id", "organization_id", "channel", "session_id", "created_at"),
             ),
+            chatgpt_registrations=[
+                ChatGPTRegistrationRead.model_validate(row)
+                for row in await personal_data_repo.chatgpt_registrations_of(self.db, user_id)
+            ],
             personal_model_keys=[
                 PersonalModelKeyRead.model_validate(row)
                 for row in await personal_data_repo.personal_model_keys_of(self.db, user_id)
+            ],
+            personal_model_generations=[
+                PersonalModelGenerationRead.model_validate(row)
+                for row in await personal_data_repo.personal_model_generations_of(self.db, user_id)
             ],
             coding_accounts=personal_data_repo.as_rows(
                 await personal_data_repo.coding_accounts_of(self.db, user_id),
@@ -378,14 +594,18 @@ class PersonalDataService:
                 await personal_data_repo.oauth_grants_of(self.db, user_id), _OAUTH_GRANT_FIELDS
             ),
             case_proposals=personal_data_repo.as_rows(
-                await personal_data_repo.case_proposals_from(self.db, user_id),
+                await content_mfa.rows(
+                    await personal_data_repo.case_proposals_from(self.db, user_id)
+                ),
                 _CASE_PROPOSAL_FIELDS,
             ),
             suggestions=personal_data_repo.as_rows(
-                await personal_data_repo.suggestions_for(self.db, user_id), _SUGGESTION_FIELDS
+                await content_mfa.rows(await personal_data_repo.suggestions_for(self.db, user_id)),
+                _SUGGESTION_FIELDS,
             ),
             watches=personal_data_repo.as_rows(
-                await personal_data_repo.watches_of(self.db, user_id), _WATCH_FIELDS
+                await content_mfa.rows(await personal_data_repo.watches_of(self.db, user_id)),
+                _WATCH_FIELDS,
             ),
         )
 
@@ -500,6 +720,16 @@ class PersonalDataService:
             self.db, user_id, placeholder=ANONYMISED_CASE_INPUT
         )
         case_copies = await personal_data_repo.purge_case_copies(self.db, [*anonymised, *scrubbed])
+        search_winners = await personal_data_repo.clear_agent_search_winners(
+            self.db, [*anonymised, *scrubbed]
+        )
+        search_variants = await personal_data_repo.clear_search_variant_text(
+            self.db, [*anonymised, *scrubbed]
+        )
+        search_winners += await personal_data_repo.clear_skill_search_winners(
+            self.db, [*anonymised, *scrubbed]
+        )
+        attempt_notes = await personal_data_repo.clear_attempt_notes_of(self.db, user_id)
         case_notes = await personal_data_repo.clear_case_notes_of(
             self.db, user_id, comments=comments
         )
@@ -515,6 +745,9 @@ class PersonalDataService:
         await personal_data_repo.purge_routine_authority(self.db, user_id)
         notes = await personal_data_repo.purge_memory_about(self.db, person_owner_key(user_id))
         await personal_data_repo.forget_all_system_runs_of(self.db, user_id)
+        from app.services.sandbox_workspace import SandboxWorkspaceService
+
+        await SandboxWorkspaceService(self.db).purge_personal_coding(user_id=user_id)
         workspaces = await personal_data_repo.purge_workspaces_of(
             self.db, person_owner_key(user_id)
         )
@@ -522,6 +755,7 @@ class PersonalDataService:
         gap_reasons = await personal_data_repo.clear_gap_reasons_of(self.db, user_id)
         scored_answers = await personal_data_repo.purge_scored_answers_of(self.db, user_id)
         case_proposals = await personal_data_repo.delete_case_proposals_of(self.db, user_id)
+        table_authorship = await personal_data_repo.forget_table_authorship_of(self.db, user_id)
         # Last: which runs answered them through a chat account is read through the link.
         identities = await personal_data_repo.purge_identities_of(self.db, user_id)
         purged = PersonalDataPurge(
@@ -531,6 +765,9 @@ class PersonalDataService:
             dataset_cases=dataset_cases,
             anonymised_cases=len(anonymised),
             case_copies=case_copies,
+            search_variants=search_variants,
+            search_winners=search_winners,
+            attempt_notes=attempt_notes,
             history_turns=len(scrubbed),
             case_notes=case_notes,
             evidence_quotes=evidence_quotes,
@@ -539,6 +776,7 @@ class PersonalDataService:
             knowledge_gap_reasons=gap_reasons,
             scored_answers=scored_answers,
             case_proposals=case_proposals,
+            table_authorship=table_authorship,
         )
         if any(purged.model_dump().values()):
             logger.info(

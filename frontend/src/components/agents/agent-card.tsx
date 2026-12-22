@@ -1,9 +1,14 @@
 "use client";
 
+import { PhoneResourceRow } from "@/components/ui/phone-resource-row";
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
+
+import { IconTooltip } from "@/components/ui/tooltip";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import {
   ArchiveRestore,
+  CircleAlert,
   Archive,
   Building2,
   Copy,
@@ -16,18 +21,28 @@ import {
 } from "lucide-react";
 
 import { AgentAvatar } from "@/components/agents/agent-avatar";
-import { AgentStatusBadge } from "@/components/agents/status-badge";
+import { AGENT_LABEL, AGENT_RING } from "@/components/agents/status-badge";
 import { SystemAgentBadge } from "@/components/agents/system-agent-badge";
 import {
   Badge,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+  ResourceCard,
+  ResourceCardHeader,
+  ResourceCardDescription,
+  ResourceCardFooter,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuItemText,
-  DESCRIBED_ITEM,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui";
+import { StatusRing } from "@/components/ui/status-ring";
 import { ROUTES } from "@/lib/constants";
 import { cn, formatDate } from "@/lib/utils";
 import { isSystemAgent } from "@/lib/system-agents";
@@ -72,21 +87,21 @@ export interface AgentCardActions {
 /**
  * One agent in the gallery.
  *
- * The whole card is the link to the builder, and the menu sits outside it -
+ * The whole card links to the agent profile, and the menu sits outside it -
  * nesting a button inside an anchor produces an element that navigates when you
  * meant to open a menu, and a nested interactive is invalid to a screen reader
  * besides.
  */
 export function AgentCard({
   agent,
-  canEdit,
+  canCreate,
   actions,
   busy,
   footer,
   attention,
 }: {
   agent: Agent;
-  canEdit: boolean;
+  canCreate: boolean;
   /** The card's menu - duplicate, archive, delete. Absent for an agent the platform owns. */
   actions?: AgentCardActions;
   busy?: boolean;
@@ -99,69 +114,98 @@ export function AgentCard({
   const tc = useTranslations("common");
   const locale = useLocale();
   const archived = agent.status === "archived";
+  const editable = agent.can_edit === true;
+  const canDuplicate = canCreate && agent.can_view_configuration === true;
+  const labelled = isSystemAgent(agent.kind) || footer !== undefined;
+  const tAudience = useTranslations("audience");
+  const access = accessSummary(agent, t, tAudience);
+  const avatar = (
+    <StatusRing tone={AGENT_RING[agent.status]} label={t(AGENT_LABEL[agent.status])}>
+      <AgentAvatar
+        agentId={agent.id}
+        slug={agent.slug}
+        hasAvatar={agent.has_avatar}
+        colorSlot={agent.avatar_color}
+        size="lg"
+        className="max-md:size-10"
+      />
+    </StatusRing>
+  );
+  if (usePhoneLayout()) {
+    return (
+      <PhoneResourceRow
+        name={agent.name}
+        href={ROUTES.AGENT_DETAIL(agent.id)}
+        label={tc("openNamed", { name: agent.name })}
+        data-agent-id={agent.id}
+        data-tour={editable ? "agent-card-edit" : undefined}
+        busy={busy}
+        avatar={avatar}
+        access={access}
+        actions={attention ? <AttentionBadge attention={attention} /> : undefined}
+      />
+    );
+  }
 
   return (
     <div className="h-full">
-      <div
-        className={cn(
-          "border-border bg-card relative flex h-full flex-col rounded-xl border p-4 transition-colors",
-          "hover:border-foreground/25",
-          busy && "pointer-events-none opacity-50",
-        )}
+      <ResourceCard
+        className={cn("max-sm:min-h-0 max-sm:p-3.5", busy && "pointer-events-none opacity-50")}
       >
         <Link
           href={ROUTES.AGENT_DETAIL(agent.id)}
+          data-tour={editable ? "agent-card-edit" : undefined}
+          data-agent-id={agent.id}
           className="focus-visible:ring-ring absolute inset-0 rounded-xl outline-none focus-visible:ring-2"
           aria-label={tc("openNamed", { name: agent.name })}
         />
 
-        <div className="pointer-events-none relative mb-3 grid grid-cols-[auto_minmax(0,1fr)] items-start gap-3">
-          <AgentAvatar
-            agentId={agent.id}
-            slug={agent.slug}
-            hasAvatar={agent.has_avatar}
-            colorSlot={agent.avatar_color}
-            size="lg"
-            className="max-sm:size-12"
-          />
-          <div className="contents">
-            <div className="flex min-w-0 flex-col items-start gap-1.5 sm:flex-row sm:justify-between sm:gap-2">
-              <div className="w-full min-w-0 sm:w-auto">
-                <h3
-                  className={cn(
-                    "text-foreground line-clamp-2 font-semibold break-words",
-                    archived && "text-muted-foreground",
-                  )}
-                >
-                  {agent.name}
-                </h3>
-              </div>
-              <AgentStatusBadge status={agent.status} />
-            </div>
-            <p className="text-foreground/85 col-span-2 line-clamp-2 min-h-[2.5rem] text-sm">
-              {agent.description || t("noDescription")}
-            </p>
-            <div className="col-span-2 flex flex-wrap items-center gap-1.5">
-              <AccessChip agent={agent} />
+        <ResourceCardHeader className="pointer-events-none">
+          {avatar}
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <h3
+              className={cn(
+                "text-foreground line-clamp-2 font-semibold break-words",
+                archived && "text-muted-foreground",
+              )}
+            >
+              {agent.name}
+            </h3>
+            {/* Beside who may use it, so a warning changes no card's height. */}
+            <div className="flex min-w-0 items-center gap-1.5">
+              <AccessChip icon={access.icon} label={access.label} />
               {attention && <AttentionBadge attention={attention} />}
-              {isSystemAgent(agent.kind) &&
-                (agent.system_key ? (
-                  <Badge
-                    variant="secondary"
-                    className="font-normal"
-                    title={t(`defaultBadge.${agent.kind}Hint`)}
-                  >
-                    {t(`defaultBadge.${agent.kind}`)}
-                  </Badge>
-                ) : (
-                  <SystemAgentBadge kind={agent.kind} />
-                ))}
             </div>
           </div>
-          {footer !== undefined && <div className="mt-2">{footer}</div>}
-        </div>
+        </ResourceCardHeader>
+        <ResourceCardDescription className="pointer-events-none max-sm:my-3">
+          {agent.description || t("noDescription")}
+        </ResourceCardDescription>
+        {labelled && (
+          <ResourceCardFooter className="pointer-events-none">
+            {isSystemAgent(agent.kind) &&
+              (agent.system_key ? (
+                <Badge
+                  variant="secondary"
+                  className="font-normal"
+                  title={t(`defaultBadge.${agent.kind}Hint`)}
+                >
+                  {t(`defaultBadge.${agent.kind}`)}
+                </Badge>
+              ) : (
+                <SystemAgentBadge kind={agent.kind} />
+              ))}
+            {footer !== undefined && <div className="w-full text-xs">{footer}</div>}
+          </ResourceCardFooter>
+        )}
 
-        <div className="relative mt-auto flex items-start justify-between gap-2 pt-3">
+        <div
+          className={cn(
+            "relative flex items-center justify-between gap-2 pt-2 sm:items-start sm:pt-3",
+            // Without labels above it, this row closes the card itself.
+            !labelled && "mt-auto border-t",
+          )}
+        >
           <span
             className="text-muted-foreground pointer-events-none py-2 text-xs"
             title={`@${agent.slug}`}
@@ -171,87 +215,77 @@ export function AgentCard({
               : t("neverEdited")}
           </span>
 
-          {canEdit && (
+          {(editable || canDuplicate) && (
             <div className="flex items-center gap-1">
-              <IconAction
-                icon={Pencil}
-                label={tc("editNamed", { name: agent.name })}
-                href={ROUTES.AGENT_DETAIL(agent.id)}
-                // The onboarding coach's return leg points here to reopen the very
-                // agent a guided flow just built — resolved by this id, so a gallery
-                // of many still returns to the right one.
-                agentId={agent.id}
-              />
+              {editable && (
+                <IconAction
+                  icon={Pencil}
+                  label={tc("editNamed", { name: agent.name })}
+                  href={ROUTES.AGENT_DETAIL(agent.id)}
+                />
+              )}
               {actions && (
                 <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <button
-                      type="button"
-                      aria-label={t("moreActionsFor", { name: agent.name })}
-                      className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring touch:min-h-11 touch:min-w-11 inline-flex h-8 w-8 touch-manipulation items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2"
-                    >
-                      <MoreHorizontal className="h-4 w-4" />
-                    </button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-64">
-                    <DropdownMenuItem className={DESCRIBED_ITEM} onSelect={actions.onDuplicate}>
-                      <Copy className="h-4 w-4" />
-                      <DropdownMenuItemText
-                        label={t("duplicate")}
-                        description={t("menuDuplicateHint")}
-                      />
-                    </DropdownMenuItem>
-                    {archived ? (
-                      <DropdownMenuItem className={DESCRIBED_ITEM} onSelect={actions.onRestore}>
-                        <ArchiveRestore className="h-4 w-4" />
-                        <DropdownMenuItemText
-                          label={t("restore")}
-                          description={t("menuRestoreHint")}
-                        />
-                      </DropdownMenuItem>
-                    ) : (
-                      <DropdownMenuItem className={DESCRIBED_ITEM} onSelect={actions.onArchive}>
-                        <Archive className="h-4 w-4" />
-                        <DropdownMenuItemText
-                          label={t("archive")}
-                          description={t("menuArchiveHint")}
-                        />
+                  <IconTooltip label={t("moreActionsFor", { name: agent.name })}>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={t("moreActionsFor", { name: agent.name })}
+                        className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring touch:size-11 inline-flex size-8 touch-manipulation items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2"
+                      >
+                        <MoreHorizontal className="h-4 w-4" />
+                      </button>
+                    </DropdownMenuTrigger>
+                  </IconTooltip>
+                  <DropdownMenuContent align="end" className="w-48">
+                    {canDuplicate && (
+                      <DropdownMenuItem onSelect={actions.onDuplicate}>
+                        <Copy className="h-4 w-4" />
+                        {t("duplicate")}
                       </DropdownMenuItem>
                     )}
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      className={cn(
-                        DESCRIBED_ITEM,
-                        "text-destructive-ink focus:text-destructive-ink",
-                      )}
-                      onSelect={actions.onDelete}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                      <DropdownMenuItemText
-                        label={t("deletePermanently")}
-                        description={t("menuDeleteHint")}
-                      />
-                    </DropdownMenuItem>
+                    {editable && (
+                      <>
+                        {archived ? (
+                          <DropdownMenuItem onSelect={actions.onRestore}>
+                            <ArchiveRestore className="h-4 w-4" />
+                            {t("restore")}
+                          </DropdownMenuItem>
+                        ) : (
+                          <DropdownMenuItem onSelect={actions.onArchive}>
+                            <Archive className="h-4 w-4" />
+                            {t("archive")}
+                          </DropdownMenuItem>
+                        )}
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          className="text-destructive-ink focus:text-destructive-ink"
+                          onSelect={actions.onDelete}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                          {t("deletePermanently")}
+                        </DropdownMenuItem>
+                      </>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
               )}
             </div>
           )}
         </div>
-      </div>
+      </ResourceCard>
     </div>
   );
 }
 
-function AccessChip({ agent }: { agent: Agent }) {
-  const t = useTranslations("agents");
-  const tAudience = useTranslations("audience");
-  const { icon: Icon, label } = accessSummary(agent, t, tAudience);
+function AccessChip({ icon: Icon, label }: { icon: LucideIcon; label: string }) {
   return (
-    <Badge variant="outline" className="text-muted-foreground gap-1 font-normal">
-      <Icon className="h-3 w-3" aria-hidden />
-      {label}
-    </Badge>
+    <span className="text-muted-foreground flex min-w-0 items-center gap-1.5 text-xs">
+      <Icon className="size-3 shrink-0" aria-hidden />
+      <span className="truncate" title={label}>
+        {label}
+      </span>
+    </span>
   );
 }
 
@@ -259,37 +293,59 @@ function IconAction({
   icon: Icon,
   label,
   href,
-  agentId,
 }: {
   icon: LucideIcon;
   label: string;
   href: string;
-  agentId: string;
 }) {
   return (
     <Link
       href={href}
       aria-label={label}
       title={label}
-      data-tour="agent-card-edit"
-      data-agent-id={agentId}
-      className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring touch:min-h-11 touch:min-w-11 inline-flex h-8 w-8 touch-manipulation items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2"
+      className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring touch:size-11 inline-flex size-8 touch-manipulation items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2 max-md:hidden"
     >
       <Icon className="h-4 w-4" />
     </Link>
   );
 }
 
-/** Describes the signal; opening any part of the card still opens the builder. */
+/** A small, keyboard- and touch-readable signal with the concrete reasons. */
 function AttentionBadge({ attention }: { attention: AgentAttention }) {
   const tAttention = useTranslations("attention");
+  const reasons = attentionParts(attention, tAttention).join(" · ");
+  const label = `${tAttention("badge")}: ${reasons}`;
+  const content = (
+    <>
+      <p className="font-medium">{tAttention("badge")}</p>
+      <p>{reasons}</p>
+    </>
+  );
   return (
-    <Badge
-      variant="warning"
-      className="font-normal"
-      title={attentionParts(attention, tAttention).join(" · ")}
-    >
-      {tAttention("badge")}
-    </Badge>
+    <TooltipProvider delayDuration={150}>
+      <Popover>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                aria-label={label}
+                title={reasons}
+                className="text-warning-ink focus-visible:outline-ring hover:bg-warning/10 pointer-events-auto relative -my-1 inline-flex size-6 shrink-0 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 max-md:size-11"
+              >
+                <CircleAlert className="size-4" aria-hidden />
+              </button>
+            </PopoverTrigger>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-xs space-y-1">{content}</TooltipContent>
+        </Tooltip>
+        <PopoverContent
+          className="max-w-[calc(100vw-2rem)] space-y-1 text-sm"
+          onOpenAutoFocus={(event) => event.preventDefault()}
+        >
+          {content}
+        </PopoverContent>
+      </Popover>
+    </TooltipProvider>
   );
 }

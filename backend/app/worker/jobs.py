@@ -15,10 +15,12 @@ too; see `app.db.models.background_job`.
 import enum
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Literal, Self
 from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic_ai.tools import ToolUIVisibility
 
 
 class Pool(enum.StrEnum):
@@ -56,12 +58,31 @@ class WakeTask(Payload):
     revision: int = Field(ge=1)
 
 
+class CollectAppTaskRun(Payload):
+    """An App task's run that ended: its delivered files go where the task keeps them."""
+
+    organization_id: UUID
+    run_id: UUID
+
+
 class RevertCodingTask(Payload):
     organization_id: UUID
     change_id: UUID
     user_id: UUID
     claim_id: UUID
     api_key_id: UUID | None = None
+
+
+class ConversationEnvironmentPayload(Payload):
+    environment_id: UUID
+    organization_id: UUID
+    revision: int = Field(ge=1)
+
+
+class PortableTransferPayload(Payload):
+    operation_id: UUID
+    organization_id: UUID
+    revision: int = Field(ge=1)
 
 
 class MoveProjectWorkspacePayload(Payload):
@@ -92,6 +113,23 @@ class ChannelDelivery(Payload):
     payload: dict[str, JsonValue]
 
 
+class WhatsAppDelivery(Payload):
+    organization_id: UUID
+    bot_id: UUID
+    authorization_generation: UUID | None = None
+    chat_id: str = Field(max_length=255, repr=False)
+    messages_json: str = Field(max_length=4 * 1024 * 1024, repr=False)
+
+
+class WhatsAppWindowRefusal(Payload):
+    organization_id: UUID
+    bot_id: UUID
+    authorization_generation: UUID | None = None
+    chat_id: str = Field(max_length=255, repr=False)
+    run_id: UUID
+    at: datetime | None = None
+
+
 class ChannelMessageFile(Payload):
     filename: str
     mime_type: str
@@ -109,7 +147,9 @@ class ChannelMessage(Payload):
     organization_id: UUID
     bot_id: UUID
     authorization_generation: UUID
-    platform: Literal["slack", "telegram", "mattermost", "teams", "discord", "matrix"]
+    platform: Literal[
+        "slack", "telegram", "mattermost", "teams", "discord", "matrix", "google_chat"
+    ]
     platform_user_id: str
     server_url: str = ""
     platform_chat_id: str
@@ -128,11 +168,57 @@ class ChannelMessage(Payload):
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+class ChannelPress(Payload):
+    """A press on an approval or a question, to continue its run in the chat's queue.
+
+    The press as the platform reported it, acknowledged before it was queued. Its
+    acknowledgement and form handles are left out: Discord's is the interaction's
+    own bearer token, and settling a prompt needs neither. `server_url` is the
+    bot's Matrix server, so erasing a person finds their queued presses.
+    """
+
+    organization_id: UUID
+    bot_id: UUID
+    authorization_generation: UUID
+    prompt_id: UUID
+    platform: str = Field(max_length=32)
+    platform_user_id: str = Field(max_length=255)
+    server_url: str = ""
+    platform_chat_id: str = Field(max_length=512)
+    value: str = Field(max_length=256)
+    platform_username: str | None = None
+    message_id: str | None = None
+    prompt_text: str | None = Field(default=None, max_length=8 * 1024, repr=False)
+    delivery_id: str | None = None
+    locale: str = "en"
+
+
 class EmailDelivery(Payload):
     organization_id: UUID
     bot_id: UUID
     body: str = Field(max_length=25 * 1024 * 1024)
     attachment_handles: list[str] = Field(default_factory=list, max_length=10)
+
+
+class AddressProof(Payload):
+    user_id: UUID
+
+
+SecurityEvent = Literal[
+    "password_changed",
+    "password_reset",
+    "api_key_issued",
+    "application_approved",
+    "device_paired",
+    "credentials_revoked",
+    "earlier_access_ended",
+]
+"""Something lasting that changed on an account, which its address is told about."""
+
+
+class SecurityNotice(Payload):
+    user_id: UUID
+    event: SecurityEvent
 
 
 class ChannelHandbackCall(Payload):
@@ -142,6 +228,7 @@ class ChannelHandbackCall(Payload):
     tool_name: str
     args: dict[str, JsonValue]
     result: str | None = None
+    ui_visibility: ToolUIVisibility | None = None
 
 
 class ChannelHandbackFile(Payload):
@@ -164,6 +251,17 @@ class ChannelHandback(Payload):
     generated_files: frozenset[str] = frozenset()
     notice: bool = False
     attachments: list[ChannelHandbackFile] = Field(default_factory=list)
+
+
+class RoutineChatAnswer(Payload):
+    """Ids only: the answer text and the bot token are read when the job runs."""
+
+    organization_id: UUID
+    trigger_id: UUID
+    run_id: UUID
+    conversation_id: UUID
+    session_id: UUID
+    message_id: UUID
 
 
 class NoPayload(Payload):
@@ -193,6 +291,37 @@ class IngestDocument(Payload):
     replace: bool
     attempt: int
     """Which dispatch of the document this is (#1598) - not the job's attempt."""
+    replace_own_only: bool = False
+    """A retry's replace: only what no *other* row tracks, never another upload's copy."""
+    retry_pictures: bool = False
+
+
+class ReadChatFile(Payload):
+    """Read a chat attachment's text with its organization's (or agent's) document parser.
+
+    `read_by` is the reader the file was set to when this was queued and `read_id` this
+    read's own name on the row; a turn that switched the file to another reader, or
+    queued another read, meanwhile owns the row, and this read settles nothing.
+    """
+
+    file_id: UUID
+    organization_id: UUID
+    read_by: str
+    read_id: UUID
+
+
+class ParseDocument(Payload):
+    """Parse a stored original for a preview: its snapshot, never its vectors.
+
+    `dispatch` is the row's `parse_dispatch` when this job was queued; only this
+    job may settle that parse.
+    """
+
+    rag_document_id: UUID
+    dispatch: UUID
+    collection_name: str
+    filepath: str
+    source_path: str
 
 
 class SyncCollection(Payload):
@@ -218,11 +347,21 @@ class DialPhone(Payload):
     call_id: UUID
 
 
+class DispatchSourceEvent(Payload):
+    organization_id: UUID
+    dispatch_id: UUID
+
+
 class FireTrigger(Payload):
     trigger_id: UUID
     source_policy_id: UUID | None = None
     activation_id: UUID | None = None
     event_context: str | None = None
+    # Older workers reject unknown keys, even JSON null.
+    event_source_id: UUID | None = Field(
+        default=None, exclude_if=lambda source_id: source_id is None
+    )
+    event_prompt_key: str | None = Field(default=None, exclude_if=lambda key: key is None)
     claimed_at: datetime | None = None
     """The `fire_in_flight_since` the scheduled claim stamped - its claim ticket."""
 
@@ -232,9 +371,47 @@ class DeliverRoutineAnswer(Payload):
     run_id: UUID
 
 
+class NotifyWebChatCompletion(Payload):
+    organization_id: UUID
+    run_id: UUID
+
+
 class ConversationTaskJob(Payload):
     task_id: UUID
     organization_id: UUID
+
+
+class ContinueWebChat(Payload):
+    """A web chat run whose last parked call a person decided: continue it as them."""
+
+    organization_id: UUID
+    run_id: UUID
+    decider_user_id: UUID
+    impersonator_id: UUID | None
+    approval_id: UUID
+    """The decision that queued this, so a run that moved on since is left alone."""
+
+
+class FillColumn(Payload):
+    """Fill the next cells of one column's fill (#3900); the fill row holds its queue."""
+
+    organization_id: UUID
+    fill_id: UUID
+
+
+class ImportTableFile(Payload):
+    """Import the next rows of a CSV file into a table; the import row holds where it got."""
+
+    organization_id: UUID
+    import_id: UUID
+
+
+class CommentReply(Payload):
+    """Where a run asked from a record comment posts its answer (#3900)."""
+
+    table_id: UUID
+    record_id: UUID
+    thread_id: UUID
 
 
 class RunAgent(Payload):
@@ -249,12 +426,48 @@ class RunAgent(Payload):
     conversation_id: UUID
     environment_id: UUID | None
     file_ids: list[UUID]
+    project_execution_target: Literal["agent", "project"] | None = Field(
+        default=None, exclude_if=lambda target: target is None
+    )
     digest: str
     """The request's fingerprint: an idempotent retry must send the same one."""
+    execution_token: UUID | None = Field(default=None, exclude_if=lambda token: token is None)
+    """Transient claim metadata, never stored: a worker may steer only its own live attempt."""
+    steer_target: UUID | None = Field(default=None, exclude_if=lambda target: target is None)
+    """The compatible attempt running when this message arrived. Otherwise a normal turn."""
+    reply: CommentReply | None = Field(default=None, exclude_if=lambda reply: reply is None)
+    """For a run asked from a record comment: the thread its answer is posted to."""
+    app_task_id: UUID | None = Field(default=None, exclude_if=lambda task: task is None)
+    """The App task an App's agent action ran for (#3898); its status follows the run."""
+    app_submission_id: UUID | None = Field(
+        default=None, exclude_if=lambda submission: submission is None
+    )
+    """The task's submission this run is: only the latest one sets the task's status."""
+    artifact_id: UUID | None = Field(default=None, exclude_if=lambda artifact: artifact is None)
+    """The App whose agent action asked for this run: the only page that may read it."""
+    parks_questions: bool = Field(default=False, exclude_if=lambda parks: not parks)
+    """Park on an `ask_user` question for the person to answer later, as an App's run does."""
+    quotes_others: bool = Field(default=False, exclude_if=lambda quotes: not quotes)
+    """The prompt quotes what other people wrote - a record's document asked to be
+    drafted into - so the run reaches nothing personal and every write waits."""
 
 
 class AdvanceImprovement(Payload):
     """One short, restartable transition; paid work runs in its own child job."""
+
+    run_id: UUID
+    organization_id: UUID
+
+
+class SearchImprovement(Payload):
+    """One unit of a search attempt: a round of proposals, or scoring one variant."""
+
+    run_id: UUID
+    organization_id: UUID
+
+
+class SearchSkillImprovement(Payload):
+    """One unit of a search over a skill's body: a round of proposals, or scoring one variant."""
 
     run_id: UUID
     organization_id: UUID
@@ -288,6 +501,20 @@ class GenerateCases(Payload):
     organization_id: UUID
 
 
+class ExtractCaseKeys(Payload):
+    """One case's keys, drafted by the key extractor from its reference answer."""
+
+    draft_id: UUID
+    organization_id: UUID
+
+
+class ReportKeyCoverage(Payload):
+    """Which of a dataset's keys an agent's sources cover, judged by the source coverage agent."""
+
+    report_id: UUID
+    organization_id: UUID
+
+
 class RunAuthoring(Payload):
     """One Improve or Verify the authoring assistant was asked for."""
 
@@ -299,14 +526,16 @@ class ClassifyGaps(Payload):
     """Answers read for the knowledge gaps of these knowledge bases, as the person who asked.
 
     Without `message_ids`, a knowledge base's newest unread answers, as its
-    Knowledge gaps tab asks; with them, those answers alone, as an improvement
-    session sorts the answers it found bad.
+    Knowledge gaps tab asks; with them, and with `eval_run_ids`, those answers
+    alone, as an improvement session sorts the answers it found bad.
     """
 
     organization_id: UUID
     knowledge_base_ids: list[UUID] = Field(max_length=50)
     user_id: UUID
     message_ids: list[UUID] | None = Field(default=None, max_length=500)
+    eval_run_ids: list[UUID] | None = Field(default=None, max_length=500)
+    """A session's failed training answers from evals, by the run that gave each."""
     improvement_run_id: UUID | None = None
 
 
@@ -317,6 +546,8 @@ class DraftTopic(Payload):
     topic_id: UUID
     user_id: UUID | None
     api_key_id: UUID | None = None
+    quoted_usd: Decimal | None = Field(default=None, ge=0)
+    """The price the person agreed to, rechecked before the drafter runs."""
 
 
 class DispatchWorkflowNode(Payload):
@@ -341,6 +572,19 @@ class ThinkForPerson(Payload):
 
     organization_id: UUID
     user_id: UUID
+    refresh_open: bool = False
+
+
+class LearnFromCorrection(Payload):
+    """A person's edit of one part of an agent's draft, to be read for a writing preference (#3959)."""
+
+    organization_id: UUID
+    user_id: UUID
+    conversation_id: UUID
+    tool_call_id: str = Field(max_length=100)
+    version: int = Field(ge=0)
+    field: int = Field(ge=0)
+    text: str
 
 
 class ExtractMemory(Payload):
@@ -357,6 +601,28 @@ class ExtractMemory(Payload):
         if self.audience_room_key is not None and self.audience_user_id is None:
             raise ValueError("Room capture requires the runner's admitted person")
         return self
+
+
+class DeliverMemoryInbox(Payload):
+    """Recheck and deliver one shared memory transition."""
+
+    organization_id: UUID
+    claim_id: UUID
+    previous_id: UUID
+    rule_version: int
+    policy_version: int
+    revision_at: datetime
+    change: Literal["changed", "cancelled", "review"]
+    source: Literal["gmail", "webhook", "reviewed"]
+    source_event_id: UUID | None = None
+
+
+class BackfillMemoryObjects(Payload):
+    """One bounded step of a backfill requested by an organization owner."""
+
+    organization_id: UUID
+    requested_by: UUID
+    cutoff: datetime
 
 
 class LookThroughWatch(Payload):
@@ -406,6 +672,42 @@ class BasePurge(Payload):
     tenant: UUID | None = Field(default=None, exclude_if=lambda tenant: tenant is None)
     """The base's vector tenant, which an unfiled chunk is matched by - `None`
     for the deployment-wide one."""
+
+
+class WipeSubscriptionAccounts(Payload):
+    """Gateway scopes whose sign-ins go: members who left, organizations deleted.
+
+    Scopes rather than people, because the organization may already be gone."""
+
+    scopes: list[str] = Field(min_length=1)
+
+
+class RetireDropboxGrant(Payload):
+    """A Dropbox grant AgenticOS stopped using, sealed under its organization, to revoke after commit."""
+
+    organization_id: UUID
+    sealed: str = Field(repr=False)
+    """The whole credential, sealed as the vault row held it. Blanked when the job ends."""
+    key_version: int = Field(ge=1)
+    reason: Literal["replaced", "deleted", "unclaimed"]
+    name: str = Field(max_length=128)
+    """The credential's name, or the name typed before authorizing."""
+    secret_id: UUID | None = None
+    """The vault row; none for an unclaimed hold."""
+    member_id: UUID | None = None
+    """The hold's owner, only for `unclaimed`: the key of the lock a Save shares."""
+
+    @model_validator(mode="after")
+    def _an_unclaimed_grant_belongs_to_a_member_not_a_row(self) -> Self:
+        if (self.reason == "unclaimed") != (self.member_id is not None and self.secret_id is None):
+            raise ValueError("Only an unclaimed grant names its member, and it names no row")
+        return self
+
+
+class DropboxGrantRetired(Payload):
+    """What a retirement found: revoked now or earlier, or kept because a credential holds it."""
+
+    status: Literal["revoked", "kept"]
 
 
 class DiscardVectorDocument(Payload):
@@ -515,6 +817,27 @@ INGEST_DOCUMENT = Task(
     priority=Priority.INTERACTIVE,
     cancellable=False,
 )
+# One attempt: a preview is asked for by somebody watching it, and a failed one
+# is parsed again from the console rather than behind their back.
+PARSE_DOCUMENT = Task(
+    kind="parse-document",
+    payload_type=ParseDocument,
+    pool=Pool.INGEST,
+    max_attempts=1,
+    timeout=timedelta(hours=1),
+    priority=Priority.INTERACTIVE,
+    cancellable=False,
+)
+# Two attempts, as ingestion: a parser that is down may be up for the second, and a
+# person is waiting on the file in the composer either way.
+READ_CHAT_FILE = Task(
+    kind="read-chat-file",
+    payload_type=ReadChatFile,
+    pool=Pool.INGEST,
+    max_attempts=2,
+    timeout=timedelta(hours=1),
+    priority=Priority.INTERACTIVE,
+)
 SYNC_COLLECTION = Task(
     kind="sync-collection",
     payload_type=SyncCollection,
@@ -537,9 +860,35 @@ SYNC_SOURCE = Task(
 # and a worker that died under it may already have paid for its model calls and
 # made its tools' side effects. The dead job waits on Admin -> Background jobs,
 # where somebody who knows what the run did can retry it.
+# One sign-in link to the account's own address. It is minted when the job runs, so a
+# link is valid only once the job, not the request that queued it, has committed.
+SEND_ADDRESS_PROOF = Task(
+    kind="send-address-proof",
+    payload_type=AddressProof,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(minutes=2),
+    priority=Priority.INTERACTIVE,
+)
+SEND_SECURITY_NOTICE = Task(
+    kind="send-security-notice",
+    payload_type=SecurityNotice,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(minutes=2),
+    priority=Priority.INTERACTIVE,
+)
 WAKE_TASK = Task(
     kind="wake-task",
     payload_type=WakeTask,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(seconds=60),
+    priority=Priority.SCHEDULED,
+)
+DISPATCH_SOURCE_EVENT = Task(
+    kind="dispatch-source-event",
+    payload_type=DispatchSourceEvent,
     pool=Pool.SYSTEM,
     max_attempts=3,
     timeout=timedelta(seconds=60),
@@ -600,6 +949,61 @@ RETURN_CONVERSATION_TASK = Task(
 # One attempt: a run a worker died under has already spent, and a second would
 # run the agent again - its model calls and its tools' side effects with it. The
 # caller reads `failed` and decides; that is what idempotency keys are for.
+# Two attempts where `RUN_AGENT` allows one, because a second attempt cannot run
+# the agent twice: the continuation claims the parked run and goes ahead only
+# while it still waits on this decision. A worker that died before the run moved
+# on leaves it waiting, and the second attempt continues it; one that died after
+# leaves it `running`, for the stale-run sweep, and the second attempt does nothing.
+# An attempt that fails before the run moved on rolls back, so the same holds.
+CONTINUE_WEB_CHAT = Task(
+    kind="continue-web-chat",
+    payload_type=ContinueWebChat,
+    pool=Pool.AGENT,
+    max_attempts=2,
+    timeout=timedelta(hours=3),
+    priority=Priority.INTERACTIVE,
+)
+
+NOTIFY_WEB_CHAT_COMPLETION = Task(
+    kind="notify-web-chat-completion",
+    payload_type=NotifyWebChatCompletion,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(minutes=2),
+    priority=Priority.INTERACTIVE,
+)
+
+
+# A batch of an agent column's cells, one agent run each. Each cell is written and
+# taken off the fill's queue in one transaction, so a worker that died mid-batch loses
+# no cell and writes none twice; the cell it was on runs again, which may pay for that
+# one model call twice. A batch ends after `CELLS_PER_JOB` cells and queues the next.
+FILL_COLUMN = Task(
+    kind="fill-column",
+    payload_type=FillColumn,
+    pool=Pool.AGENT,
+    max_attempts=3,
+    timeout=timedelta(minutes=30),
+    priority=Priority.SCHEDULED,
+)
+# A batch of rows at a time, each in its own transaction with the offset it reached,
+# then the next batch queued: a retry re-reads nothing already written.
+IMPORT_TABLE_FILE = Task(
+    kind="import-table-file",
+    payload_type=ImportTableFile,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(minutes=10),
+    priority=Priority.BULK,
+)
+SWEEP_TABLE_IMPORTS = Task(
+    kind="sweep-table-imports",
+    payload_type=Tick,
+    pool=Pool.SYSTEM,
+    max_attempts=1,
+    timeout=timedelta(minutes=5),
+    priority=Priority.BULK,
+)
 RUN_AGENT = Task(
     kind="run-agent",
     payload_type=RunAgent,
@@ -666,6 +1070,24 @@ GENERATE_CASES = Task(
     priority=Priority.INTERACTIVE,
     cancellable=False,
 )
+EXTRACT_CASE_KEYS = Task(
+    kind="extract-case-keys",
+    payload_type=ExtractCaseKeys,
+    pool=Pool.AGENT,
+    max_attempts=1,
+    timeout=timedelta(minutes=10),
+    priority=Priority.INTERACTIVE,
+    cancellable=False,
+)
+REPORT_KEY_COVERAGE = Task(
+    kind="report-key-coverage",
+    payload_type=ReportKeyCoverage,
+    pool=Pool.AGENT,
+    max_attempts=1,
+    timeout=timedelta(minutes=20),
+    priority=Priority.INTERACTIVE,
+    cancellable=False,
+)
 # One attempt, like `RUN_AGENT`: `dispatch_outbox`, not the job, holds a node's
 # position, and a second attempt of the same job could only find its claim held.
 # Re-running a node is the workflow reconciler's call, made from `node_attempts`.
@@ -707,6 +1129,40 @@ EXTRACT_MEMORY = Task(
     pool=Pool.AGENT,
     max_attempts=1,
     timeout=timedelta(minutes=5),
+    priority=Priority.BULK,
+)
+# One attempt for the same reason as EXTRACT_MEMORY: a lost lesson costs nothing
+# the person cannot teach again, and a retry would pay for the same read twice.
+LEARN_FROM_CORRECTION = Task(
+    kind="learn-from-correction",
+    payload_type=LearnFromCorrection,
+    pool=Pool.AGENT,
+    max_attempts=1,
+    timeout=timedelta(minutes=5),
+    priority=Priority.BULK,
+)
+DELIVER_MEMORY_INBOX = Task(
+    kind="deliver-memory-inbox",
+    payload_type=DeliverMemoryInbox,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(minutes=1),
+    priority=Priority.SCHEDULED,
+)
+SHADOW_MEMORY_INBOX = Task(
+    kind="shadow-memory-inbox",
+    payload_type=DeliverMemoryInbox,
+    pool=Pool.AGENT,
+    max_attempts=1,
+    timeout=timedelta(minutes=3),
+    priority=Priority.BULK,
+)
+BACKFILL_MEMORY_OBJECTS = Task(
+    kind="backfill-memory-objects",
+    payload_type=BackfillMemoryObjects,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(minutes=1),
     priority=Priority.BULK,
 )
 # One attempt, like the nightly look: a model call on the person's limit, and the
@@ -768,6 +1224,30 @@ DISCARD_VECTOR_DOCUMENT = Task(
     priority=Priority.SCHEDULED,
 )
 
+WIPE_SUBSCRIPTION_ACCOUNTS = Task(
+    kind="wipe-subscription-accounts",
+    payload_type=WipeSubscriptionAccounts,
+    pool=Pool.SYSTEM,
+    max_attempts=5,
+    timeout=timedelta(minutes=5),
+    priority=Priority.SCHEDULED,
+)
+
+# Five attempts, as for the other external cleanup: Dropbox may be down for minutes, and
+# the last failure is the admins' notice, so a few retries are worth waiting for.
+RETIRE_DROPBOX_GRANT = Task(
+    kind="retire-dropbox-grant",
+    payload_type=RetireDropboxGrant,
+    pool=Pool.SYSTEM,
+    max_attempts=5,
+    timeout=timedelta(minutes=2),
+    priority=Priority.SCHEDULED,
+    retry_refusal=(
+        "The grant was blanked when this job ended; "
+        "revoke it in the Dropbox account, under Connected apps"
+    ),
+)
+
 ADVANCE_IMPROVEMENT = Task(
     kind="advance-improvement",
     payload_type=AdvanceImprovement,
@@ -777,6 +1257,25 @@ ADVANCE_IMPROVEMENT = Task(
     priority=Priority.INTERACTIVE,
 )
 SWEEP_IMPROVEMENTS = _sweep("sweep-improvements")
+# One attempt: its answers were paid for. A dead job's variant is scored once more
+# when the session next advances, then given up; one unit per organization at a time.
+SEARCH_IMPROVEMENT = Task(
+    kind="search-improvement",
+    payload_type=SearchImprovement,
+    pool=Pool.EVAL,
+    max_attempts=1,
+    timeout=timedelta(minutes=15),
+    priority=Priority.BULK,
+)
+# As an agent's search: one attempt, and one unit per organization across both.
+SEARCH_SKILL_IMPROVEMENT = Task(
+    kind="search-skill-improvement",
+    payload_type=SearchSkillImprovement,
+    pool=Pool.EVAL,
+    max_attempts=1,
+    timeout=timedelta(minutes=15),
+    priority=Priority.BULK,
+)
 ADVANCE_SKILL_IMPROVEMENT = Task(
     kind="advance-skill-improvement",
     payload_type=AdvanceSkillImprovement,
@@ -816,9 +1315,13 @@ SWEEP_SANDBOX_OPERATIONS = _sweep("sweep-sandbox-operations")
 SWEEP_MCP_CONNECTIONS = _sweep("sweep-mcp-connections")
 SYNC_DISCORD_ROLES = _sweep("sync-discord-roles")
 EXPIRE_APPROVALS = _sweep("expire-approvals")
+WHATSAPP_NUDGES = _sweep("whatsapp-nudges")
 EXPIRE_INVITATIONS = _sweep("expire-invitations")
+SWEEP_REFRESH_HISTORY = _sweep("sweep-refresh-history")
+EXPIRE_CASE_KEY_DRAFTS = _sweep("expire-case-key-drafts")
 REAP_STALE_RUNS = _sweep("reap-stale-runs")
 SWEEP_TEARDOWN_RESERVATIONS = _sweep("sweep-teardown-reservations")
+SWEEP_PAGE_UPLOADS = _sweep("sweep-page-uploads")
 SWEEP_RAG_SCRATCH = _sweep("sweep-rag-scratch")
 APPLY_RETENTION = _sweep("apply-retention", timeout=timedelta(hours=2))
 SWEEP_NOTIFICATIONS = _sweep("sweep-notifications")
@@ -832,6 +1335,7 @@ WORKFLOW_DISPATCH_POLL = _sweep("workflow-dispatch-poll", timeout=timedelta(minu
 WORKFLOW_RECONCILE = _sweep("workflow-reconcile", timeout=timedelta(minutes=5))
 WORKFLOW_SCHEDULES_CHECK = _sweep("workflow-schedules-check", timeout=timedelta(minutes=5))
 WORKFLOW_TABLE_TRIGGERS = _sweep("workflow-table-triggers", timeout=timedelta(minutes=5))
+SOURCE_DELIVERY_RETENTION = _sweep("source-delivery-retention", timeout=timedelta(minutes=10))
 WORKFLOW_RUN_RETENTION = _sweep("workflow-run-retention", timeout=timedelta(hours=2))
 WORKFLOW_LOG_ALERTS = _sweep("workflow-log-alerts", timeout=timedelta(minutes=5))
 RECONCILE_CONVERSATION_TASKS = _sweep("reconcile-conversation-tasks", timeout=timedelta(seconds=30))
@@ -866,6 +1370,78 @@ REVERT_CODING_TASK = Task(
     priority=Priority.INTERACTIVE,
 )
 
+PROVISION_CONVERSATION_ENVIRONMENT = Task(
+    kind="provision-conversation-environment",
+    payload_type=ConversationEnvironmentPayload,
+    pool=Pool.WORKFLOW,
+    max_attempts=1,
+    timeout=timedelta(minutes=3),
+    priority=Priority.INTERACTIVE,
+    retry_refusal="Open the environment again; interrupted provider creation must not be replayed implicitly",
+)
+CLEANUP_CONVERSATION_ENVIRONMENT = Task(
+    kind="cleanup-conversation-environment",
+    payload_type=ConversationEnvironmentPayload,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(minutes=1),
+    priority=Priority.BULK,
+)
+MAINTAIN_CONVERSATION_ENVIRONMENT = Task(
+    kind="maintain-conversation-environment",
+    payload_type=ConversationEnvironmentPayload,
+    pool=Pool.WORKFLOW,
+    max_attempts=1,
+    timeout=timedelta(seconds=45),
+    priority=Priority.BULK,
+)
+SWEEP_CONVERSATION_ENVIRONMENTS = Task(
+    kind="sweep-conversation-environments",
+    payload_type=Tick,
+    pool=Pool.SYSTEM,
+    max_attempts=1,
+    timeout=timedelta(seconds=30),
+    priority=Priority.BULK,
+)
+
+PORTABLE_TRANSFER = Task(
+    kind="portable-transfer",
+    payload_type=PortableTransferPayload,
+    pool=Pool.INGEST,
+    max_attempts=1,
+    timeout=timedelta(minutes=30),
+    priority=Priority.INTERACTIVE,
+    retry_refusal="Start a new transfer; an expired upload or a reviewed import must not be replayed implicitly",
+)
+
+SWEEP_PORTABLE_TRANSFERS = Task(
+    kind="sweep-portable-transfers",
+    payload_type=Tick,
+    pool=Pool.SYSTEM,
+    max_attempts=1,
+    timeout=timedelta(minutes=5),
+    priority=Priority.BULK,
+)
+
+# Writes the run's files to the task's Project folder or its own storage. Retried: a
+# run already delivered for is recognised and left alone.
+COLLECT_APP_TASK_RUN = Task(
+    kind="collect-app-task-run",
+    payload_type=CollectAppTaskRun,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(minutes=10),
+    priority=Priority.INTERACTIVE,
+)
+EXPIRE_APP_TASK_SCRATCH = Task(
+    kind="expire-app-task-scratch",
+    payload_type=Tick,
+    pool=Pool.SYSTEM,
+    max_attempts=1,
+    timeout=timedelta(minutes=5),
+    priority=Priority.BULK,
+)
+
 MOVE_PROJECT_WORKSPACE = Task(
     retry_refusal="Start a new transfer in the project's sandbox settings; retired transfer copies cannot be reused",
     kind="move-project-workspace",
@@ -896,6 +1472,18 @@ PROCESS_CHANNEL_MESSAGE = Task(
     retry_refusal="Send a new message after checking the run; an interrupted action may already have executed",
 )
 
+# The same queue as the chat's messages: a press that continues a run must not
+# run beside a turn of the same conversation (#3934).
+PROCESS_CHANNEL_PRESS = Task(
+    kind="process-channel-press",
+    payload_type=ChannelPress,
+    pool=Pool.AGENT,
+    max_attempts=1,
+    timeout=timedelta(hours=1),
+    priority=Priority.INTERACTIVE,
+    retry_refusal="Press the button again after checking the run; an approved action may already have executed",
+)
+
 PROCESS_CHANNEL_DELIVERY = Task(
     kind="process-channel-delivery",
     payload_type=ChannelDelivery,
@@ -911,6 +1499,24 @@ PROCESS_EMAIL_DELIVERY = Task(
     pool=Pool.AGENT,
     max_attempts=3,
     timeout=timedelta(hours=1),
+    priority=Priority.INTERACTIVE,
+)
+
+PROCESS_WHATSAPP_DELIVERY = Task(
+    kind="process-whatsapp-delivery",
+    payload_type=WhatsAppDelivery,
+    pool=Pool.AGENT,
+    max_attempts=3,
+    timeout=timedelta(hours=1),
+    priority=Priority.INTERACTIVE,
+)
+
+PROCESS_WHATSAPP_WINDOW_REFUSAL = Task(
+    kind="process-whatsapp-window-refusal",
+    payload_type=WhatsAppWindowRefusal,
+    pool=Pool.SYSTEM,
+    max_attempts=3,
+    timeout=timedelta(minutes=2),
     priority=Priority.INTERACTIVE,
 )
 
@@ -933,30 +1539,65 @@ DELIVER_CHANNEL_HANDBACK = Task(
     priority=Priority.INTERACTIVE,
 )
 
+# A chat send has no cross-provider idempotency key. Spend its single attempt
+# before execution; an unknown network result must not automatically post twice.
+ROUTINE_CHAT_ANSWER = Task(
+    kind="routine-chat-answer",
+    payload_type=RoutineChatAnswer,
+    pool=Pool.SYSTEM,
+    max_attempts=1,
+    timeout=timedelta(minutes=2),
+    priority=Priority.INTERACTIVE,
+)
+
 TASKS: dict[str, TaskKind] = {
     task.kind: task
     for task in (
+        FILL_COLUMN,
+        IMPORT_TABLE_FILE,
+        SWEEP_TABLE_IMPORTS,
+        SEND_ADDRESS_PROOF,
+        SEND_SECURITY_NOTICE,
         PROCESS_CHANNEL_CONTROL,
         PROCESS_CHANNEL_MESSAGE,
+        PROCESS_CHANNEL_PRESS,
         PROCESS_CHANNEL_DELIVERY,
         PROCESS_EMAIL_DELIVERY,
+        PROCESS_WHATSAPP_DELIVERY,
+        PROCESS_WHATSAPP_WINDOW_REFUSAL,
         DELIVER_CHANNEL_REPLY,
         DELIVER_CHANNEL_HANDBACK,
+        ROUTINE_CHAT_ANSWER,
         MOVE_PROJECT_WORKSPACE,
+        PROVISION_CONVERSATION_ENVIRONMENT,
+        CLEANUP_CONVERSATION_ENVIRONMENT,
+        MAINTAIN_CONVERSATION_ENVIRONMENT,
+        SWEEP_CONVERSATION_ENVIRONMENTS,
+        PORTABLE_TRANSFER,
+        SWEEP_PORTABLE_TRANSFERS,
+        COLLECT_APP_TASK_RUN,
+        EXPIRE_APP_TASK_SCRATCH,
         REVERT_CODING_TASK,
         INGEST_DOCUMENT,
+        PARSE_DOCUMENT,
+        READ_CHAT_FILE,
         SYNC_COLLECTION,
         SYNC_SOURCE,
         FIRE_TRIGGER,
+        DISPATCH_SOURCE_EVENT,
         WAKE_TASK,
         DIAL_PHONE,
         END_PHONE,
         DELIVER_ROUTINE_ANSWER,
+        CONTINUE_WEB_CHAT,
+        NOTIFY_WEB_CHAT_COMPLETION,
         RUN_AGENT,
         RUN_EVAL,
         RUN_AUTHORING,
         ADVANCE_IMPROVEMENT,
         SWEEP_IMPROVEMENTS,
+        SEARCH_IMPROVEMENT,
+        SEARCH_SKILL_IMPROVEMENT,
         ADVANCE_SKILL_IMPROVEMENT,
         SWEEP_SKILL_IMPROVEMENTS,
         ADVANCE_SKILL_CHECK,
@@ -964,18 +1605,26 @@ TASKS: dict[str, TaskKind] = {
         CLASSIFY_GAPS,
         DRAFT_TOPIC,
         GENERATE_CASES,
+        EXTRACT_CASE_KEYS,
+        REPORT_KEY_COVERAGE,
         RUN_CONVERSATION_TASK,
         RETURN_CONVERSATION_TASK,
         RECONCILE_CONVERSATION_TASKS,
         WORKFLOW_DISPATCH_NODE,
         THINK_FOR_PERSON,
         EXTRACT_MEMORY,
+        LEARN_FROM_CORRECTION,
+        DELIVER_MEMORY_INBOX,
+        SHADOW_MEMORY_INBOX,
+        BACKFILL_MEMORY_OBJECTS,
         LOOK_THROUGH_WATCH,
         BRIEF_PERSON,
         INSTALL_ROLE_PACK,
         WELCOME_MEMBER,
         CLEANUP_EXTERNAL_STATE,
         DISCARD_VECTOR_DOCUMENT,
+        WIPE_SUBSCRIPTION_ACCOUNTS,
+        RETIRE_DROPBOX_GRANT,
         CHECK_AGENT_TRIGGERS,
         POLL_PORTAL_GRANTS,
         DELIVER_NOTIFICATIONS,
@@ -985,9 +1634,13 @@ TASKS: dict[str, TaskKind] = {
         SWEEP_MCP_CONNECTIONS,
         SYNC_DISCORD_ROLES,
         EXPIRE_APPROVALS,
+        WHATSAPP_NUDGES,
         EXPIRE_INVITATIONS,
+        SWEEP_REFRESH_HISTORY,
+        EXPIRE_CASE_KEY_DRAFTS,
         REAP_STALE_RUNS,
         SWEEP_TEARDOWN_RESERVATIONS,
+        SWEEP_PAGE_UPLOADS,
         SWEEP_RAG_SCRATCH,
         APPLY_RETENTION,
         SWEEP_NOTIFICATIONS,
@@ -1002,6 +1655,7 @@ TASKS: dict[str, TaskKind] = {
         WORKFLOW_SCHEDULES_CHECK,
         WORKFLOW_TABLE_TRIGGERS,
         WORKFLOW_RUN_RETENTION,
+        SOURCE_DELIVERY_RETENTION,
         WORKFLOW_LOG_ALERTS,
         SWEEP_GENERATED_MEDIA,
         SEND_DIAGNOSTICS,

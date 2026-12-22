@@ -2,12 +2,21 @@
 
 import { Children, useId, useState, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
-import { Check, ChevronDown, ChevronRight, LoaderCircle, X, type LucideIcon } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  EyeOff,
+  LoaderCircle,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 
 import { logoDataUri } from "@/lib/mcp-catalog";
 import { cn } from "@/lib/utils";
 import styles from "./agent-step.module.css";
 import { STEP_ICONS } from "@/lib/step-icons";
+import { DisclosureContent } from "@/components/ui/disclosure-content";
 import type { StepKind } from "@/lib/tool-catalog";
 
 interface AgentStepsProps {
@@ -42,33 +51,54 @@ interface AgentStepsProps {
 export function AgentSteps({ children, showAll = false, done = false }: AgentStepsProps) {
   const t = useTranslations("chat.steps");
   const [opened, setOpened] = useState(false);
+  const toggleId = useId();
   const steps = Children.toArray(children);
   const earlier = steps.slice(0, -1);
-  const current = steps.at(-1);
   const folded = !showAll && !opened && earlier.length >= 2;
 
   return (
-    <div className={`${styles.steps} relative space-y-0.5`}>
-      {folded ? (
+    <div className={`${styles.steps} relative`}>
+      {!showAll && earlier.length >= 2 && (
         <button
           type="button"
-          onClick={() => setOpened(true)}
-          aria-expanded={false}
+          id={toggleId}
+          onClick={() => setOpened(!opened)}
+          aria-expanded={opened}
           className="text-muted-foreground hover:text-foreground relative flex min-h-8 items-center gap-2 rounded-md px-1.5 py-1 text-[13px]"
         >
           <span className="bg-background relative flex size-5 shrink-0 items-center justify-center">
-            <ChevronRight className="size-3.5" aria-hidden />
+            <ChevronRight
+              className={cn("size-3.5 transition-transform", opened && "rotate-90")}
+              aria-hidden
+            />
           </span>
           {t("earlierSteps", { count: earlier.length })}
         </button>
-      ) : (
-        earlier
       )}
-      {current}
+      {steps.map((child, index) => (
+        <DisclosureContent
+          key={typeof child === "object" && "key" in child ? child.key : index}
+          open={!folded || index === steps.length - 1}
+          triggerId={toggleId}
+          className="relative"
+        >
+          {child}
+        </DisclosureContent>
+      ))}
       {done && <StepsDone />}
     </div>
   );
 }
+
+const CODE_SUBJECTS: ReadonlySet<StepKind> = new Set([
+  "write",
+  "edit",
+  "read",
+  "list",
+  "search",
+  "shell",
+  "code",
+]);
 
 interface AgentStepProps {
   label: string;
@@ -83,7 +113,8 @@ interface AgentStepProps {
   detail?: string | null;
   kind: StepKind;
   icon?: LucideIcon;
-  state: "running" | "done" | "error" | "parked";
+  /** `stopped`: the transcript has no outcome for this call. */
+  state: "running" | "done" | "error" | "parked" | "stopped";
   /**
    * What a parked step waits for. A question's own label already says it waits
    * for an answer, so only an approval carries the explicit status note.
@@ -94,6 +125,8 @@ interface AgentStepProps {
   onToggle?: () => void;
   /** Shown beside the chevron once expanded - the raw view toggle, mainly. */
   actions?: ReactNode;
+  /** Who else sees this step, when that is not everyone who reads the chat. */
+  hiddenNote?: string | null;
   children?: ReactNode;
 }
 
@@ -123,6 +156,7 @@ export function AgentStep({
   expanded,
   onToggle,
   actions,
+  hiddenNote,
   children,
 }: AgentStepProps) {
   const t = useTranslations("chat.steps");
@@ -163,20 +197,42 @@ export function AgentStep({
       <span
         className={cn(
           "min-w-0 truncate text-[13px] leading-5",
-          state === "error" ? "text-destructive" : "text-foreground/75",
+          state === "error"
+            ? "text-destructive"
+            : state === "stopped"
+              ? "text-muted-foreground"
+              : "text-foreground/75",
           state === "running" && "text-foreground",
         )}
       >
         {label}
       </span>
-      {detail !== null && detail !== undefined && (
-        <span className="text-muted-foreground min-w-0 flex-1 truncate font-mono text-xs">
-          {detail}
+      {state === "stopped" && (
+        <span className="text-muted-foreground shrink-0 text-[11px] leading-4">
+          {t("noResult")}
         </span>
       )}
       {state === "parked" && parkedOn === "approval" && (
-        <span className="border-border bg-muted text-foreground/80 ml-auto shrink-0 rounded-md border px-1.5 py-0.5 text-[11px] leading-4">
+        <span className="border-border bg-muted text-foreground/80 shrink-0 rounded-md border px-1.5 py-0.5 text-[11px] leading-4">
           {t("awaitingApproval")}
+        </span>
+      )}
+      {hiddenNote !== null && hiddenNote !== undefined && (
+        <span className="border-border text-muted-foreground inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] leading-4">
+          <EyeOff className="size-3" aria-hidden />
+          {hiddenNote}
+        </span>
+      )}
+      {detail !== null && detail !== undefined && (
+        <span
+          className={cn(
+            "text-muted-foreground min-w-0 flex-1 truncate text-xs",
+            // Paths, patterns and commands are code; a query, a ticket's title or
+            // an error is a sentence, and a sentence set in mono reads as code.
+            CODE_SUBJECTS.has(kind) && state !== "error" && "font-mono",
+          )}
+        >
+          {detail}
         </span>
       )}
       {state === "error" && (
@@ -188,13 +244,14 @@ export function AgentStep({
   );
 
   return (
-    <div className="group/step relative py-0.5">
+    <div className="group/step relative py-0.5" data-step-open={expanded ? "" : undefined}>
       {/* The icon sits on the rail rather than beside it, which is what makes a run
           of steps read as one thread instead of an indented list. */}
       <div className="flex items-center gap-2">
         {openable ? (
           <button
             type="button"
+            id={`${detailsId}-toggle`}
             onClick={onToggle}
             aria-expanded={expanded}
             aria-controls={expanded ? detailsId : undefined}
@@ -216,13 +273,13 @@ export function AgentStep({
         {expanded && actions}
       </div>
 
-      {expanded && children !== undefined && (
-        <div
-          id={detailsId}
-          className="border-border/60 bg-muted/15 mt-1 mb-2 ml-9 min-w-0 overflow-hidden rounded-lg border p-3"
-        >
-          {children}
-        </div>
+      {children !== undefined && (
+        <DisclosureContent open={expanded} id={detailsId} triggerId={`${detailsId}-toggle`}>
+          {/* No frame of its own: every detail inside brings its own box, and a
+              box around those was a card in a card. Flush on a phone, where the
+              indent under the label cost a sixth of the width. */}
+          <div className="mt-1 mb-2 ml-9 min-w-0 max-sm:ml-0">{children}</div>
+        </DisclosureContent>
       )}
     </div>
   );

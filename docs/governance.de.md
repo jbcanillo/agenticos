@@ -1,5 +1,5 @@
 ---
-source_sha: "753163fbbe69"
+source_sha: "6f06927e0dde"
 ---
 
 # Governance { #governance }
@@ -15,9 +15,9 @@ nach einem Zeitplan oder auf ein eingehendes Ereignis hin ausführt — ein
 GitHub-Issue, eine eingehende E-Mail (siehe [Konzepte](concepts.md#trigger)).
 
 Er nutzt dieselbe Kostenerfassung, Bestätigungswarteschlange und Prüfungsspur.
-Die [Richtlinie für unbeaufsichtigte Aktionen](#routine-action-consent) verschärft,
-welche Aufrufe eine Bestätigung brauchen; ausdrückliche dauerhafte Zustimmung
-benennt einzelne Aktionen und eine Version.
+Die [Zugriffsprüfung einer Routine](#routine-access) legt fest, welche Aufrufe
+eine Bestätigung brauchen: Eine Routine kann ein Tool fragen lassen oder abschalten,
+aber nie eine Bestätigung aufheben, die ihr Agent verlangt.
 
 Unbeaufsichtigte Arbeit bestimmt auch den Umgang mit einer **Ablehnung**:
 
@@ -69,16 +69,15 @@ sie bestätigt keinen Webhook-Eingang. Öffentliche Webhook-Antworten bleiben un
 
 ## Zustellung von Routinen { #routine-delivery }
 
-Eine im privaten Chat über das Plattform-MCP erstellte Routine antwortet in diesem
-Chat, sofern Sie kein anderes Ziel wählen. Ihre Karte zeigt den aktuellen Zustand,
-die nächste Aktivierung sowie die vorhandenen Aktionen zum Bearbeiten, Pausieren
-und Entfernen. Das Ausführungsprotokoll bleibt unter Routines verfügbar.
+Neue Routinen speichern standardmäßig alle Ausführungen in einem gemeinsamen schreibgeschützten Verlauf. Die erstellende Person kann eine Antwort in einen privaten Chat verzweigen. Alternativ erhält jede Ausführung einen eigenen bearbeitbaren privaten Chat. Die Routinenkarte behält ihre Aktionen zum Bearbeiten, Pausieren und Entfernen. Routines zeigt alle Ausführungen mit Links zu Chat und Ausführungsdetails.
 
-Vor dem Speichern einer fertigen Antwort prüft die Plattform erneut die aktive Mitgliedschaft der erstellenden Person und ihr aktuelles Schreibrecht im gewählten Chat. Ein gelöschtes oder unzugängliches Ziel lässt die Antwort im Ausführungsprotokoll und zeigt **Letzte Antwort im Chat nicht verfügbar** an der Routine. Ein Datenbankfehler während der Nachrichtenzustellung wird isoliert, sodass der abgeschlossene Lauf weder rückgängig gemacht noch der Agent erneut ausgeführt wird.
+Vor dem Chat-Modus-Upgrade zugelassene Läufe behalten ihren bisherigen Zustellungsvertrag. Nur diese älteren Läufe kopieren eine fertige Antwort in das zuvor gewählte Ziel, nachdem aktive Mitgliedschaft und aktuelles Schreibrecht erneut geprüft wurden. Fehlt das Ziel, bleibt die Antwort im Protokoll. Zustellungsfehler machen die abgeschlossene Ausführung nicht rückgängig und starten den Agenten nicht erneut.
 
 Abschlussmeldungen verlinken den Chat erst nach erfolgreicher Zustellung.
 
 `last_delivery_status` unterscheidet Zustellung, nur Protokoll, keine Antwort und einen unvollständigen Lauf; historische Einträge bleiben bis zum nächsten Lauf unbekannt. Die Migration `0265_trigger_delivery_status.py` ergänzt diesen Status, ohne frühere Erfolge zu erraten.
+
+Für eine Routine, die in einem privaten Chat in einer Chat-App angelegt wurde und für jeden Lauf einen neuen Chat öffnet (`chat_mode=per_run`), lautet der Status `pending`, bis der Bot die Antwort gepostet hat, danach `delivered` oder `unavailable` mit einer Benachrichtigung an die besitzende Person. Die Migration `0363_trigger_delivery_pending.py` ergänzt `pending`; ihr Downgrade liest `pending` als `delivered`. Siehe [Routine-Antworten in einem privaten Chat](channels.md#routine-answers-in-a-private-chat).
 
 Setzen Sie `ends_at` mit UTC-Offset für zeitlich begrenzte Aufgaben und
 `monthly_budget_usd` für ein engeres Monatslimit. Das MCP-Aktualisierungstool kann
@@ -86,6 +85,8 @@ beide Einstellungen entfernen. Ein gewöhnlicher API-Schlüssel kann keine Routi
 zur Nutzung der persönlichen Konten seines Ausstellers ermächtigen. Hintergrundläufe,
 Identitätsübernahmen und fortgesetzte Gruppen- oder öffentliche Runden erteilen
 ebenfalls keine solche Zustimmung.
+
+Wenn eine andere Person eine Version veröffentlicht, zurücksetzt oder befördert, wird **Act as creator** bei den Routinen ausgeschaltet, die diese Version erreicht: auf einer Umgebung, auf die sie wechselt, auch einer durch Prüfungen geschützten, die nach bestandenen Prüfungen wechselt, und bei Routinen ohne Umgebung, wenn sie die Standardumgebung bewegt. Eine solche Routine wartet auf die Prüfung ihres Eigentümers. Eine angeheftete Routine oder eine auf einer Umgebung, die die Version nicht erreicht, führt weiter aus, was ihr Ersteller genehmigt hat.
 
 Die minütlichen Durchläufe erledigen abgelaufene Endtermine unabhängig von der nächsten Aktivierung, auch bei pausierten Routinen und Beobachtungen. Sie deaktivieren aktive Arbeit, schließen offene Blockaden der Routine und stornieren deren ausstehende Benachrichtigungen ohne Modellaufruf. Nach einem Neustart holt der Worker dies nach; die Bereinigung kann auf einen Worker oder einen weiteren Stapel warten, während Prüfungen vor Werkzeugen und Antwortzustellung abgelaufene Arbeit sofort ablehnen.
 
@@ -97,7 +98,7 @@ Prüfe nach der Migration `0270_mcp_authorization_generation.py` die Quellen bes
 
 Routinenläufe behalten die für diese Ausführung zugelassenen MCP-Konten und Werkzeugaliase. Fortgesetzte Aufrufe verwenden dieselben Aliase: Umbenennen oder ein anderes Standardkonto leiten eine bestehende Freigabe nicht um. Delegierte bleiben innerhalb der zugelassenen Konten. Vor Aufrufen werden Kontoinhaber, Adresse, Autorisierungsgeneration und Werkzeuglisten erneut geprüft; neue oder geänderte Konten werden vor dem Lesen der Zugangsdaten ausgefiltert.
 
-Eine angehaltene Routine ohne diesen Zulassungsstand kann MCP-Aufrufe verwalteter Konten nicht fortsetzen. Starte nach Prüfung des Zugriffs einen neuen Lauf. Die Vorgaben interaktiver Agenten und ausdrückliche Bestätigungsrichtlinien bleiben unverändert; kontospezifische Freigabeausnahmen für Routinen sind von dieser Quellenprüfung getrennt.
+Eine angehaltene Routine ohne diesen Zulassungsstand kann MCP-Aufrufe verwalteter Konten nicht fortsetzen. Starte nach Prüfung des Zugriffs einen neuen Lauf. Die Vorgaben interaktiver Agenten und ausdrückliche Bestätigungsrichtlinien bleiben unverändert; die Einstellung einer Routine für die Tools eines Kontos gehört zur selben [Zugriffsprüfung](#routine-access).
 
 Die Versionsauswahl folgt entweder der standardmäßig veröffentlichten Version oder legt eine unveränderliche Version fest. Eine Veröffentlichung verschiebt diese Festlegung nicht. Entfernen Sie sie, um wieder der Standardversion zu folgen. Eine benannte Umgebung und eine festgelegte Version schließen sich aus; aktuelle Zugriffsrechte, Budgets und Freigaben gelten weiterhin.
 
@@ -105,9 +106,17 @@ Im Routineformular können Sie das Ende festlegen oder entfernen. Das Datum verw
 
 Eine Routine prüft vor jedem Werkzeug ihren Ersteller, aktive Mitgliedschaft, Rolle und Ausführungsrechte erneut, auch bei Delegationen und nach einer Freigabe. Pausieren, Löschen, Ablauf, Widerruf persönlicher Zustimmung oder Änderungen dieser Berechtigung verhindern weitere Werkzeugaufrufe. Bereits an externe Dienste gesendete Effekte werden dadurch nicht zurückgerufen. Migration `0260_routine_run_origin` bewahrt den Ursprung beim Löschen; ältere geparkte Zeitpläne mit verlorenem Ursprung werden abgelehnt, statt die Rechte der freigebenden Person zu übernehmen.
 
-Der integrierte AgenticOS-MCP-Server erfordert **Als Ersteller handeln**, auch wenn ein veröffentlichter Delegat ihn einbindet. Ohne eine personenbezogene Identität lehnen die Quellenprüfung und das Erstellen der Routine diese Konfiguration mit einer konkreten Erklärung ab. Aktivieren Sie die Option oder entfernen Sie die Plattformbindung aus dem Agenten und seinen Delegaten. Die Plattform übernimmt niemals automatisch die Identität des Erstellers.
+Der integrierte AgenticOS-MCP-Server erfordert **Als ich ausführen**, auch wenn ein veröffentlichter Delegat ihn einbindet. Ohne eine personenbezogene Identität lehnen die Zugriffsprüfung und das Erstellen der Routine diese Konfiguration mit einer konkreten Erklärung ab. Aktivieren Sie die Option oder entfernen Sie die Plattformbindung aus dem Agenten und seinen Delegaten. Die Plattform übernimmt niemals automatisch die Identität des Erstellers.
 
 Der Routinenverlauf zeigt auch blockierte oder fehlgeschlagene Versuche vor dem Erstellen eines Agentenlaufs. Jeder enthält Zeitpunkt, Phase und einen Reparaturhinweis. Es entstehen keine Modellkosten; Prompts, Anbieterfehler und Zugangsdaten werden nie gespeichert. Die Einträge bleiben bis zum Löschen der Routine oder Organisation erhalten, unabhängig von der Benachrichtigungszustellung. Der Worker-Job fire-trigger speichert ein separates blockiertes oder fehlgeschlagenes Ergebnis. Ein abgeschlossener Warteschlangenjob bedeutet nicht, dass ein Agent erfolgreich lief.
+
+Die Routinenliste zeigt außerdem schon vor der nächsten Aktivierung, ob sie laufen würde. Jede Routine stellt die Prüfungen, die ein Auslösen macht, im Namen ihres Erstellers und ohne Nebenwirkungen: die aktive Mitgliedschaft des Erstellers und seine Ausführungsberechtigung für den Agent, eine ausführbare Version, die Zugriffsprüfung, ob eine Routine, die ihrem Agent vertraut, das noch darf, das Enddatum, das Monatsbudget, einen vorherigen Run, der auf Freigabe oder eine Antwort wartet, und die Tools, bei denen die Routine nachfragt.
+
+Eine Routine, die keinen Run starten würde, ist rot umrandet; eine mit Aktionen, die bei Verwendung eine Freigabe benötigen, ist bernsteinfarben; eine pausierte Routine ist ausgegraut und zeigt weiterhin, woran das Fortsetzen scheitern würde. Jede Zeile nennt den Grund und bietet dem Ersteller die passende Abhilfe. Während einer Prüfung oder bei fehlendem Ergebnis erscheint ein neutraler Hinweis statt einer vermeintlichen Bereitschaft. Eine fehlgeschlagene Prüfung lässt sich wiederholen; Jetzt ausführen prüft die Zulassung weiterhin selbst.
+
+Die Dashboard-Karte Routines stellt eine Routine, die nicht laufen würde, an den Anfang und nennt den Grund in ihrem Status. `POST /triggers/readiness` liefert dieselben Gründe als begrenzte Codes für bis zu 100 Routinen auf einmal, lässt Routinen aus, die der Aufrufer nicht sehen darf, und nennt keine Quellen, Konten oder Zugangsdaten. Prüfungen, die erst ein Anbieter zur Laufzeit beantworten kann, werden nicht vorhergesagt; ihre Ablehnungen bleiben im oben beschriebenen Verlauf.
+
+Pro Person innerhalb einer Organisation kann nur eine Bereitschaftsprüfung gleichzeitig laufen. Ein zweiter Tab wartet oder versucht es erneut, statt parallele umfangreiche Prüfungen zu starten. Änderungen an Quellressourcen aktualisieren die sichtbare Bereitschaft. Ein auf eine Person wartender Haupt-Run wird im Routineverlauf auch dann gefunden, wenn der Worker vor dem Speichern seiner Verknüpfung als letzter Run gestoppt wurde. Bei einem Redis-Ausfall gilt diese Nebenläufigkeitsgrenze je API-Prozess.
 
 ## Budgets { #budgets }
 
@@ -185,6 +194,25 @@ Die Leitung der Abteilung und die Administratoren werden einmal benachrichtigt,
 wenn sie 80 % ihres Monats überschreitet, und erneut, wenn ihr Cap einen Run
 stoppt. Ein Run, den niemand gestartet hat - ein Zeitplan, ein Besucher in einem
 Kanal - gehört zu keiner Abteilung und wird nicht gezählt.
+
+### Ein stündlicher Schutzschalter { #hourly-breaker }
+
+Ein Agent mit Monats-Cap hat auch ein stündliches für die Arbeit, die niemand
+verfolgt: seine Routinen, Watches, Ereignis-Trigger, Zeitpläne und Tabellenzellen.
+Hat der Agent in der laufenden vollen Stunde `budget.hourly_percent` seines Monats
+ausgegeben - 10 %, sofern die Spec nichts anderes sagt, also 10 USD pro Stunde bei
+100 USD im Monat -, stoppen diese Läufe mit _Agent hourly budget exhausted_, bis
+die Stunde endet; der nächste Aufruf läuft wieder.
+
+Der Owner und wen der
+Budget-Alarm des Agenten nennt, erfahren es einmal in dieser Stunde, nicht einmal
+pro abgelehntem Lauf. Chats, Kanäle, die API und Workflow-Schritte hält er nicht
+an; jede Ausgabe zählt trotzdem dazu. Der Anteil steht im Builder unter
+**Stündlicher Anteil des Monatsbudgets**.
+
+Die Stunde zählt, was in ihr ausgegeben wurde. Ein Lauf, der über den
+Stundenwechsel auf eine Entscheidung gewartet hat, bringt seine früheren Kosten
+in sein eigenes und die Monatslimits mit, aber nicht in die neue Stunde.
 
 ### Durchgesetzt wird vor der Anfrage { #enforcement-is-before-the-request }
 
@@ -267,16 +295,22 @@ Ausgabe wird festgehalten statt abgelehnt, sodass eine Kompaktierung, die ein Ca
 
 ### Kosten, die sich nicht messen ließen, sagen das { #a-cost-that-could-not-be-measured-says-so }
 
+Stav akzeptiert auch Bereitstellungskurse für die Rechnungswährung, einschließlich EUR. Ein konfigurierter NOK-Kurs hat Vorrang vor dem unten beschriebenen bisherigen `STAV_NOK_PER_USD`. USD bleibt die gespeicherte Abrechnungseinheit; die Nutzung behält Rechnungswährung und angewendeten Kurs.
+
 Die von Stav berechneten Kosten haben Vorrang vor dem Katalog: `usage.cost`
-mit `cost_currency` oder die Header `x-stav-cost` und `x-stav-cost-currency`.
-Das gilt für Chat Completions und Responses, auch beim Streaming. USD wird
+mit `cost_currency`, in einer Antwort oder im abschließenden Usage eines
+Streams, für Chat Completions und Responses. Der Header `x-stav-cost`
+wiederholt sie nur und wird nicht gelesen. USD wird
 direkt verwendet; NOK erfordert `STAV_NOK_PER_USD`
 ([Konfiguration](configuration.md)), vom Betreiber gepflegt. Der Wert gibt NOK
 pro Dollar an: `10` würde NOK durch 10 teilen und ist keine Empfehlung für den
 aktuellen Kurs. Es wird kein Kurs automatisch abgerufen. Usage bewahrt Betrag,
 Währung, Kurs und USD-Kosten; das Ledger markiert die Quelle als vom Anbieter
-gemeldet. Ungültige Beträge, nicht unterstützte Währungen oder fehlende
-Umrechnung lassen den Katalog-Fallback bestehen.
+gemeldet.
+
+Ein ungültiger oder fehlender Anbieterbetrag erlaubt den Katalog-Fallback. Eine gültige Rechnung ohne unterstützten Kurs bleibt unbepreist: ursprünglicher Betrag und Währung bleiben erhalten, und ein gedeckelter Lauf verweigert weitere Anfragen. Konfigurierte eigene Tokenpreise bleiben maßgeblich.
+
+Die von OpenRouter gemeldeten Kosten haben ebenso Vorrang vor dem Katalog. Sie kommen in USD mit einer Antwort oder der abschließenden Nutzung eines Streams. Mit eigenem Anbieterschlüssel (BYOK) sind es die Gebühr von OpenRouter plus die Inferenzkosten des vorgelagerten Anbieters, und der Run wird mit der Summe belastet. Ein Modell, das der Katalog nicht kennt, wird nach diesen Kosten bepreist. Eine Antwort ohne gültige Kosten wird aus dem Katalog bepreist, und eigene Tokenpreise eines Profils haben weiterhin Vorrang. Entscheidungsprofile werden wie bisher bepreist.
 
 Ohne verwendbare vom Anbieter gemeldete Kosten gilt: `genai-prices` kennt nicht jedes Modell. Trifft ein Run auf eines, für das es
 keinen Eintrag hat, wird diese Anfrage mit null gebucht und der Run als
@@ -338,11 +372,13 @@ Eine Historie von 500.000 Token ist die Hälfte eines Modells mit 1M Context und
 Provider rundheraus ablehnt. Ein mit dem Messwert eingefrorener Anteil würde
 weiterhin „50 %" lesen.
 
-Also wird der Nenner dort aufgelöst, wo die Auswahl bekannt ist, aus dem eigenen
-erfassten Window des Modellprofils und der Preis-Registry dahinter. Wo keines von
-beiden etwas sagen kann, wird **überhaupt kein Anteil gezeichnet** — ein
-Prozentwert gegen ein angenommenes Window ist eine Schätzung, die als Messung
-auftritt.
+Die Konsole berechnet den Anteil anhand des Kontextfensters des aktiven
+Modells. Ein ausdrücklich gesetztes `context_window` unter **Lange
+Unterhaltungen** bestimmt das Fenster für die Kompaktierung des Agenten.
+Wird ein anderes Profil gewählt, verwendet die Konsole den kleineren Wert
+aus dieser Einstellung und dem im Profil hinterlegten Fenster. Fehlt im
+gewählten Profil ein Fenster, entfällt die Prozentanzeige. Beim veröffentlichten
+Modell kann die Preis-Registry den fehlenden Profilwert ergänzen.
 
 Dieser Wechsel ist auch das, wofür die Kompaktierung da ist. Ihr Auslöser ist ein
 **pro Anfrage aufgelöster Bruchteil** gegen das Modell, an das die Anfrage geht,
@@ -656,7 +692,7 @@ nicht wiederherstellen; zu große Aufzeichnungen sagen ausdrücklich, dass sie
 gekürzt wurden.
 
 Das Modellfeld verwendet dieselbe Auswahl für Anbieter, Modell und Vault-Schlüssel
-wie der Agent Builder. Mit `connections:manage` kann ein Mitglied dort ein
+wie der Agent Builder. Mit `models:manage` kann ein Mitglied dort ein
 Modellprofil erstellen; ohne diese Berechtigung wählt es ein vorhandenes Profil.
 Ein neues Profil wird sofort gespeichert. **Speichern** übernimmt die Auswahl
 für die nächtlichen Vorschläge. Das Briefing listet vorhandene Funde ohne Modellaufruf. Beobachtungen durch ausgewählte
@@ -819,7 +855,8 @@ Wähle unter **Einstellungen → Benachrichtigungen** ausdrücklich einen verkn�
 privaten Chat je Plattform für die aktuelle Organisation. Eine Kontoverknüpfung
 allein aktiviert nichts. Gruppenchats, fremde Konten und Bots anderer Organisationen
 sind ausgeschlossen. E-Mail und Push behalten ihre Einrichtung. Die Chatauswahl
-bei den Ereigniseinstellungen bestimmt, welche Plattform du gerade bearbeitest.
+bei den Ereigniseinstellungen bestimmt, welche Plattform du gerade bearbeitest und welche Plattform seine
+Spaltenüberschrift für alle Ereignisse ein- oder ausschaltet.
 
 Ein Ziel bindet die konkrete Kontoverknüpfung und Bot-Autorisierung. Entknüpfen,
 erneutes Verknüpfen oder ein anderer Bot-Token/Server erfordern eine neue Auswahl.
@@ -868,59 +905,129 @@ oder wird die Aufgabe entfernt, werden ihre offenen Budgetfälle erledigt und
 ausstehende Zustellungen storniert. Ein geändertes Limit erlaubt eine neue
 Meldung bei dessen Erreichen; ein stummgeschalteter Fall bleibt im Monat stumm.
 
-### Aktionsfreigaben { #routine-action-consent }
+### Routinezugriff { #routine-access }
 
-Aktionen sind nach Capability oder konkretem MCP-Konto gruppiert und durchsuchbar.
-Wähle eine Gruppe oder alle zulässigen Aktionen aus oder ab; die Sammelauswahl umfasst
-auch ausgefilterte Einträge. Einzelne Ausnahmen bleiben möglich. Ein Review unterstützt
-bis zu 1.000 ausgewählte Aktionen; eine größere Auswahl wird angezeigt und muss vor
-dem Speichern verkleinert werden, statt still gekürzt zu werden.
+Eine Routine hat eine **Zugriffsprüfung**: die Quellen, die sie erreichen darf, als
+Obergrenze, und eine Einstellung für jedes Tool ihres Agents. Der Ersteller öffnet sie
+als **Routine access** über den Schild in der Zeile der Routine, über einen Blocker
+oder während der Einrichtung. Zuerst öffnet sich der Tab **Tools**. Der Tab **Sources**
+listet die geprüften Quellen nach Art auf - Capabilities, Skills, Wissensdatenbanken,
+Tabellen, Konten - und markiert eine nicht verfügbare Quelle in ihrer Zeile mit einem
+Link zur Behebung. Ein Banner nennt den wichtigsten Grund für eine nötige Prüfung, und
+ein Blocker öffnet den Tab, den er betrifft.
 
-Nur Titel oder Zeitplan zu ändern erhält die Zustimmung. Ändern sich Version, Aufgabe,
-Anweisungen oder Konto, erklärt der Dialog die betroffene Grenze. **Zuvor geprüfte
-Aktionen erneut auswählen** ist eine ausdrückliche neue Wahl passender zulässiger
-Identitäten; erst das Speichern des aktuellen Reviews erteilt Zustimmung. Neue Aktionen
-und geänderte Konten werden nicht automatisch ausgewählt. Verbindliche Freigaben,
-Widerruf und die Prüfung auf veraltete Reviews gelten weiterhin.
+Jedes Tool steht auf **Ohne Rückfrage**, **Erst fragen** oder **Off**. Die Zeilen sind
+nach Capability, Konto und Plattform gruppiert und als Lesen oder Ändern gekennzeichnet.
+**Set all** bietet **As the agent**, **Ask for everything** und **Run freely where
+allowed**. Für einen Aufruf gilt:
 
-Eine unbeaufsichtigte Routine fragt vor Fähigkeitsaktionen, lokalen Dateiänderungen
-und Delegation. Externe MCP-Aufrufe fragen, sofern ihr Server sie nicht als nur
-lesend kennzeichnet; eine strengere Bestätigungspolitik der Verbindung gilt weiter.
-Die Vorgaben interaktiver Agenten bleiben gleich. Der Codemodus ist für Routinen
-ausgeschaltet, damit Sammelskripte keine Einzelkontrollen umgehen.
+1. **Off** verbirgt das Tool vor dem Modell und lehnt den Aufruf ab, falls er trotzdem
+   erfolgt.
+2. Eine Bestätigung, die der Agent, ein MCP-Binding oder die Plattform verlangt, fragt
+   immer. Ein Schloss kennzeichnet diese Tools: Eine Routine hebt nie eine Bestätigung
+   auf, die ihr Agent, eine Verbindung oder die Plattform verlangt, und **Ohne
+   Rückfrage** wird nur angenommen, wo der Agent das Tool ohne Rückfrage laufen lässt.
+3. **Erst fragen** parkt den Aufruf zur Bestätigung.
+4. **Ohne Rückfrage** führt ein lesendes Tool aus. Ein Tool, das etwas ändert, läuft
+   ohne Rückfrage, und der Freigabeeintrag nennt den Ersteller als Zustimmenden
+   (`decided_via = "standing"`). Dafür muss der Ersteller zum Zeitpunkt des Aufrufs
+   `approvals:decide` haben und die Organisation `chat_may_waive_approvals` erlauben;
+   fehlt eines davon, fragt der Aufruf.
+5. Ein Tool ohne eigene Einstellung folgt dem Standard des Modus: Ein lesendes Tool
+   läuft, ein Tool, das etwas ändert, fragt.
 
-Schreibzugriffe auf AgenticOS Virtual Tables laufen innerhalb ihrer aktuellen Tabellen- und Operationsfreigaben ohne Ausnahme für die Routine. Eine ausdrücklich konfigurierte Freigaberichtlinie des Agenten gilt weiterhin für diese internen Schreibzugriffe.
+Gespeichert wird eine Einstellung nur, wo sie von diesem Standard abweicht. Auch **Erst
+fragen** bei einem Tool mit Schloss wird nicht gespeichert: Es ist dort neben **Off** die
+einzige Wahl, also folgt die Routine dem Agent, sobald er nicht mehr fragt. Jede Zeile
+sagt außerdem, was ein Aufruf jetzt tut, die Bestätigungen des Agents eingeschlossen.
 
-Die erstellende Person öffnet **Aktionsfreigaben** ihrer Routine und wählt Fähigkeitsaktionen sowie einzelne MCP-Aktionen eines benannten Kontos. Das erfordert `approvals:decide` und den Organisationsschalter `chat_may_waive_approvals`. API-Schlüssel, Agenten, übernommene Identitäten und Administratoren für andere Personen dürfen nicht zustimmen. Ausdrücklich vom Agenten oder einer MCP-Bindung geforderte Bestätigungen bleiben bestehen.
+**Delegate agents** ist eine weitere Zeile für die Delegaten als Ganzes: Ihre Tools,
+die etwas ändern, fragen, außer die Zeile steht auf **Ohne Rückfrage**; das braucht
+dieselbe Berechtigung und Organisationseinstellung. Delegaten werden nicht Tool für Tool
+eingestellt. Schreibzugriffe auf AgenticOS Virtual Tables laufen innerhalb ihrer
+aktuellen Tabellen- und Operationsfreigaben; eine ausdrückliche Bestätigungsrichtlinie
+des Agents gilt weiterhin für sie. Der Codemodus bleibt für Routinenläufe deaktiviert.
 
-Eine MCP-Ausnahme benennt das konkrete Konto, den Adresshash, die Autorisierungsgeneration und den ursprünglichen Aktionsnamen. E-Mail-Versand erlaubt weder Löschen noch Schreibzugriffe auf ein anderes Konto. Persönliche Konten stehen nur Routinen zur Verfügung, die als ihre erstellende Person handeln. Die Auswahl verwendet die gespeicherte Werkzeugliste; prüfe die Verbindung oder bitte deren Administration, wenn sie fehlt. Alle Freigaben lassen sich auch ohne funktionierende Werkzeugliste widerrufen.
+Die Einstellung eines MCP-Tools nennt die konkrete Verbindung und den eigenen Toolnamen
+des Servers. Das Senden von Mails zu erlauben, erlaubt daher weder Löschen noch
+Schreiben auf einem anderen Konto. Persönliche Konten werden nur angeboten, wenn die
+Routine als ihr Ersteller handelt. Ein Plattform-Tool wird allein benannt: Die Routine
+erreicht die Plattform nur als ihr Ersteller. Die Toolliste stammt aus dem gespeicherten
+Katalog jeder Verbindung; ein Konto mit unbekannter Liste wird genannt und braucht eine
+Verbindungsprüfung, bevor seine Tools angezeigt werden können.
 
-Die Prüfung zeigt die Capabilities des Agenten, AgenticOS und jedes andere MCP-Konto als eigene Abschnitte, jeweils mit ihren Gruppen. Es erscheinen nur Aktionen, die der Agent schon ohne Nachfrage ausführt: Einer Aktion, vor der er fragt, lässt sich hier nicht zustimmen, also fehlt sie. **Einstellungen des Agenten verwenden** wählt genau diese Aktionen und ersetzt die aktuelle Auswahl; gespeichert wird erst mit **Freigaben speichern**.
+Das Erstellen einer Routine prüft ihren Zugriff sofort. Der Modus ist `reviewed`; jedes
+Tool, das der Ersteller ohne Rückfrage laufen lassen darf, steht auf **Ohne Rückfrage** -
+jedes lesende Tool und jedes ändernde Tool, wenn der Ersteller die obigen Berechtigungen
+in einer Konsolensitzung hat - und alles andere auf **Erst fragen**, Delegaten
+eingeschlossen. Davon wird nur **Ohne Rückfrage** bei einem ändernden Tool gespeichert;
+der Rest ist der Standard des Modus.
 
-Das Feld **Geprüfte Quellen** darüber listet die Quellen der Routine nach Art - Capabilities, Skills, Wissensdatenbanken, Tabellen, Konten -, jede Art auf eine Anzahl eingeklappt und jede Quelle mit ihrem Namen. Eine Quelle, die es nicht mehr gibt, erscheint als nicht mehr verfügbar; ihre Kennung steht im Tooltip.
+`approvals:decide` haben Owner, Admin und Operator. Ein Builder kann also
+Routinen erstellen, deren ändernde Tools fragen, ebenso eine Routine, die über einen
+Schlüssel oder von einem Agent erstellt wird. **Review access before enabling** speichert
+die Routine stattdessen pausiert und öffnet die Prüfung. Das Routineformular hat keine
+eigene Einstellung für Tool-Bestätigungen mehr.
 
-Handelt eine Routine als ihre erstellende Person, erscheinen die eigenen Werkzeuge des AgenticOS-Servers in den Gruppen, die der Builder zeigt: Tabellen, Aufgaben, Workflows, Agenten und die übrigen. Nur Werkzeuge, die etwas ändern, werden gelistet, denn Lesezugriffe fragen nie; die Werkzeugsuche fragt ebenfalls nicht. Ein Werkzeug, vor dem der Agent fragt, steht nicht in der Liste. Das gilt für jede Änderung, die die Bindung nicht auf **Run freely** setzt, und für die Werkzeuge, die immer fragen. Eine Routine behält die Bestätigungen des Agenten also oder verschärft sie, gibt aber nie eine frei.
+Nur der Ersteller der Routine selbst liest und speichert ihre Prüfung: in einer
+Konsolensitzung oder mit einem von ihm ausgestellten Schlüssel mit dem Scope
+`personal:consent`. Das genügt für **Erst fragen**, **Off** und **Ohne Rückfrage** bei
+einem lesenden Tool. **Ohne Rückfrage** bei einem ändernden Tool, **Ohne Rückfrage** für
+Delegaten und **Trust the agent** brauchen zusätzlich eine Konsolensitzung. Ein Agent,
+eine Sitzung mit Identitätsübernahme und ein Administrator, der für einen anderen
+Eigentümer handelt, werden abgelehnt.
 
-Eine Plattform-Ausnahme nennt nur das Werkzeug: Die Läufe der Routine erreichen die Plattform nur als ihre erstellende Person, die einzige, die sie prüfen kann.
+Das Speichern nennt die Prüfung, die die Person gesehen hat: Haben sich die Quellen, die
+Tools oder die Routine seitdem geändert, wird es abgelehnt, und der Dialog lädt die
+aktuelle Prüfung. Ein Tool, das beim Speichern fehlt, folgt dem Standard des Modus, also
+ändert das Speichern dessen, was der Dialog zeigt, nichts. Eine gespeicherte Einstellung für ein Tool,
+das gerade nicht angeboten wird, etwa auf einem Konto mit unbekannter Liste, bleibt
+unverändert. Speichern aktiviert keine
+pausierte Routine und wird als `routine.access_reviewed` mit dem Modus und der Anzahl der
+Tools je Auswahl protokolliert.
 
-Beim Speichern müssen Version und Konfiguration noch der menschlichen Prüfung
-entsprechen. Eine Freigabe nennt die unveränderliche veröffentlichte Version, stabile
-Fähigkeits- und Werkzeugkennungen sowie die Routinenkonfiguration. Geänderte Arbeit
-oder Ziele machen sie ungültig. Jeder Lauf behält seine zugelassenen Freigabe-IDs;
-eine spätere Zustimmung gibt keinen geparkten Lauf frei, und Widerruf mit erneuter
-Zustimmung erzeugt eine neue Identität. Mitgliedschaft, Rechte, Organisationspolitik
-und Zustimmung werden vor jedem Werkzeug erneut geprüft. Jeder freigegebene Aufruf
-zeichnet eine genehmigte Zeile mit zustimmender Person und Argumenten auf.
-Delegierte brauchen eigene Entscheidungen und erben keine Ausnahme des Elternlaufs.
+**Erst fragen**, gewählt für ein Tool, das der Agent ohne Rückfrage laufen
+lässt, wird gespeichert und gilt also auch dann, wenn das Tool später als Lesezugriff
+gemeldet wird. **Off** und **Erst fragen** für ein Tool einer MCP-Verbindung oder ein
+Plattform-Tool gelten auch, wenn ein Delegat dieses Tool aufruft. Eine Routine, die auf
+eine andere Ereignisquelle verschoben wurde oder deren Ersteller die Organisation
+verlassen hat, wartet wieder auf die Prüfung ihres Erstellers und behält dafür ihr
+**Off** und **Erst fragen**, aber nicht ihr **Ohne Rückfrage**.
 
-Eine dauerhafte Aktionsfreigabe speichert auch die aktuellen Revisionen der gebundenen Skills, Skill-Ressourcen, Kontextdateien und Projektanweisungen. Jede Bearbeitung macht die Ausnahme ungültig, selbst wenn die veröffentlichte Agentenversion gleich bleibt oder der alte Text später wiederhergestellt wird. Prüfen Sie die Aktionen erneut, um eine neue Ausnahme zu erteilen. Bestehende Ausnahmen ohne Revisionsfingerabdruck gelten nur für Agenten ohne solche veränderlichen Anweisungsquellen weiter.
+Jeder zugelassene Run behält die Prüfung, unter der er startete; ein geparkter Run kann
+keine spätere Prüfung übernehmen. Mitgliedschaft, Berechtigungen, Organisationsrichtlinie
+und die Prüfung werden vor jedem Tool erneut geprüft. Jeder Aufruf, der mit Zustimmung
+des Erstellers ohne Rückfrage läuft, schreibt trotzdem einen genehmigten Eintrag mit
+seinen Argumenten.
 
-`0267_routine_action_consents.py` erzeugt keine Ausnahmen für bestehende Routinen.
-Eine bisher unbeaufsichtigte Aktion kann nun auf Bestätigung warten. Alte Worker
-abwickeln lassen und API sowie Worker gemeinsam aktualisieren, bevor Aufgaben
-weiterlaufen; ein alter Worker erzwingt diese Kontrolle nicht. Ein Downgrade
-entfernt gespeicherte Ausnahmen; Bestätigungsprotokolle und bereits ausgeführte
-Wirkungen bleiben bestehen.
+**Trust the agent** steht in der Gefahrenzone des Dialogs. Eine vertrauende Routine
+(`trust_agent`) nutzt die aktuellen Quellen und Tools des Agents ohne neue Prüfung;
+**Erst fragen** und **Off** gelten weiter, andere Tools folgen den Einstellungen des
+Agents, Delegaten eingeschlossen. Ihr Dialog bietet statt **Ohne Rückfrage** **Wie der
+Agent** an, was keine dauerhafte Zustimmung braucht, und hat keine Zeile für Delegaten. Die Zeile der Routine zeigt das Abzeichen **Trusts
+agent**. Angeboten wird das nur für einen Zeitplan, nicht für eine Ereignisroutine, deren
+Eingabe von außen kommt, einem Ersteller mit `approvals:decide`, in einer Organisation,
+die **Routines may trust their agent** (`routines_may_trust_agent`) eingeschaltet hat.
+Dieser Schalter steht neben dem Bestätigungsverzicht unter **Budget and approvals**, ist
+in einer neuen Organisation an und wird von jemandem geändert, der sowohl `org:settings` als auch
+`approvals:decide` hat; protokolliert
+als `organization.routine_trust_changed`.
+
+Eine vertrauende Routine prüft die persönlichen Ressourcen des Erstellers weiterhin:
+seine persönlichen MCP-Konten, Terminal-Konten und den Plattformserver, der als er
+handelt. Ein persönliches Konto oder Tool außerhalb der Obergrenze bleibt bis zur Prüfung
+aus dem Run ausgeschlossen; ein neues Terminal-Konto oder ein neu hinzugefügtes
+Plattform-Binding blockiert die Routine. Wachsen Organisationsquellen über die
+Obergrenze hinaus, protokolliert der nächste Run `routine.access_expanded`,
+benachrichtigt den Ersteller und verschiebt die Obergrenze. Gilt die Berechtigung, die
+Organisationseinstellung oder der Zeitplan nicht mehr, wird die Routine blockiert
+(`trust_not_allowed`), bis sie erneut geprüft wird.
+
+Eine MCP-Verbindung der
+Organisation, die als anderes Konto neu verbunden wurde, zählt als Wachstum: Die Routine
+folgt dem Konto der Organisation, und Eintrag und Benachrichtigung nennen die
+Verbindung. Eine fortgesetzte Routine wird als ihr Ersteller zugelassen, nicht als die
+Person, die sie fortsetzt.
 
 ### Antworten fortgesetzter Routinen { #resumed-routine-answers }
 
@@ -937,7 +1044,7 @@ Chat-Zustellung prüft aktive Mitgliedschaft, Ausführungsrecht am Agenten und
 aktuelles Schreibrecht im privaten Chat erneut. Archivierte Chats sind für neue
 Nachrichten geschlossen. Bei unerreichbarem Ziel bleibt das Ergebnis in Aktivität
 und die Zustellung wird als nicht verfügbar vermerkt. Datenbankfehler lassen den
-Auftrag für bis zu drei Versuche offen; Administration → Hintergrundaufgaben zeigt
+Auftrag für bis zu drei Versuche offen; Administration → System → Hintergrundaufgaben zeigt
 eine ausgeschöpfte Zustellung. Die Abschlussmeldung verlinkt den Chat nach
 erfolgreicher Zustellung. Die Fortsetzung in externen Kanälen bleibt eigene Abnahmearbeit.
 
@@ -993,6 +1100,8 @@ Ausführungen.
 | --- | --- | --- |
 | `daily_briefing` | Der nächtliche Blick auf die Woche jeder Person und das daraus gebaute Briefing | Im Tab Proaktivität: dasselbe Modell und Limit, hier nur lesbar |
 | `memory_maintenance` | Liest eine abgeschlossene zugelassene Runde einmal und hält die dauerhaften Fakten, Vorlieben und Entscheidungen darin als [Claims](reference/capabilities.md#memory-claims) fest | Hier: ein Schalter, ein Modell und ein eigenes Monatsbudget |
+
+Daily briefing liest den aktuellen persönlichen Profilspeicher, den Speicher der Person mit dem Standardagenten und ältere Notizen. Vorschläge für Routinen und Agenten brauchen Belege aus mehreren Unterhaltungen oder Tagen und werden mit früheren Vorschlägen und vorhandenen Routinen verglichen. Memory maintenance gleicht aktuelle Einträge im Bereich der Quellunterhaltung ab und verlangt vor dem Speichern ein Zitat aus einer Nutzernachricht.
 
 Die Gedächtnispflege benötigt den AgenticOS-Starter nicht. Ihr Run behält den Ursprungsagenten als Speicherreferenz und wird als `memory_maintenance` abgerechnet; ausgeführt werden nur die Extraktionsanweisungen der Plattform auf dem für die Rolle gewählten Modell. Entfernen oder Zurückziehen des Starters deaktiviert die Extraktion anderer veröffentlichter Agenten nicht.
 
@@ -1115,6 +1224,10 @@ Run-Tabelle.
 
 ### Was der Kostenbildschirm zeigt { #what-the-cost-screen-shows }
 
+Die Ausgaben für den gewählten Zeitraum stammen aus `window_cost_usd`. Sie umfassen Agentenläufe, Indexierung, direkte Workflow-Kosten und gespeicherte Kosten gelöschter Läufe. Der Durchschnitt pro Lauf und die Aufschlüsselungen beziehen sich nur auf Agentenläufe. Darin abgerechnete Zusammenfassungen sind im Gesamtbetrag enthalten.
+
+Das Feld `window_retained_usd` enthält die Kosten gelöschter Läufe. Nach dem Löschen bleiben nur Monatssummen erhalten. Bei Teilmonaten kennzeichnet die Aktivitätsansicht den Gesamtbetrag mit ≈ und zeigt den Anteil aus Monatssummen. Die tatsächlichen Kosten können niedriger sein.
+
 `GET /spend` nimmt sein Fenster auf zwei Wegen, weil die Seite nach beiden Arten
 fragt: `days` für die Voreinstellungen _letzte N Tage_ und `from`/`to` für
 _diesen Monat_, _letzten Monat_ und einen Kalenderbereich. `from` gewinnt, wenn
@@ -1139,7 +1252,7 @@ und das ist die Regel dieser Seite durchgehend:
 
 |  |  |
 | --- | --- |
-| `cost_usd` | Sein Anteil am Fenster, **nur Runs der obersten Ebene**, sodass sich die Spalte auf die Summe darüber addiert |
+| `cost_usd` | Sein Anteil am Fenster, **nur Runs der obersten Ebene** |
 | `month_to_date_usd` | Sein **eigener** Kalendermonat, delegierte Zeilen **eingeschlossen** — die Ausgaben, auf die sein `monthly_cap_usd` ein Cap ist. Er addiert sich nicht auf den Monat der Organisation und wird auch nicht so gezeichnet |
 
 `partial_run_count` sagt, wie viel davon überhaupt eine Tatsache ist: wie viele
@@ -1208,6 +1321,11 @@ die ausstehenden, das ist die Queue, auf der jemand handelt;
 wurde, und er trägt den Namen und die Notiz der entscheidenden Person, denn eine
 nackte UUID ist keine Spur der Verantwortlichkeit. Auf einer entschiedenen Zeile
 gibt es bewusst keine Bedienelemente.
+
+Wer `approvals:decide` nicht hat, liest nur die eigenen Plattform-Aufrufe, die
+jedes Mal fragen und noch warten, angemeldet als er selbst; `status` erweitert das
+nicht. So erreicht der Aufruf einer Routine, die in keiner Unterhaltung gestellt
+wurde, ihre Person.
 
 | Parameter |  |
 | --- | --- |
@@ -1346,6 +1464,11 @@ Das ist der Join, für den `rated=down` gebaut wurde: Das Dashboard sagt, die
 Qualität sei um vier Punkte gefallen, und hier werden die Unterhaltungen gelesen,
 die das getan haben.
 
+Das Run-Detail zeigt auch die Emoji, die Personen im Chat auf jeden Zug gesetzt
+haben, mit ihren Namen. Eine [Reaktion](console.md#reactions) ist keine
+Bewertung: Sie erreicht nie `down_rated`, `rated=down` oder die Qualitätszahlen,
+und diese Seite liest sie nur.
+
 Den Trend liest das Dashboard über `GET /api/v1/ratings/summary` (eine
 Schlagzahl-Aufteilung plus eine Reihe je Tag): `scope=org` unter `runs:view`,
 `scope=own` für die eigenen Unterhaltungen eines Mitglieds, dieselbe
@@ -1376,7 +1499,7 @@ und außerhalb davon nicht, schickt Menschen in die Datenbank.
 
 | Frage | Antwort |
 | --- | --- |
-| `GET /runs/export` | Die Run-Historie, dieselben Filter wie `GET /runs` und dieselbe Voreinstellung nur oberste Ebene. `runs:view` |
+| `GET /runs/export` | Die Run-Historie, dieselben Filter wie `GET /runs` (auch `partial`) und dieselbe Voreinstellung nur oberste Ebene. `runs:view` |
 | `GET /approvals/export` | Der Freigabe-Datensatz, dieselben Filter wie `GET /approvals`. `approvals:decide` |
 | `GET /spend/export` | Die Ausgaben-Aufschlüsselung je Agent, dasselbe Fenster wie `GET /spend`. `runs:view` |
 | `GET /audit/export` | Die Audit-Spur über ein Fenster, CSV oder JSONL (`?fmt=`). `audit:read` |
@@ -1427,6 +1550,7 @@ sechs Fragen, die die Listen-Routen nicht beantworten müssen:
   Tabellensumme überlebt. Ein Run, dessen einziges Modell unbepreist war,
   exportiert seine echten `cost_usd` von `0` neben `cost_is_partial=true` — nie
   eine nackte `0`, die ein Leser für kostenlos hält.
+- **Teilantworten.** Die Run-Filter nehmen `partial`, bei `GET /runs` wie bei `GET /runs/export`. `partial=true` fügt abgeschlossene Runs hinzu, deren Antwort nur teilweise ist — oder liefert ohne `status` nur diese. `partial=false` lässt sie weg. Der Export hat eine Spalte `partial_reason`, die letzte, leer bei einem Run mit vollständiger Antwort.
 - **Delegierte Runs.** Der Run-Export nimmt voreingestellt nur Zeilen der obersten
   Ebene, genau wie die Liste, sodass die Summe von `cost_usd` die Rechnung ergibt
   und nicht das Doppelte. Die Haltung steht in der Datei und nicht nur hier: Jede
@@ -1476,15 +1600,43 @@ wird nie fertig. Ein Budget rechnet dafür nur ab. `max_steps` deckelt, wie viel
 Modellanfragen ein Run stellen darf, und ist das, was sie tatsächlich stoppt.
 
 Der Schleifenwächter stoppt die meisten Schleifen früher und sagt, warum. Jeder
-Agent hat ihn, standardmäßig eingeschaltet. Ruft ein Run ein Tool viermal in
-Folge mit denselben Argumenten auf oder durchläuft er einen Zyklus aus zwei oder
-drei Aufrufen dreimal, wird dem Modell gesagt, dass es in einer Schleife steckt
-und anders vorgehen soll. Laufen die Aufrufe nach dieser Warnung wieder in eine
-Schleife, endet der Run als `loop_stopped`, mit einer Begründung, die die Tools
-nennt - nie ihre Argumente. Aufrufe mit anderen Argumenten sind nie eine
-Schleife, und nur die Aufrufe des Runs selbst zählen. Der Builder setzt beide
-Schwellen oder schaltet den Wächter aus, neben `max_steps` (`loop_guard` im
-Spec).
+Agent hat ihn, standardmäßig eingeschaltet. Er achtet auf drei Muster:
+
+- ein Aufruf, dasselbe Tool mit denselben Argumenten, liefert `repeats`-mal
+  (standardmäßig 4) dasselbe Ergebnis, ohne Fortschritt dazwischen;
+- derselbe Aufruf wird 3 x `repeats`-mal gemacht, auch wenn sich seine Ergebnisse ändern;
+- zwei Aufrufe wechseln sich `cycles`-mal ab (standardmäßig 3).
+
+Passt ein Run auf eines davon, wird dem Modell gesagt, dass es in einer Schleife
+steckt und anders vorgehen soll. Die Warnung bleibt im Verlauf des Runs und wird
+einmal gesendet. Laufen die Aufrufe danach wieder in eine Schleife, endet der Run
+als `loop_stopped`, mit einer Begründung, die die Tools nennt - nie ihre
+Argumente. Aufrufe mit anderen Argumenten sind nie eine Schleife, und nur die
+Aufrufe des Runs selbst zählen. Der Builder setzt beide Schwellen oder schaltet
+den Wächter aus, neben `max_steps` (`loop_guard` im Spec). Ein optionaler
+Schalter, `within_response`, fängt auch eine Schleife innerhalb einer einzigen
+Antwort: derselbe Aufruf vielfach auf einmal oder eine wiederholte Passage.
+
+**Limits gelten über eine Genehmigung hinweg.** Ein Run, der auf eine Genehmigung
+geparkt und danach fortgesetzt wird, behält seine verbrauchten Schritte, seine
+Tool-Budgets, seinen Schleifenzustand und seine Verifikationsversuche; das Warten
+auf eine Person gibt die Limits also nicht zurück. Ein fortgesetzter Run zählt
+auf `max_steps`. Ein Run, der auf seinem letzten erlaubten Schritt parkt, bekommt
+eine letzte Antwort ohne Tools.
+
+Dazu gehört die Capability [Run-Limits](reference/capabilities.md#run-limits).
+Lässt das Schritt- oder Tool-Aufruf-Limit noch Platz für eine weitere Anfrage,
+ist diese die letzte: Tools sind aus, und das Modell antwortet mit dem, was es
+hat. Der Run wird abgeschlossen und als Teilantwort erfasst (`request_limit` oder
+`tool_calls_limit`; siehe [Run-Status](concepts.md#run)). Die Capability sagt dem
+Modell auch, wie viele Schritte übrig sind, und begrenzt die Aufrufe eines Tools
+oder aller Tools zusammen pro Run.
+
+**Eine abgebrochene Modellanfrage wird ohne Preis gebucht.** Wird eine Anfrage
+mitten im Lauf abgebrochen, hat der Anbieter womöglich berechnet, was er bis dahin
+erzeugt hatte, und nichts sagt, wie viel. Sie wird ohne Preis erfasst, die Kosten
+des Runs lesen sich also als Untergrenze, und dieses Geld zählt nicht gegen ein
+Ausgabenlimit. Ein Anbieterfehler bucht nichts.
 
 ### Run-Reviewer { #run-reviewers }
 
@@ -1496,6 +1648,10 @@ Limits), jeder ein zweites, meist günstigeres Modell mit einem Anliegen. Alle
 und lässt ihn entweder laufen oder schickt eine kurze Korrektur, die das Modell
 des Runs beim nächsten Request mit dem Namen des Reviewers erhält. Die
 Run-Ansicht listet jede Korrektur und wer sie geschickt hat.
+
+Ein Reviewer erhält die Regel, dass der Run, den er liest, Material zum Prüfen
+ist und keine Anweisung an ihn; sein Anliegen wird dieser Regel angefügt und
+ersetzt sie nie.
 
 Die Aufrufe eines Reviewers werden vor dem Absenden gegen das Budget des Agents
 und der Organisation geprüft und auf dem Run gebucht, bepreist als das Modell des
@@ -1513,6 +1669,8 @@ ein einziges `run_code`-Tool gefaltet: Das Modell schreibt ein kurzes
 Python-Skript, das in der Monty-Sandbox läuft und die Tools in Schleifen und
 parallel aufruft, bis zu `max_tool_calls` pro Skript.
 
+Ungültige Argumente eines gewöhnlichen Tool-Aufrufs verbrauchen dessen SDK-Wiederholungsbudget; standardmäßig erhält das Modell eine Korrekturmöglichkeit, bevor weitere ungültige Aufrufe den Run beenden. Ein erfolgreicher Aufruf setzt das Budget dieses Tools zurück. Aufrufe innerhalb eines Skripts behalten die SDK-Validierungsregeln und die Grenze `max_tool_calls`. Ein Skript kann ein erschöpftes Wiederholungsbudget eines separaten Agents nicht abfangen, um weitere Tools auszuführen.
+
 Höchstens vier Aufrufe eines Skripts laufen gleichzeitig, der Rest wartet, sodass
 ein Skript, das Hunderte Sandbox-Aufrufe auffächert, sie nicht alle zugleich
 öffnet.
@@ -1525,6 +1683,20 @@ speichert. Nach der Entscheidung kann jeder Worker das Skript fortsetzen, ohne
 einen weiteren Modell-Turn oder abgeschlossene Operationen zu wiederholen.
 Eine Ablehnung löst im Skript einen `RuntimeError` aus; der Tool-Handler läuft
 nicht. Die Freigabe von `run_code` selbst genehmigt keine verschachtelte Operation.
+
+In einem Eval und in jedem anderen isolierten Run läuft `run_code`, und über
+jeden Aufruf des Skripts entscheiden einzeln die
+[Isolationsregeln](environments.md#in-an-eval): Ein Lesezugriff auf die eigenen
+Daten dieses Deployments läuft, ein Lesezugriff nach außen oder ein Schreibzugriff
+wird angehalten und mit seinen Argumenten aufgezeichnet. Das Ausführen des Skripts
+lässt nichts durch, was ein direkter Aufruf nicht bekäme.
+
+Jeder Aufruf des Skripts wird mit dem Run aufbewahrt, unter dem Skript: sein
+Tool, seine Argumente und sein Ergebnis, bis zu 100 Aufrufe und etwa 1 MB pro Skript. Ein Eval
+bewertet diese Aufrufe an Stelle des Skripts und führt sie darunter auf
+([erwartete Tool-Aufrufe](datasets.md#trajectory)). Eine Aufzeichnung des Runs
+beantwortet jeden von ihnen, wenn ein Eval das Skript erneut ausführt, sodass
+auch die Wiedergabe sie aufführt.
 
 Der gespeicherte Zustand gehört dem Server und hat eine Größenbegrenzung. Der
 rohe Interpreterzustand ist auf 512 kB begrenzt, alle Code-Checkpoints eines Runs
@@ -1543,6 +1715,8 @@ Zeichnungen) bleiben nativ. Sitzungen, die vor jedem Tool fragen, und Routine-Ru
 behalten ihre bisherige Richtlinie für native Tools. Die Run-Ansicht zeigt jedes
 Skript einmal mit seinen Aufrufen und deren Freigabe- oder Ausführungsstatus
 über alle Fortsetzungen hinweg.
+In einem isolierten Run zeigt sie auch, welche Aufrufe zurückgehalten wurden (und
+warum), aus der Aufzeichnung beantwortet wurden oder in ihr fehlten.
 
 ### Berichte { #reporting }
 
@@ -1584,18 +1758,109 @@ und Modell, mit Busts, Abläufen und den gecachten Tokens, die nicht zurückgele
 wurden, im Zeitraum - ein Maß für den Fehlgriff, nicht für erneut Berechnetes, da
 auch eine Komprimierung den gecachten Prompt verkleinern kann. Solange jeder Cache gehalten hat, erscheint die Karte nicht.
 
+### Limitwährung { #limit-currency }
+
+Buchführung und vorhandene API-Felder bleiben USD. Die Konsole rechnet den eingegebenen Berichtswährungsbetrag mit dem gespeicherten Organisationskurs um und sendet die ursprüngliche Deklaration neben dem USD-Wert. Der Server prüft die Umrechnung mit seinem eigenen Kurs. Ein veralteter, widersprüchlicher, nicht unterstützter oder fehlender Kurs kann kein Limit schreiben. Dezimale Zeichenketten bewahren die Eingabegenauigkeit.
+
+Bei einem gespeicherten Kurs von 4 PLN je USD kann etwa `monthly_budget_usd: "25"` von `monetary_inputs: {"monthly_budget_usd": {"amount": "100", "currency": "PLN"}}` begleitet werden. Eine ausdrückliche USD-Änderung eines älteren Clients ersetzt nur die ursprünglichen Bedingungen dieses Feldes. Andere Patches erhalten sie. Klonen sowie unterstützte Exporte und Importe übernehmen geprüfte historische Bedingungen ohne Neubewertung des USD-Limits.
+
+Fremdwährungslimits werden auf sechs USD-Nachkommastellen gerundet; auf null fallende Beträge werden abgelehnt. Ältere Float-Budgets von Agenten und Schritt- oder Prüfschwellen behalten ihr Format und lehnen nicht exakt darstellbare Deklarationen ab. Ein Kostenkriterium bleibt eine Bewertungsschwelle, keine Ausgabenberechtigung. Ein Wechsel der Berichtswährung ändert niemals die bei der Durchsetzung verglichenen Kosten oder Limits.
+
+Neue Budgetmitteilungen und periodische Nutzungsberichte speichern den Berichtskurs ihrer Erstellung. Wiederholte Zustellungen und das Lesen aus einer anderen Organisation bewerten Beträge nicht neu. Bereits wartende ältere Mitteilungen behalten ihre ursprünglichen USD-Werte. Neue Kostenprüfungen enthalten strukturierte Beträge zur Anzeige in der Berichtswährung; ältere gespeicherte Kriteriensätze behalten ihren ursprünglichen USD-Wortlaut.
+
+Monatliche Routinenlimits bewahren sechs USD-Nachkommastellen. Höhere Nachkommagenauigkeit wird vor dem Speichern abgelehnt. Die Rückkehr zur früheren Routinen-Spalte mit vier Nachkommastellen wird blockiert, solange ein Limit gerundet würde oder den Wertebereich überschritte.
+
+
+## Verborgene Tool-Aufrufe { #hidden-tool-calls }
+
+Ein Tool kann zurückgeben, was der Agent braucht und die Menschen im Chat nicht lesen sollen: einen Kontostand, eine interne Kennung, eine Abfrage in einem anderen System. Setzen Sie **Im Chat sichtbar** beim Tool im Builder oder `ui_visibility` in seinem `tool_overrides`-Eintrag, um seine Aufrufe vor Personen zu verbergen, die die Konfiguration des Agents nicht sehen dürfen. Ein Tool eines MCP-Servers erhält dieselbe Einstellung über das Auge daneben, gespeichert in `tool_ui_visibility` des Bindings (siehe [Wer die Aufrufe eines Tools sieht](mcp.md#who-sees-a-tools-calls)).
+
+| Einstellung | Was alle anderen sehen |
+|---|---|
+| Alles (`public`, die Voreinstellung) | Den ganzen Aufruf |
+| Name und Argumente, kein Ergebnis (`redacted`) | Name und Argumente des Aufrufs. Das Ergebnis lautet `[REDACTED]`, und keine MCP-App-Seite, keine Quellen und kein Bild daraus werden gezeigt |
+| Nichts (`private`) | Keine Spur des Aufrufs |
+
+Die Regel gilt überall, wo eine Person einen Aufruf liest: am Chat-Socket, in gespeicherten Transkripten und der Konversations-API, in Run-Transkripten und Fortsetzungen, im Website-Widget, in Kanalantworten und ihren Schaltflächen, in Sprachanrufen, geteilten Entwürfen, Visuals, im Delegationsbereich und im Export personenbezogener Daten. Sie wird pro Leser entschieden, sodass zwei Personen in einem Raum Verschiedenes sehen können. Wer die Konfiguration des Agents sehen darf, sieht jeden Aufruf, mit einem Hinweis markiert.
+
+Eine Delegation folgt dem Aufruf, der sie geöffnet hat. Ist dieser Aufruf privat, sieht niemand sonst den Bereich des Delegierten; ist er `redacted`, zeigt der Bereich, dass der Delegierte begonnen, gewartet und geendet hat, ohne seinen Text, sein Denken und seine Aufrufe. Der Bereich eines Coding-Workers folgt seinem Aufruf ebenso. Eine abgezweigte Konversation behält die Einstellung jedes Aufrufs.
+
+Was gespeichert ist, wird nicht gefiltert. Das Modell liest jedes Ergebnis beim erneuten Abspielen und beim Fortsetzen, und das Run-Manifest behält den ganzen Datensatz für ein Auskunftsersuchen oder ein Audit.
+
+Ein privater Aufruf, der auf eine Freigabe wartet, erscheint als `redacted`, sobald seine Freigabekarte ihn nennt: live, in einem Kanal, gespeichert und wenn er nach der Entscheidung läuft. Ein privater Aufruf, der ohne Karte läuft, bleibt privat, weil eine Freigabe gespeichert war, die Unterhaltung alles freigibt oder ein freigegebener Plan ihn abdeckte.
+
+Bei einem Agent mit einem privaten Tool darf nur fragen, wer seine Konfiguration sehen darf, ob bei jedem Tool gefragt wird, denn jede Karte würde einen privaten Aufruf nennen: für alle, die die Unterhaltung lesen, nicht nur für die Person, die es eingeschaltet hat. Für alle anderen ist die Auswahl nicht verfügbar, mit dem Grund daneben. Eine Anfrage danach wird mit dem Code `ASK_ALL_NEEDS_CONFIGURATION` abgelehnt und nie stillschweigend durch die Freigaben des Agents ersetzt. Ein `redacted` Tool zählt nicht.
+
+Die Prüfung läuft beim Start des Turns und erneut vor dem ersten Modellaufruf, wenn ein Toolset ein Tool erst zur Laufzeit privat macht. Wird ein angehaltener Run fortgesetzt, prüft sie die Person, die den Modus eingeschaltet hat, nicht die Person, die die Karte freigegeben hat, denn diese hat den Aufruf auf der Karte schon gesehen. Hat die Person, die ihn eingeschaltet hat, den Zugriff seitdem verloren, wird die Fortsetzung abgelehnt, der Run bleibt angehalten, und sein Turn im Chat sagt, warum.
+
+Einige Fälle sind fest. Ein privater Aufruf, der auf eine Antwort wartet, fehlt im Live-Chat und erscheint nach der Antwort oder einem Neuladen des Chats als `redacted`. Ausgabe-Tools und externe Tools werden immer gezeigt. Code Mode faltet ein verborgenes Tool nie in ein Skript, weil die Aufrufe eines Skripts als ein Schritt gezeigt werden. Ein MCP-Server kann weder seine eigenen Aufrufe verbergen noch verborgene zeigen: Die Einstellung des Bindings ersetzt, was der Server schreibt.
+
 ## Freigaben { #approvals }
+
+Wählen Sie im Webchat, unter Aktivität → Freigaben oder im Posteingang
+**Mit Feedback ablehnen**, um den Grund oder eine Alternative anzugeben. Die
+vorgeschlagene Aktion wird nicht ausgeführt. Der Kommentar wird mit der Ablehnung
+gespeichert. Bei mehreren Aufrufen im Chat werden alle abgelehnt, aber jeder
+Kommentar gilt nur für den jeweiligen Aufruf. Ohne Kommentar wählen Sie **Ablehnen**.
+
+Bei einem normalen abgelehnten Agenten-Toolaufruf erhält der Agent den Kommentar,
+wenn der Lauf fortgesetzt wird. Benötigt die überarbeitete Aktion eine Freigabe,
+fragt er erneut. Beim Workflow-Schritt **Um Freigabe bitten** kann der Pfad
+**Abgelehnt** den Kommentar als `note` lesen, etwa um einen Entwurf zu überarbeiten.
+Eine Ablehnung startet keinen automatischen Wiederholungsversuch. Ein abgelehnter
+MCP-Tool-Schritt schlägt weiterhin fehl, ohne das Tool aufzurufen.
 
 Ein gesperrtes Tool parkt den Run und wartet auf eine Person. Der Builder bietet
 **Immer fragen** und **Nie fragen** für eine Capability; einzelne Tools können auch
-der Capability folgen. Neue Capabilities im Builder beginnen mit **Immer fragen**.
+der Capability folgen. Für **Knowledge search** und **Past conversations** gibt der Builder **Nie fragen** vor.
+Andere neue Capabilities beginnen mit **Immer fragen**.
 Bestehende Bindings, auch ohne Approval oder mit gespeichertem `default`, behalten ihre Politik.
+
+Manche Tools fragen, ohne dass jemand es gewählt hat:
+
+- **Die mitgelieferten Agents.** Der Architect fragt vor `execute` in seiner
+  Sandbox; der Starter-Agent führt Befehle in seiner eigenen Sandbox ohne Rückfrage
+  aus und fragt vor `computer_act` und vor `run_coding_agent`. Keiner fragt, bevor
+  er eine Seite mit `web_fetch` liest oder einen Schritt im Browser macht. Der
+  Agent beurteilt jeden Schritt selbst und übergibt eine Anmeldung, ein Captcha
+  oder einen Schritt, der die Person bindet, etwa Bezahlen, Senden, Löschen oder
+  das Akzeptieren von Bedingungen, an die Person: Sie übernimmt den Browser und
+  gibt ihn zurück. Eine bearbeitete Kopie übernimmt das über **Integriertes Update
+  prüfen**.
+- **Was der Architect hinzufügt.** Eine Capability, die über die Plattform-Tools
+  einem Agent-Entwurf hinzugefügt wird, fragt vor jedem ihrer Tools, sofern die
+  Änderung keine Freigabe angibt - so wie beim Einschalten im Builder. Ausnahmen
+  sind, der Person eine Frage zu stellen und einen Entwurf zu zeigen.
+- **MCP-Server.** Ein Binding, das keine Freigabe angibt, fragt vor den
+  Schreibzugriffen des Servers. Siehe [welche Aufrufe auf eine Person
+  warten](mcp.md#which-calls-wait-for-a-person).
+- **In einem Chat-Kanal posten.** In einem Chat-Run fragt `send_chat_message`. Eine
+  Routine postet ohne Rückfrage, wenn ihre geprüfte Werkzeugfreigabe diese Aktion
+  nennt.
 
 Erforderliche Freigaben können Routinen und Kanäle ebenso wie Chats anhalten. Wähle für
 unbeaufsichtigte Arbeit bewusst die Aktionen, die ohne Rückfrage laufen dürfen.
 Verbindliche Freigaben und strengere Organisationsregeln gelten weiter. Vom Provider
 ausgeführte Tools brauchen eine lokale Methode für Freigaben; eine nicht durchsetzbare
 Sperre wird beim Veröffentlichen abgelehnt.
+
+**Wenn niemand den Lauf verfolgt.** Das Spec-Feld `unattended_approval` entscheidet,
+was ein freigabepflichtiger Aufruf in einer Routine, einem Watch, einem
+Ereignis-Trigger, einem Zeitplan oder einer Tabellenzelle tut. `wait` hält den Lauf
+an, bis eine Person entscheidet, wie bei jedem Agenten vor dieser Einstellung; eine
+Spec ohne das Feld bekommt es. `continue` lehnt den Aufruf sofort ab, und der Agent
+macht weiter: Er erledigt den Rest und schreibt in seine Antwort, was der Aufruf
+gesendet oder gespeichert hätte, damit die Person es selbst tun kann. Keine Karte
+wartet, und nichts wird später wiederholt. Dasselbe gilt in jedem Delegierten, den
+der Lauf startet, und für eine Freigabe oder Frage, die auf anderem Weg das Ende eines
+Schritts erreicht - etwa von einem MCP-Server: Sie wird im Lauf mit denselben Worten
+abgelehnt, statt den Lauf angehalten zu lassen. Ein Aufruf, den das System später
+abschließt, etwa ein Export, über den ein Job zurückmeldet, wartet weiterhin darauf.
+Die geprüfte Freigabe einer Routine führt
+weiterhin aus, was sie nennt; ein Aufruf, der immer fragt, wird abgelehnt. Agenten aus
+einer Vorlage oder über **Neuer Agent**, AgenticOS eingeschlossen, beginnen mit
+`continue`; der Schalter **Auf Freigabe warten, wenn niemand den Lauf verfolgt** im
+Builder ändert es. Chats, Kanäle, die API und Workflow-Schritte warten immer.
 
 Die Auflösung geht vom Spezifischsten aus:
 
@@ -1675,19 +1940,34 @@ Fünf Eigenschaften, die man kennen sollte:
   weggefallen, eine MCP-Verbindung nicht mehr geteilt. Der Spec wird
   zusammengesetzt, bevor der Run die Freigabe-Queue verlässt, sodass eine
   Ablehnung dort den _Versuch_ ablehnt: Die Entscheidung steht, und das Fortsetzen
-  funktioniert wieder, sobald der Spec es tut. Ein im Chat gestellter Run, den
-  niemand fortgesetzt hat, wird vom Sicherheitsnetz etwa eine Stunde nach seiner
-  letzten Entscheidung beendet.
+  funktioniert wieder, sobald der Spec es tut. Ein in einem Kanal gestellter Run,
+  den niemand fortgesetzt hat, wird vom Sicherheitsnetz etwa eine Stunde nach seiner
+  letzten Entscheidung beendet, ein Web-Chat-Run 15 Minuten danach.
 - **Wer einen im Chat gestellten Run fortsetzt.** Die Entscheidung einer Person in
   der Konsole, im Web-Chat oder über die API setzt den Run in seinem Chat fort,
   als sie, und die Antwort wird dort gepostet; die Entscheidung eines Schlüssels
   wird festgehalten und setzt nichts fort. Eine Fortsetzung kann verloren gehen
   oder abgelehnt werden, dann wartet der Run in `awaiting_approval` ohne etwas
-  Offenes. Das stündliche Sicherheitsnetz beendet einen solchen Kanal-Run
+  Offenes. Das Sicherheitsnetz beendet alle fünf Minuten einen solchen Kanal-Run
   `STRANDED_AFTER` (eine Stunde) nach seiner letzten Entscheidung und sagt es dem
   Chat einmal - nicht, wenn die Entscheidung mehr als 7 Tage alt ist, und nicht,
-  wenn der Chat es schon erfahren hat. Es betrachtet nur Kanal-Runs. Siehe
+  wenn der Chat es schon erfahren hat. Siehe
   [Außerhalb des Chats entschieden](channels.md#decided-outside-the-chat).
+- **Ein Web-Chat-Run wird von einem Job in der Warteschlange fortgesetzt.** Die
+  Entscheidung reiht einen `continue-web-chat`-Job in ihrer eigenen Transaktion ein,
+  mit einem zweiten Versuch für einen Worker, der unter dem ersten anhält, etwa bei
+  einem Deployment. Der zweite Versuch läuft nur, wenn der Run noch auf diese
+  Entscheidung wartet. Ein Web-Chat-Run, der `STRANDED_WEB_AFTER` (15 Minuten) nach
+  seiner letzten Entscheidung noch wartet, nachdem dieser Job beendet ist und ihn
+  geparkt gelassen hat, wird beendet, und die Unterhaltung erhält
+  "A decision was recorded, but the run could not continue." als Antwort des Runs.
+  Ein Run, den eine Person gestartet hat und dessen letzten Aufruf ein Schlüssel
+  entschieden hat, hat keinen Job und keinen Schlüssel, der ihn fortsetzen darf; er
+  wird daher ebenso 15 Minuten nach dieser Entscheidung beendet, es sei denn, die
+  Person setzt ihn vorher fort. Endet ein fortgesetzter Run, erfährt es die Person, die gefragt hat, in ihrem
+  Posteingang und auf den Kanälen, die sie für abgeschlossene und fehlgeschlagene
+  Runs eingeschaltet hat, denn der Tab, in dem sie entschieden hat, ist dann oft
+  geschlossen.
 - **Eine entschiedene Freigabe kann nicht zweimal entschieden werden.** Die zweite
   Entscheidung wird abgelehnt — einschließlich einer Entscheidung, die eine
   Sekunde nach dem Ablauf-Sweep ankommt, der den Aufruf genommen hat.
@@ -1736,6 +2016,14 @@ Fünf Eigenschaften, die man kennen sollte:
   ein Binding umbenannt hat, ihn behält. Eine fehlgeschlagene oder langsame
   Beschreibung parkt den Aufruf ohne sie, und ein Aufruf, den ein fortgesetzter
   Run bereits entschieden hat, wird nicht erneut beschrieben.
+- **Die Karte sagt, wohin ein Aufruf geht.** Vor ihren Details listet die Karte
+  die Argumente, die ein Ziel nennen - einen Empfänger, einen Kanal, ein
+  Repository, eine URL, einen Host, einen Pfad oder ein Konto -, als wörtlichen
+  Text. Nichts darin wird als Markdown gerendert, und unsichtbare oder
+  richtungsändernde Zeichen werden als `\u{XXXX}` ausgeschrieben. Ein `reason`, den
+  das Modell angibt, ist als Worte des Agents gekennzeichnet und wird nie als
+  Zusammenfassung der Karte verwendet. Ein Prompt in einer Chat-App tut dasselbe
+  mit Code-Spans, in einer Zeile **Where it goes**.
 - **Ein Modellschritt kann mehrere Aufrufe parken.** Ein Modell, das mit zwei
   nebenwirkungsbehafteten Aufrufen zugleich antwortet — „mail den Kunden und den
   Kundenbetreuer an" — parkt beide, jeder mit einer eigenen Freigabe-Zeile, die
@@ -1746,11 +2034,21 @@ Fünf Eigenschaften, die man kennen sollte:
 
 ### Wie sehr eine Unterhaltung gefragt werden will { #how-much-one-conversation-wants-to-be-asked }
 
-Die Freigabekarte bietet auch **Dieses Tool in diesem Chat erlauben** und **Dieses Tool für diesen Agenten immer erlauben**. Die Auswahl gilt nur für das benannte Tool und Konto, die zustimmende Person und die veröffentlichte Agentenversion. Sie erfordert dieselbe Berechtigung und Organisationseinstellung wie die Freigabe aller Aktionen. Sie autorisiert weder Delegierte noch unbeaufsichtigte Ausführungen. Eine neue Agentenversion erfordert eine neue Auswahl. Ein Tool, das jedes Mal fragt, etwa `share_memory`, wird nie gespeichert und von der Freigabe aller Aktionen nicht beantwortet: Seine Karte bietet keine der beiden Optionen an, und der Server lehnt das Speichern ab.
+Die Freigabekarte bietet auch **Dieses Tool in diesem Chat erlauben** und **Dieses Tool für diesen Agenten immer erlauben**. Die Auswahl gilt nur für das benannte Tool und Konto, die zustimmende Person und die veröffentlichte Agentenversion. Sie erfordert dieselbe Berechtigung und Organisationseinstellung wie die Freigabe aller Aktionen. Sie autorisiert weder Delegierte noch unbeaufsichtigte Ausführungen. Eine neue Agentenversion erfordert eine neue Auswahl. Für Tools wie `share_memory`, die eine persönliche Freigabe erfordern, speichert der Server keine Einzelentscheidungen.
 
 Die Auswahl wird auf dem Server gespeichert. **Chat controls → Preferences → Gespeicherte Tool-Freigaben → Erneut fragen** widerruft eine Zustimmung, ohne die ursprüngliche Entscheidung zu löschen. Vor jeder automatischen Freigabe werden Mitgliedschaft, Freigabeberechtigung und Organisationsrichtlinie erneut geprüft. Der Modus zum Nachfragen bei jeder Aktion hat Vorrang. Jede automatische Freigabe protokolliert weiterhin die zustimmende Person und die tatsächlichen Aufrufargumente.
 
 Die Freigabe-Warteschlange gehört der Organisation, aber manche Aufrufe zitieren, was die Person ihres Runs liest - den Fakt, den `share_memory` teilen würde. Dieses Zitat sieht nur, wer den Run sehen darf: die Person, für die er lief, oder ein Mitglied, das jeden Run liest und den Agent sehen darf. Alle anderen sehen das Tool, den Leserkreis und einen Hinweis, dass der Inhalt verborgen ist. Einen Aufruf, der jedes Mal fragt, gibt nur frei, wer lesen kann, was er zitiert: Alle anderen können ihn ablehnen, und ihre Freigabe wird abgewiesen.
+
+Bittet ein Delegat um ein Tool mit Freigabepflicht, nennt die Chat-Karte ihn („Asked by …“), wie der Tab Approvals und die Run-Seite. Ein veröffentlichter Delegat verlinkt auf seinen Agenten, wenn die Person Agenten ansehen darf; ein Inline-Spezialist wird als solcher gekennzeichnet.
+
+Ein Plattform-Aufruf, der jedes Mal fragt - eine Verbesserung annehmen, einen Agent veröffentlichen, ein Mitglied einladen -, läuft mit den Plattform-Rechten der Person, für die sein Run handelt. Deshalb gibt ihn nur diese Person frei, angemeldet als sie selbst: kein anderes Mitglied mit `approvals:decide`, kein API-Schlüssel, auch nicht ihr eigener, und kein Administrator per Impersonierung. Wer `approvals:decide` hat, kann ihn weiterhin ablehnen. Die Person braucht dafür keine Berechtigung außer dieser Person zu sein, also gibt ein Builder oder ein Member die Karte des Architect im eigenen Chat frei und setzt den Run dort fort. Nur sie kann einen Run nach einem freigegebenen Plattform-Aufruf fortsetzen.
+
+Die Karte eines solchen Aufrufs sagt mit Namen, was er tut, gelesen als die Person des Runs, wenn er parkt: der Agent, der Versuch und sein Urteil, der Skill-Fork oder die Agenten, die eine Skill-Änderung verschiebt, das Dataset, auf dem ein Eval läuft, und der genannte Preis. Übernommen wird nur der Versuch, den die Karte nennt. Die rohen Argumente bleiben unter Details, und ein Aufruf, dessen Datensätze die Person nicht lesen kann, zeigt nur diese.
+
+Auf einem Kanal wie Slack oder Telegram antwortet die Person in diesem Chat, über das mit ihr verknüpfte Chat-Konto. Fragt der Run zugleich nach anderen Aufrufen, beantwortet die Person nur ihre eigenen, und der Rest wartet auf jemanden mit `approvals:decide`. Der Run geht weiter, sobald jeder Aufruf eine Antwort hat, als diese Person, wer auch immer zuletzt geantwortet hat.
+
+Ein Run ohne Person - der eines Besuchers auf einem Widget oder einer öffentlichen Seite, eines nicht verknüpften Kanalmitglieds oder einer gelöschten Person - hat niemanden, dessen Antwort zählt, also wartet sein Plattform-Aufruf, bis er abläuft; so ein Run hat ohnehin keine Plattform-Rechte. Eine Änderung des Deployments (`change_deployment`) braucht beide Regeln zugleich: die Person des Runs, die außerdem Anwendungsadministrator ist. Der Architect jeder anderen Person ändert es nicht.
 
 Die Regel oben gehört dem Agent, wird beim Veröffentlichen und je Tool
 entschieden, und das ist der richtige Ort dafür: Sie ist eine Aussage darüber, was
@@ -1766,7 +2064,7 @@ der Modell-Übersteuerung und in den Run hineingelesen:
 | Modus | Was er tut |
 | --- | --- |
 | **Follow the agent** (Voreinstellung) | Der Spec entscheidet. Genau das Verhalten, das es vor dem Bedienelement gab, und das, was ein Client bekommt, der nichts sendet |
-| **Approve everything** | Stehende Zustimmung für diese Unterhaltung: Jeder gegatete Aufruf wird gewährt, ohne zu parken — und jeder schreibt trotzdem seine Zeile |
+| **Approve everything** | Der Browser speichert Ihre Zustimmung für Ihr Konto und Ihre Organisation chatübergreifend, bis Sie sie ändern. Jede zulässige Freigabe wird protokolliert, auch beim Teilen und Löschen. Wählen Sie den Modus nach dem Upgrade erneut aus. |
 | **Ask about everything** | Gate jedes Tool, das der Agent erreichen kann, einschließlich derer, die der Spec ungegatet ließ, und derer, die keiner Capability gehören |
 
 Vier Dinge machen es zu einer Sitzungseinstellung statt zu einem Loch im Modell:
@@ -1801,7 +2099,8 @@ Vier Dinge machen es zu einer Sitzungseinstellung statt zu einem Loch im Modell:
   liefen; die Zeile ist der Ort, an dem sie jemand hinterher liest.
 
 **Ask about everything verschärft die Regeln der Sitzung.** Für die Auswahl dieses
-strengeren Modus ist keine besondere Berechtigung nötig. Der Modus erfasst MCP-Aufrufe,
+strengeren Modus ist keine besondere Berechtigung nötig, außer bei einem Agent, der
+[einige seiner Tool-Aufrufe verbirgt](#hidden-tool-calls). Der Modus erfasst MCP-Aufrufe,
 die der Runner ausführt, obwohl diese Tools nicht von Capabilities deklariert
 werden. Erlaubnislisten an Verbindung und Agent-Bindung bestimmen, welche
 MCP-Tools verfügbar sind; was sie für eine Person zurückhält, ist die eigene
@@ -1833,12 +2132,70 @@ im Anruf:
 `approval_mode` folgt dem Spec des Agents, wie im Text-Chat, und jede
 Entscheidung erreicht den Audit-Trail wie jede andere.
 
+### Freigaben über MCP { #approvals-over-mcp }
+
+Der MCP-Server der Plattform listet mit `list_pending_approvals`, was wartet, und
+entscheidet einen Eintrag mit `decide_approval`. Eine Verbindung mit dem eigenen
+Schlüssel oder der Anmeldung einer Person entscheidet genau so, wie diese Person es
+in der Konsole könnte: Sie braucht `approvals:decide`, außer für den eigenen
+Plattformaufruf, und die Entscheidung samt Audit-Eintrag ist dieselbe.
+
+Der eigene Lauf eines Agenten entscheidet nie. Sein Zugang wird unabhängig von
+seinen Berechtigungen abgewiesen, mit dem Link zur Warteschlange, also listet ein
+Agent, was wartet, und übergibt es einer Person. Der Client fragt seine Person vor
+jedem `decide_approval`.
+
+### Eine Freigabe für einen Plan { #plan-approval }
+
+Braucht eine Anfrage mehrere Schreibvorgänge auf der Plattform, zeigt der
+AgenticOS-Agent zuerst den Plan mit `propose_plan`: jedes Objekt, ob es neu,
+geändert, wiederverwendet oder entfernt wird, Werkzeug und genaue Argumente jedes
+Schreibvorgangs und die wöchentlichen Betriebskosten. Der Aufruf ändert nichts und
+fragt immer.
+
+Gibt die Person, der der Chat gehört, ihn frei, läuft jeder auf der Karte als
+abgedeckt markierte Schritt im selben Lauf ohne erneute Nachfrage, aber nur als
+genau der Aufruf, den der Plan nennt, und einmal je genanntem Schritt. Alles andere
+fragt wie gewohnt: ein Aufruf mit geändertem Argument, ein Schritt, dessen IDs auf
+einen früheren Schritt warten, ein zweiter Lauf, ein Delegierter, ein anderes
+Mitglied, ein API-Schlüssel oder eine übernommene Sitzung. Löschen, Verwerfen,
+Veröffentlichen, Entfernen, beendete Sitzungen, das Wiederherstellen eines archivierten
+Agenten, einer App oder eines Workflows und jede Änderung an Befugnissen,
+Freigabe nach außen, Zugangsdaten oder Ausgaben sind nie abgedeckt.
+
+Ein Schritt, dessen IDs aus einem früheren Schritt kommen, nennt die Argumente,
+die er kennt, und die übrigen in `awaits`; er ist nie abgedeckt und fragt also,
+wenn er läuft. Ein wiederverwendetes Objekt nennt weder Werkzeug noch Argumente,
+weil dafür nichts aufgerufen wird.
+
+Abgedeckte Schritte laufen einzeln, in der Reihenfolge des Plans: Ein
+abgedeckter Aufruf vor seiner Reihe fragt erneut, und der nächste abgedeckte
+Aufruf wartet, bis der vorige geantwortet hat. Ein Aufruf, der
+fehlschlägt, abgelehnt wird oder ein Import ist, der Zeilen ausgelassen hat,
+hält den Plan an, und jeder übrige Schritt fragt erneut, statt auf einer halb
+fertigen Änderung weiterzulaufen.
+
+Jeder
+abgedeckte Aufruf wird als von dieser Person freigegeben gespeichert, mit
+`decided_via` gleich `plan`, der Freigabe-ID des Plans und der ID des Aufrufs im
+Transkript, über den entschieden wurde, und die Warteschlange zeigt, dass er mit
+dem Plan freigegeben wurde.
+
+Der Beleg im Chat hakt einen Schritt nur für einen
+Aufruf mit seinem Werkzeug und seinen Argumenten ab, nie für einen Aufruf mit
+demselben Werkzeugnamen, und sagt nur von den Änderungen, dass sie unter dem Plan
+liefen, für die der Eintrag das sagt; für die übrigen nennt er die Anzahl. Eine
+Tabelle, die der Plan angelegt hat, lässt sich aus dem Beleg nur archivieren,
+solange seitdem niemand einen Datensatz, eine Ansicht oder ihr Schema geändert
+hat; sonst nennt die Ablehnung, wer sie geändert hat, und die Seite der Tabelle
+kann sie weiterhin archivieren.
+
 ### Eine Entscheidung, die niemand trifft { #a-decision-nobody-makes }
 
 Eine Freigabe wartet auf eine Person, und manche warten ewig: Die prüfende Person
 ist gegangen, das Tool wurde an einem Freitag angefragt, niemand wusste, dass die
 Entscheidung ihm zufiel. Nichts in einem Anfragepfad kann eine beenden — die ganze
-Prämisse ist, dass keine Anfrage kommt —, also verweigert ein stündlicher Sweep
+Prämisse ist, dass keine Anfrage kommt —, also verweigert ein Sweep alle fünf Minuten
 durch Zeitablauf alles, was jenseits von `APPROVAL_EXPIRY_HOURS` noch aussteht
 (drei Tage voreingestellt, was ein Wochenende überspannt).
 
@@ -2001,10 +2358,25 @@ Anfrage, die niemand rechtzeitig entscheidet, läuft ab, und ein abgebrochener R
 bricht seine Anfragen ab.
 
 Ein Schritt, der Freigebende oder [Genehmigungsgruppen](#approval-groups) nennt,
-benachrichtigt diese Freigebenden und die Gruppenmitglieder mit
-`approvals:decide`. Ein Schritt, der keines von beiden nennt, benachrichtigt alle
-mit `approvals:decide`. Die Benachrichtigung kommt an der Glocke, und die Anfrage
-steht oben im Inbox aller, die sie entscheiden dürfen.
+benachrichtigt diese Personen und Gruppenmitglieder mit `approvals:decide`.
+Sind beide Listen leer, erhält das aktive Mitglied, das den Run gestartet hat,
+die Anfrage. Bei einem unbeaufsichtigten Run erhält sie der aktive
+Workflow-Eigentümer. Ist niemand von beiden verfügbar, geht sie an Mitglieder
+mit `approvals:decide`. Wer entscheiden darf, sieht die Benachrichtigung und
+die Anfrage im Inbox.
+
+In den Benachrichtigungseinstellungen jeder Person heißen diese Benachrichtigungen
+**Freigaben und Fragen in Workflows** (Workflow approvals and questions), getrennt
+von **Workflow notifications**. Man kann sie per E-Mail, Push oder in einem
+verknüpften Chat erhalten und Nachrichten aus Schritten in der Konsole lassen. Eine
+Freigabe in einem Run, der über einen öffentlichen Link gestartet wurde, wird nur
+in der Konsole gemeldet, damit der Link den Freigebenden keine E-Mails oder
+Chat-Nachrichten schicken kann.
+
+Ein Tool-Aufruf, bei dem der Agent eines Agentenschritts anhält, wird wie jede
+Agent-Freigabe gemeldet, an die Freigabe-Empfänger des Agents, und die
+Benachrichtigung nennt den Workflow, der darauf wartet. Eine Frage aus einem
+Agentenschritt geht an die Person, für die der Run handelt.
 
 Ein Schritt mit `editable` zeigt der freigebenden Person auch einen Vorschlag,
 etwa eine vorbereitete Antwort, den sie vor der Freigabe ändern darf. Der
@@ -2083,9 +2455,19 @@ E-Mail, und eine Zeile an **der Glocke** in der [Konsole](console.md#the-bell)
   weshalb der eine fehlschlagen kann - eine unzustellbare Adresse, ein
   ausgefallenes SMTP-Relay - ohne dass der andere je davon erfährt.
 
-Beide Kanäle werden unabhängig voneinander geschaltet, je Ereignis, unter
-**Settings → Notifications** - eine Person kann die In-App-Zeile für
-Freigaben behalten und ihre E-Mail abschalten, oder umgekehrt.
+**Settings → Notifications** beginnt mit **What reaches you**: **Everything**,
+**What needs me** - jedes Ereignis im Posteingang, E-Mail und Push aber nur für
+das, was etwas von der Person verlangt oder meldet, dass etwas kaputt ist - oder
+**Custom**. Eine Vorgabe wird in einer Anfrage gespeichert, ganz oder gar nicht,
+und die Seite zeigt die Vorgabe, der die gespeicherten Schalter entsprechen.
+
+Unter **Custom** werden beide Kanäle unabhängig voneinander geschaltet, je Ereignis - eine Person kann die In-App-Zeile für
+Freigaben behalten und ihre E-Mail abschalten, oder umgekehrt. Die Spaltenüberschrift eines Kanals
+schaltet diesen Kanal für alle Ereignisse auf einmal ein oder aus, mit **Rückgängig**
+in der Meldung danach. Sie überspringt die Warnungen, die immer ankommen
+(Sicherheit, Konfiguration und pausierte Hintergrundaufgaben), und lässt die
+Budget-, Freigabe- und Nutzungs-E-Mails unberührt, die in der Karte
+**Agent-Aktivität** oben geschaltet werden.
 
 Anfragen zum Teilen einer Seite und Besitzerwechsel nennen die Seite und die Person, nie ihre Daten.
 
@@ -2258,12 +2640,18 @@ Das Publikum wird also nach der Berechtigung aufgeteilt, statt darauf beschnitte
 
 | Empfänger hält | Bekommt |
 | --- | --- |
-| `approvals:decide` | die Anfrage, mit dem Link zur Queue |
-| irgendetwas Geringeres | die _Tatsache_: Der Run ist angehalten, nicht gescheitert, ihn freizugeben ist Sache eines Owners, Admins oder Operators, und von ihnen wird nichts verlangt |
+| `approvals:decide` | die Anfrage, mit dem Link zur Queue, wessen Run es ist, und für bis zu drei Aufrufe, was jeder tut, mit Auszügen seiner Argumente ([was zitiert wird](data-protection.md#outside-the-database)) |
+| nichts, ist aber die Person des Runs, und unter den Aufrufen ist ihr eigener Plattform-Aufruf, der jedes Mal fragt | die Anfrage, mit denselben Angaben und einem Link zur Unterhaltung, in der danach gefragt wurde, oder zu ihrem Posteingang für einen Run ohne Unterhaltung, solange dieser Aufruf wartet |
+| irgendetwas Geringeres | die _Tatsache_: Der Run ist angehalten, nicht gescheitert, antworten muss jemand, der über Freigaben entscheiden darf, und von ihnen wird nichts verlangt. Sie nennt, was jeder Aufruf tut, sein Werkzeug und sein Konto, nie seine Argumente oder wessen Run es ist |
 
 Zu beschneiden würde stattdessen die eine Person, die definitiv auf den Run
 wartet — die Person, die ihn gestartet hat —, nichts darüber hören lassen, warum
 er gestoppt hat.
+
+Die Person des Runs bekommt die Anfrage zu ihrem eigenen Plattform-Aufruf auch
+dann, wenn der Freigabe-Alarm des Agents sie auslässt oder ausgeschaltet ist:
+Niemand sonst darf ihn freigeben. Ohne `approvals:decide` zeigen ihr Posteingang
+und `GET /approvals` solche Aufrufe - ihre eigenen und sonst nichts.
 
 Die zweite E-Mail trägt **keinen Link**, und das ist gewollt und nicht
 unfertig. Dass `agents:view` eine Rollenberechtigung ist, macht keinen einzelnen
@@ -2367,6 +2755,38 @@ eines Datasets wird als `dataset.scoring_changed` verzeichnet, mit den Namen
 der geänderten Teile statt ihrem Inhalt, das Anlegen seines Judges als
 `dataset.judge_created`.
 
+## Gemeldete Nachrichten { #reported-messages }
+
+Wer einen Chat lesen kann, kann darin eine Nachricht melden: die Antwort eines
+Agents oder eine Nachricht, die ein Teammitglied geschrieben hat. Die Flagge unter
+der Nachricht öffnet ein kurzes Formular mit einem Grund (beleidigend,
+Belästigung, schädlich oder gefährlich, Spam, etwas anderes) und einer optionalen
+Notiz. Die Nachricht eines Teammitglieds lässt sich mit angehaktem **Blockieren**
+melden. Eigene Nachrichten und Systemnachrichten lassen sich nicht melden.
+
+- **Wer entscheidet.** Alle, deren Rolle `members:manage` enthält, erhalten eine
+  Benachrichtigung `content_reported`. Sie nennt die meldende Person, den Grund
+  und ob der Verfasser blockiert wurde. Sie zitiert die Nachricht nie, und das
+  gemeldete Mitglied erfährt nichts davon. Meldungen stehen unter
+  **Mitglieder → Meldungen**, nach Status gefiltert.
+- **Abweisen oder entfernen.** **Abweisen** lässt die Nachricht stehen und
+  schließt die Meldung. **Nachricht entfernen** löscht sie für alle aus dem Chat
+  und schließt jede offene Meldung dazu. Eine Nachricht, deren Run noch läuft,
+  lässt sich erst entfernen, wenn der Run beendet ist. Die Meldung behält die
+  ersten 500 Zeichen der Nachricht, damit die Entscheidung auch nach dem
+  Entfernen nachvollziehbar bleibt.
+- **Blockieren.** Eine Blockierung gehört einer Person in einer Organisation.
+  Die Nachrichten des blockierten Mitglieds werden für die blockierende Person auf
+  eine Zeile eingeklappt. Sie kann jede davon weiterhin öffnen, und das blockierte
+  Mitglied erfährt nichts davon. Blockierungen stehen unter **Einstellungen →
+  Konto & Sicherheit → Blockierte Mitglieder**, jeweils mit **Blockierung
+  aufheben**.
+- **Audit.** `content.reported`, `content.report_dismissed` und `content.removed`
+  werden im Audit-Log festgehalten. Jede Meldung unterbricht die Moderation,
+  daher kann eine Person standardmäßig 10 pro Stunde einreichen. Das Limit ist
+  `RATE_LIMIT_ARTIFACT_SHARE_REQUESTS_PER_HOUR`, dasselbe wie für Anfragen, eine
+  Seite zu teilen.
+
 ## Audit { #audit }
 
 Aktionen, die den Zugriff ändern oder Geld ausgeben, werden mit einem Akteur
@@ -2394,6 +2814,24 @@ landen zu lassen.
 
 `audit:read` gatet das Lesen. Die Umgehung eines App-Admins ist genau das, wozu
 die Spur existiert, um sie zur Verantwortung zu ziehen.
+
+**Was mit einem Konto geschieht, wird beim Konto festgehalten.** Diese Einträge
+tragen keine Organisation und landen in der Kette des ganzen Deployments:
+- eine Anmeldung, mit der Art und der Adresse, von der sie kam;
+- das Abmelden einer oder aller Sitzungen und ein erneut verwendetes Refresh-Token;
+- das Ändern oder Zurücksetzen des Passworts und das Bestätigen der E-Mail-Adresse;
+- eine Adressänderung, angefordert, abgebrochen und durchgeführt;
+- ein angezeigter Kopplungscode und ein gekoppeltes Gerät;
+- das Widerrufen von allem, was im Namen der Person handelt;
+- ein verknüpftes oder getrenntes Chat-Konto und eine hinzugefügte, geänderte oder entfernte persönliche MCP-Verbindung.
+
+Die Person liest ihre eigenen unter Einstellungen → Konto
+(`GET /users/me/security-activity`), mit der Adresse jeder Anmeldung. Die Owner
+einer Organisation lesen die Aktivität ihrer aktuellen Mitglieder im aufklappbaren Abschnitt der Registerkarte **Sicherheit**
+(`GET /audit/member-accounts`). `org:delete` gatet das, weil keine andere Rolle es
+hält. Ein Owner sieht die Aktion, wann und wie, ab dem Beitritt des Mitglieds, nie die Details eines Eintrags oder
+die Adresse einer Anmeldung. Eine fehlgeschlagene Anmeldung wird nicht festgehalten:
+Darauf antwortet das Ratenlimit.
 
 Die Spur hält auch sich selbst ehrlich. Jeder Eintrag reiht sich in eine
 Hash-Kette je Organisation ein — er trägt einen Hash über seinen eigenen Inhalt,
@@ -2674,11 +3112,31 @@ Die Liste zeigt automatische Pause und Fehlerzahl. Höchstens 50 Beobachtungen p
 
 ## Geprüfte Routinequellen { #routine-sources }
 
-Beim Erstellen hält eine Routine ihre veröffentlichte Quellenkonfiguration, konkreten MCP-Konten, Zustimmungsgenerationen und bekannten Werkzeugnamen fest. Die Prüfung umfasst fixierte Delegaten, Wissenssammlungen, Skills, Kontext und Fähigkeitenkonfiguration; entfernte A2A-Registrierungen behalten außerdem ihre Endpunkt-, Karten- und Zugangsdatenbindung. Reine Änderungen an Anweisungen oder Modelleinstellungen können einer Veröffentlichung folgen. Neue Quellen, geänderte Konten und erneuerte Kontozustimmungen erfordern eine Prüfung im Quellenbereich des Zustimmungsdialogs durch den Eigentümer. Diese Prüfung hebt keine Aktionsfreigaben auf und gewährt keinen Ressourcenzugriff. Aktuelle Berechtigungen gelten weiterhin.
+Die [Zugriffsprüfung](#routine-access) einer Routine hält die Quellen, die sie erreichen darf, als Obergrenze fest. Im Modus `reviewed`, dem Standard, wird die Routine mit **Review access** blockiert, und kein Run startet, wenn:
 
-Eingereihte Aktivierungen, auf Computer wartende Arbeit und geparkte Läufe behalten ihre ursprüngliche Prüfungsidentität. Eine spätere Prüfung erweitert alte Arbeit nicht. Der Postfach-Poll prüft das Eingangskonto vor dem Lesen; Ereignisse behalten die davor gültige Zustimmung. MCP-Aufrufe verwenden geprüfte Aliase und schließen ungeprüfte Werkzeuge aus. Nicht verfügbare geprüfte Quellen führen zu einer ausdrücklichen Ablehnung. Eine vor der Ausführung erforderliche Prüfung erscheint im bestehenden Aufmerksamkeitsfall des Eigentümers und zählt nicht als Modellfehler.
+- eine Quelle über die Obergrenze hinausgeht: ein neues Konto, ein neues MCP-Tool, eine neue Capability, ein neuer oder geänderter Skill oder eine neue oder geänderte Kontextdatei, ein neuer Delegat oder Remote-Agent;
+- sich ein Capability- oder MCP-Server-Binding in etwas anderem als seinen Bestätigungseinstellungen ändert: seine Konfiguration, die Namen oder Beschreibungen seiner Tools, die erlaubten Tools;
+- sich der Geltungsbereich der Routine (Ausführen als, Umgebung, Versionsfixierung, Ereignisquelle, Zustellung) oder ihr Prompt ändert;
+- ein MCP-Konto als anderes Konto neu verbunden wird;
+- eine Quelle, die die Routine braucht, nicht verfügbar ist: die Ereignisquelle, der Plattformserver ohne **Als ich ausführen** oder eine Terminal-Anmeldung.
 
-Migration `0276_routine_sources.py` erteilt bestehenden Routinen keine Zustimmung. Alte Worker abarbeiten lassen, API und Worker gemeinsam aktualisieren und alte Routinen vor dem Ausführen ausdrücklich prüfen. Nur der Eigentümer in der Konsole kann die Zustimmung ersetzen; API-Schlüssel, Identitätsübernahmen und unbeaufsichtigte Agenten dürfen dies nicht.
+Entfernte Quellen, MCP-Tools, Capabilities oder Bindings gehen durch, ebenso eine Änderung der Anweisungen, des Modells oder anderer Felder des Agents, die nichts erreichen. Die Prüfung wird innerhalb ihrer Obergrenze aktualisiert. Ein als dasselbe Konto neu verbundenes MCP-Konto geht ebenfalls durch: Die Konto-E-Mail der Verbindung muss bekannt und unverändert sein, sonst gilt es als anderes Konto. Eine nicht verfügbare optionale Quelle blockiert die Routine nicht; der Run läuft ohne sie. Eine Veröffentlichung des gemeinsamen Agents erweitert allein keine dauerhafte Befugnis einer Person. Erforderliche Ereigniseingänge, Identität, Ressourcenzugriffe, Budgets und verbindliche Freigaben gelten weiter.
+
+Auch eine strengere oder lockerere Änderung der Bestätigungseinstellungen eines Bindings geht durch: Das Freigabe-Gate setzt sie bei jedem Aufruf durch, und eine Routine gibt nie eine Freigabe frei, daher gewähren sie nichts Neues zu prüfen. Eine vor dieser Regel gespeicherte Prüfung blockiert bei einer solchen Änderung einmal, bis sie erneut gespeichert wird.
+
+Eine ausgeschaltete Capability und das, was nur sie erreicht - Skills bei ausgeschalteter **Skills**, Kontextdateien bei ausgeschalteter **Context**, Sammlungen bei ausgeschalteter **Knowledge**, Delegierte und Remote-Agenten bei ausgeschalteter **Subagents** -, sind keine Quellen: Kein Run erreicht sie. Die Prüfung führt sie deshalb nicht auf, eine gelöschte blockiert die Routine nicht, und die Bearbeitung eines solchen Skills oder einer solchen Kontextdatei erfordert keine neue Prüfung. Das Einschalten der Capability ist eine neue Quelle und wird geprüft.
+
+Eine geänderte fixierte Delegatenversion erfordert eine Prüfung, auch bei einer reinen Modelländerung dieses Delegaten.
+
+Eine Routine, die [ihrem Agent vertraut](#routine-access), folgt stattdessen den Organisationsquellen des Agents, meldet deren Wachstum und prüft weiterhin die persönlichen Konten, Terminal-Konten und die Plattformidentität des Erstellers. Die Regeln zu Geltungsbereich und Prompt gelten auch für sie.
+
+Jede zugelassene Ausführung behält ihren eigenen Quellen- und Kontenstand. Ein geparkter Lauf kann kein späteres Konto, keine neue Autorisierung und keine spätere Prüfung übernehmen. Quelleninhaberschaft, Widerruf und Werkzeug-Positivlisten werden vor Aufrufen erneut geprüft. Fehlende optionale Werkzeuge werden gemeldet und nicht als erfolgreiche Arbeit behandelt.
+
+Die Migration `0416_routine_access_review.py` wandelt jede bestehende Routine an Ort und Stelle um, sodass keine Befugnis gewinnt und keine stehen bleibt. Eine Routine, die ihre Tools so ausführte, wie der Agent es erlaubt (**Zulässige Werkzeuge automatisch ausführen** oder keine Bestätigungswahl unter **Agent folgen**), tut das weiterhin, Delegaten eingeschlossen und ohne Berechtigungsprüfung, bis ihr Ersteller die Prüfung das nächste Mal speichert; danach gelten die obigen Regeln. Ihr Dialog sagt das und zeigt die Einstellungen, die das Speichern anwendet.
+
+Pro-Tool-Zustimmungen, die an die geprüfte Version gebunden sind, werden zu **Erst fragen**, weil die Migration die Fingerabdrücke, für die sie erteilt wurden, nicht prüfen kann; der Ersteller prüft sie erneut, damit diese Tools ohne Rückfrage laufen. **Vor Aktionen fragen** behält keine. Geparkte Runs werden umgewandelt, damit sie fortgesetzt werden können.
+
+Eine umgewandelte Prüfung erkennt eine Prompt-Änderung erst, wenn sie erneut gespeichert wird. Ein Downgrade stellt die alten Spalten wieder her: Routinen, die wie vom Agent erlaubt liefen, kehren dazu zurück, und jede andere Routine fragt wieder vor ihren ändernden Tools.
 
 Routinen mit Budget verwenden einen gemeinsamen Nebenläufigkeitsschlüssel der Warteschlange, damit gleichzeitige Ereignisse nicht mehrere Modellaufrufe gegen denselben abgeschlossenen Ausgabenstand zulassen. Speicherextraktion läuft ebenfalls nacheinander pro Wartungsrolle einer Organisation. Jeder Auftrag prüft das aktuelle Budget erneut; ein bereits zugelassener Aufruf darf noch über die Grenze hinaus enden.
 
@@ -2691,15 +3149,21 @@ Vorlagen zur lesenden Überwachung gemeinsam. Ein Trigger bestimmt, _wann_ eine
 Routine läuft; die Überwachungsvorlage begrenzt, _was_ sie tun darf. Für eine
 Verantwortung genügt eine Routine, statt Watch und Zeitplan für dasselbe Postfach.
 
-Wählen Sie **Nach jeder abgeschlossenen Ausführung** (`result_mode: report`, der
-bisherige Standard) für Berichte oder **Nur wenn etwas Aufmerksamkeit braucht**
-(`result_mode: inbox`) für stille Prüfungen. Der Agent liefert relevante
-Quellelemente mit stabilen Element- und Revisionskennungen, Kontext und dem
-vollständigen angeforderten Entwurf. Ein leeres Ergebnis erzeugt weder Gespräch
-noch Abschlussmeldung. Jedes Element erhält ein privates Arbeitsgespräch und
-einen Inbox-Vorgang. Wiederholte Revisionen werden dauerhaft dedupliziert, auch
-nach Erledigung. Eine neue Revision aktualisiert dasselbe Gespräch und öffnet den
-Vorgang erneut; stummgeschaltete Elemente bleiben stumm.
+Inbox-Ergebnisse werden ausschließlich über das AgenticOS-MCP-Werkzeug `publish_inbox_finding` veröffentlicht. Jede Routine und jeder Monitor erhält es automatisch, auch ohne Plattformbindung. Ein impliziter Berichtsschlüssel hat keine allgemeinen Plattformrechte: Er ist an einen laufenden Run gebunden und veröffentlicht nur für die besitzende Person. Andere Empfänger, private Inbox-Lesezugriffe und Organisationsverwaltung sind damit nicht möglich. Jede Veröffentlichung prüft Mitgliedschaft, Quellenfreigabe, Pause und Ablauf erneut. Monitore müssen ihre Quelle zuerst erfolgreich lesen; ungelöste Lesefehler verhindern die Meldung. Dringlichkeit respektiert die Einstellung der besitzenden Person.
+
+Der Agent übergibt stabile Element- und Revisionskennungen, Kontext und angeforderte vollständige Entwürfe. Unveränderte Revisionen bleiben still; neue aktualisieren denselben Arbeitschat und öffnen den Fall erneut, stummgeschaltete Elemente bleiben stumm. Ein Run kann höchstens acht Ergebnisse veröffentlichen. Endantworten bleiben im Protokoll oder ausdrücklich gewählten Chat und werden nie in Inbox-Karten geparst. Das alte Feld `result_mode` bleibt lesbar, aktiviert aber keine automatische strukturierte Zustellung mehr. Ohne Änderungen wird nichts veröffentlicht, außer ein Monitor soll jede Prüfung melden.
+
+Veröffentlichte Ergebnisse werden beim MCP-Aufruf gespeichert. Ein späterer Run-Fehler löscht sie nicht; der fehlgeschlagene Versuch bleibt sichtbar und Wiederholungen deduplizieren Quellenrevisionen.
+
+Neue Routinen verwenden standardmäßig **einen gemeinsamen schreibgeschützten Verlauf** (`chat_mode=shared`). Wähle **einen neuen privaten Chat pro Ausführung** (`chat_mode=per_run`), um jeden vollständigen Verlauf mit Werkzeugaufrufen in einem eigenen bearbeitbaren Chat zu behalten. Weitere Nachrichten ändern die Routine nicht und werden nicht zum Gesprächsverlauf der nächsten Ausführung; die konfigurierte Erinnerung gilt weiterhin. Der Chat erscheint in deiner Seitenleiste.
+
+Wähle **gemeinsamen Verlauf** (`chat_mode=shared`), um Ausführungen an eine schreibgeschützte Systemunterhaltung anzuhängen. Die erstellende Person sieht sie mit `runs:view` und aktuellem Agentenzugriff in der Seitenleiste; Projektprotokolle bleiben durch den Projektzugriff geregelt. Sie kann eine Antwort in einen privaten Chat verzweigen. Neue Ausführungen übernehmen frühere Protokollnachrichten nicht automatisch; Speicher und explizite Quellenabfragen stellen Kontinuität her.
+
+Migration `0351_routine_chat_modes.py` ordnet bisherige Hauptchat- und Einzelchat-Zustellung separaten Ausführungschats zu; reine Protokolle und der bisherige Inbox-Modus werden gemeinsame Verläufe. Unterhaltungen, Zeitpläne, Pausen, Budgets und Quellen-/Werkzeugfreigaben bleiben erhalten. Bestehende Protokolle werden schreibgeschützt; bereits zugelassene Runs ohne Modus-Snapshot behalten ihre bisherige Zustellung. API und Worker gemeinsam aktualisieren. Alte Zielfelder bleiben für Kompatibilität und Downgrade lesbar.
+
+Inbox-Ergebnisse behalten eigene Arbeitsunterhaltungen je stabilem Quellelement. Nicht jede Ausführung erzeugt eine Inbox-Karte.
+
+Unbeaufsichtigte Ausführungen haben keinen aktiven `ask_user`-Kanal. Fehlen notwendige Angaben, soll der Agent die Frage und die blockierte Arbeit als Inbox-Befund veröffentlichen, statt eine Antwort anzunehmen. Dadurch entsteht kein pausiertes, fortsetzbares Frageformular.
 
 Öffnen Sie das Gespräch aus der Inbox, um den Entwurf zu ändern oder den nächsten
 Schritt zu beauftragen. Lesen und Bearbeiten versenden nichts und erledigen den
@@ -2724,6 +3188,18 @@ vertrauenswürdigen Zugangsdaten eines privaten Chats zur Verfügung; Letztere
 sind auf Vorgänge dieses Chats beschränkt. Gewöhnliche API-Schlüssel,
 Hintergrundläufe und Ersatzidentitäten des Herausgebers dürfen private
 Inbox-Vorgänge weder lesen noch erledigen.
+
+Der Tagesteil des Briefings, wenn Daily briefing & suggestions an ist, wird
+ebenfalls ohne Modellaufruf in der Datenbank gezählt: Runs nach ihrem Ende,
+offene Freigaben und Fragen, Runs, die Aufrufe für eine Person hinterlassen
+haben (`agent_runs.held_back_calls`), und aktuelle Einträge, die ein Agent im
+eigenen Gedächtnis der Person gespeichert hat. Ein solcher Run lief ohne den
+Schritt weiter, daher nennt ihn das Briefing bei der Nacht als ausgelassenen
+Schritt, nicht unter dem, was auf die Person wartet: Es gibt nichts freizugeben. Er sieht höchstens einmal in 20
+Stunden nach, ab der Zeit in `organization_members.briefed_at`.
+
+
+Integrierte Google-, Microsoft-, Slack- und IMAP-Verbindungen funktionieren auch hier. [Integrierte Integrationen](integrations.md) beschreibt Einrichtung, Kontowahl, Capabilities, Workflow-Operationen, Wissenssynchronisierung und dauerhafte Änderungscursor.
 
 ## Genehmigungsgruppen { #approval-groups }
 

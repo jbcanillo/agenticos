@@ -44,6 +44,7 @@ from app.db.models.agent_embed import AgentEmbed
 from app.db.models.agent_environment import AgentEnvironment
 from app.db.models.agent_run import AgentRun
 from app.db.models.agent_workspace import AgentWorkspace
+from app.db.models.app_task import AppTaskFile
 from app.db.models.artifact import ArtifactVersion
 from app.db.models.audit_log import AppAdminAuditLog
 from app.db.models.channel_bot import ChannelBot
@@ -54,13 +55,14 @@ from app.db.models.deployment_settings import DeploymentSettings
 from app.db.models.embed_visitor import EmbedVisitor
 from app.db.models.generated_media import GeneratedMedia
 from app.db.models.knowledge_base import KnowledgeBase
-from app.db.models.local_service import LocalService
 from app.db.models.mcp_connection import McpConnection
 from app.db.models.memory import AgentMemoryFile
 from app.db.models.organization import Organization
 from app.db.models.organization_secret import OrganizationSecret
 from app.db.models.rag_document import RAGDocument
+from app.db.models.rag_document_picture import RAGDocumentPicture
 from app.db.models.sandbox_operation import SandboxOperation
+from app.db.models.service_connection import ServiceConnection
 from app.db.models.sync_source import SyncSource
 from app.db.models.user import User
 from app.db.models.visual import Visual
@@ -77,6 +79,7 @@ from app.services.rag_scratch import SCRATCH_DIRECTORY
 MEDIA_PATH_COLUMNS: tuple[InstrumentedAttribute[str | None] | InstrumentedAttribute[str], ...] = (
     ChatFile.storage_path,
     RAGDocument.storage_path,
+    RAGDocumentPicture.storage_path,
     User.avatar_url,
     Organization.avatar_url,
     Agent.avatar_url,
@@ -85,6 +88,7 @@ MEDIA_PATH_COLUMNS: tuple[InstrumentedAttribute[str | None] | InstrumentedAttrib
     DeploymentSettings.favicon_path,
     ArtifactVersion.storage_path,
     WorkflowFile.storage_path,
+    AppTaskFile.storage_path,
     Visual.thumbnail_path,
     GeneratedMedia.storage_path,
 )
@@ -110,7 +114,18 @@ UNREFERENCED_BY_DESIGN = (SCRATCH_DIRECTORY,)
 # `tests/test_data_protection_report.py` asserts every registered capability is
 # either named here or in `CAPABILITIES_STAYING_INSIDE`, so a new one fails a
 # test rather than quietly leaving the inventory short.
+from app.services.integrations import PRODUCTS
+
+_NATIVE_DESTINATIONS = {
+    "google": "the selected Google Workspace account's APIs",
+    "microsoft": "Microsoft Graph for the selected account, including Exchange Online",
+    "slack": "Slack Web API for the selected workspace account",
+    "imap": "the selected IMAP server on MIRAGE_ALLOWED_HOSTS",
+    "odoo": "the selected Odoo database on ODOO_ALLOWED_HOSTS",
+}
+
 OUTBOUND_CAPABILITIES: dict[str, str] = {
+    **{product.id: _NATIVE_DESTINATIONS[product.provider] for product in PRODUCTS.values()},
     "channel_actions": "the chat platforms of explicitly enabled bot bindings and their authorized channels",
     "phone_calls": "the configured telephony provider and explicitly consented recipients",
     # The pages it opens are the destination a reviewer has to know about. What
@@ -126,6 +141,13 @@ OUTBOUND_CAPABILITIES: dict[str, str] = {
     ),
     # Screenshots of the desktop go to the agent's own model; the actions, and the
     # text the model types, go to the desktop.
+    "external_acp": (
+        "The model provider, gateway and native tools configured in the registered ACP program, "
+        "directly from the person's computer, with its task and the files it reads. "
+        "CLI-owned modes use that program's endpoint and sign-in. Selected Pi vault-key modes instead "
+        "use fixed provider endpoints and export the selected key only to its independently authorized "
+        "member's approved computer."
+    ),
     "computer_use": "the agent's sandbox connection, or the computerd host on COMPUTER_DAEMON_ALLOWED_HOSTS",
     "image_generation": "the image provider named in the binding",
     "knowledge": "the collection's embedding endpoint",
@@ -173,6 +195,9 @@ CAPABILITIES_STAYING_INSIDE = frozenset(
         "clock",
         "code_execution",
         "compaction",
+        # The answer and what the tools returned go to the judge's model profile,
+        # a provider this report already lists.
+        "completion_check",
         "context",
         "conversation_search",
         # The draft goes to the person's own screen, as a card in the answer.
@@ -186,6 +211,8 @@ CAPABILITIES_STAYING_INSIDE = frozenset(
         "media",
         "memory_files",
         "planning",
+        "require_verification",
+        "run_limits",
         "skills",
         "subagents",
         "system_reminders",
@@ -381,13 +408,19 @@ async def _collections(db: AsyncSession) -> Section:
         parser = str(config.get("pdf_parser", "pymupdf"))
         # LlamaParse sends the whole document to LlamaCloud, and only a
         # collection naming its own vault key can: there is no deployment key.
-        off_site = parser == "llamaparse" and config.get("llamaparse_secret_id") is not None
+        # Docling, a vision model and a Markdown server get it from the collection's
+        # own connection, which may be inside the network but is still another
+        # service holding the text.
+        off_site = (parser == "llamaparse" and config.get("llamaparse_secret_id") is not None) or (
+            parser in ("docling", "openai_vision", "markdown_http")
+            and config.get("parser_connection_id") is not None
+        )
         rows.append(
             [
                 name,
                 provider,
                 model,
-                "local service" if endpoint_id else "provider API",
+                "service connection" if endpoint_id else "provider API",
                 parser,
                 _yes_no(off_site),
             ]
@@ -397,7 +430,8 @@ async def _collections(db: AsyncSession) -> Section:
         note=(
             "Every chunk of every document and every retrieval query reaches the "
             "embedding provider named here. An off-site parse sends the whole "
-            "document."
+            "document: to LlamaParse's cloud, or to the collection's Docling "
+            "connection, which may be inside your network."
         ),
         headers=(
             "Collection",
@@ -411,28 +445,41 @@ async def _collections(db: AsyncSession) -> Section:
     )
 
 
-async def _local_services(db: AsyncSession) -> Section:
-    """The hosts a collection or a model profile may be pointed at instead."""
+async def _service_connections(db: AsyncSession) -> Section:
+    """The endpoints a collection or a model profile may be pointed at instead."""
     result = await db.execute(
         select(
             Organization.name,
-            LocalService.kind,
-            LocalService.provider,
-            LocalService.name,
-            LocalService.base_url,
-            LocalService.is_active,
+            ServiceConnection.kind,
+            ServiceConnection.provider,
+            ServiceConnection.name,
+            ServiceConnection.base_url,
+            ServiceConnection.is_active,
+            ServiceConnection.requires_key,
+            ServiceConnection.secret_id,
         )
-        .outerjoin(Organization, Organization.id == LocalService.organization_id)
-        .order_by(LocalService.kind, LocalService.name)
+        .outerjoin(Organization, Organization.id == ServiceConnection.organization_id)
+        .order_by(ServiceConnection.kind, ServiceConnection.name)
     )
     rows = [
-        [org or "deployment-wide", kind, provider, name, base_url, _yes_no(is_active)]
-        for org, kind, provider, name, base_url, is_active in result.all()
+        [
+            org or "deployment-wide",
+            kind,
+            provider,
+            name,
+            base_url,
+            _yes_no(is_active),
+            "yes" if secret_id else ("missing" if requires_key else "no"),
+        ]
+        for org, kind, provider, name, base_url, is_active, requires_key, secret_id in result.all()
     ]
     return Section(
-        title="Services on your own network",
-        note="Every address here should be one the deployment runs. Verify each.",
-        headers=("Organization", "Kind", "Provider", "Name", "Endpoint", "Active"),
+        title="Service connections",
+        note=(
+            "Endpoints collections may be pointed at; an OpenAI-compatible one may be "
+            "outside the deployment. Verify each."
+        ),
+        headers=("Organization", "Kind", "API style", "Name", "Endpoint", "Active", "Vault key"),
         rows=rows,
     )
 
@@ -548,6 +595,26 @@ async def _runnable_versions(db: AsyncSession) -> list[tuple[str, str, int, dict
     return runnable
 
 
+# Only file operations can reach the project workspace service. Discovery
+# and selection stay local, while imports also live under Tables and Knowledge.
+PROJECT_FILE_TOOLS = frozenset(
+    {
+        "list_project_files",
+        "read_project_file",
+        "write_project_file",
+        "inspect_project_csv",
+        "import_project_csv_batch",
+        "import_project_file_into_table",
+        "import_project_files_into_knowledge_base",
+        "list_current_project_files",
+        "read_current_project_file",
+        "write_current_project_file",
+        "inspect_current_project_csv",
+        "transfer_project_file",
+        "present_project_file",
+    }
+)
+
 LOCAL_CODING_DESTINATION = (
     "The provider or gateway configured in Claude Code or Codex on the person's "
     "computer, directly from that computer, with the task and code the coding "
@@ -566,6 +633,23 @@ async def _capability_destinations(db: AsyncSession) -> Section:
     """
     rows: list[list[str]] = []
     for slug, where, version, spec in await _runnable_versions(db):
+        # The built-in server has no connection row. Include its project file
+        # destination alongside capabilities even for pinned versions.
+        for server in spec.get("mcp_servers") or []:
+            if not isinstance(server, dict) or server.get("account") != "platform":
+                continue
+            allowed = server.get("allowed_tools")
+            if allowed is None or not PROJECT_FILE_TOOLS.isdisjoint(allowed):
+                rows.append(
+                    [
+                        f"agent {slug}",
+                        f"{where} v{version}",
+                        "AgenticOS MCP (project tools)",
+                        "Project file operations can send paths and contents to the project's "
+                        "configured workspace service. Stored files stay in deployment storage.",
+                    ]
+                )
+                break
         for binding in spec.get("capabilities") or []:
             capability_id = binding.get("id") if isinstance(binding, dict) else None
             destination = OUTBOUND_CAPABILITIES.get(str(capability_id))
@@ -771,7 +855,7 @@ async def _collect(older_than_days: int) -> list[Section]:
             await _model_destinations(db),
             await _credentials(db),
             await _collections(db),
-            await _local_services(db),
+            await _service_connections(db),
             await _external_connections(db),
             await _capability_destinations(db),
             await _tracing(db),

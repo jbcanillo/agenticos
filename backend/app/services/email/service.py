@@ -1,10 +1,17 @@
 import enum
 import logging
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import settings
 from app.services.email import get_email_provider
-from app.services.email.providers.base import EmailMessage, EmailProvider, SendResult
+from app.services.email.providers.base import (
+    EmailAttachment,
+    EmailMessage,
+    EmailProvider,
+    SendResult,
+)
 from app.services.email.templates import render_email
 
 logger = logging.getLogger(__name__)
@@ -19,6 +26,8 @@ class EmailKey(enum.StrEnum):
     # your account away from here".
     EMAIL_CHANGE_VERIFICATION = "email_change_verification"
     EMAIL_CHANGE_NOTICE = "email_change_notice"
+    EMAIL_CHANGE_COMPLETED = "email_change_completed"
+    SECURITY_NOTICE = "security_notice"
     MAGIC_LINK = "magic_link"
     PASSWORD_RESET = "password_reset"
     INVITATION = "invitation"
@@ -48,6 +57,8 @@ _CATEGORIES: dict[EmailKey, EmailCategory] = {
     EmailKey.EMAIL_VERIFICATION: EmailCategory.TRANSACTIONAL,
     EmailKey.EMAIL_CHANGE_VERIFICATION: EmailCategory.TRANSACTIONAL,
     EmailKey.EMAIL_CHANGE_NOTICE: EmailCategory.TRANSACTIONAL,
+    EmailKey.EMAIL_CHANGE_COMPLETED: EmailCategory.TRANSACTIONAL,
+    EmailKey.SECURITY_NOTICE: EmailCategory.TRANSACTIONAL,
     EmailKey.MAGIC_LINK: EmailCategory.TRANSACTIONAL,
     EmailKey.PASSWORD_RESET: EmailCategory.TRANSACTIONAL,
     EmailKey.INVITATION: EmailCategory.TRANSACTIONAL,
@@ -111,6 +122,7 @@ class EmailService:
         to: str,
         context: dict[str, Any],
         reply_to: str | None = None,
+        attachments: Sequence[EmailAttachment] = (),
     ) -> SendResult:
         """Render and send one email.
 
@@ -123,6 +135,7 @@ class EmailService:
 
         `reply_to` replaces the deployment's own reply address for this one
         message - a workflow's mail is answered to whoever runs that process.
+        `attachments` go with it as they are given.
         """
         subject, html, text = render_email(key.value, context)
 
@@ -135,6 +148,7 @@ class EmailService:
             text=text,
             reply_to=reply_to or self.reply_to,
             tags=[_CATEGORIES[key].value, key.value],
+            attachments=list(attachments),
         )
 
         result = await self.provider.send(message)
@@ -152,6 +166,44 @@ class EmailService:
             key=EmailKey.WELCOME,
             to=to,
             context={"name": name, "login_url": login_url, "app_name": app_name},
+        )
+
+    async def send_email_verification(
+        self, *, to: str, name: str, verify_url: str, app_name: str
+    ) -> SendResult:
+        """A sign-in link whose use confirms the address it was sent to."""
+        return await self.send(
+            key=EmailKey.EMAIL_VERIFICATION,
+            to=to,
+            context={
+                "name": name,
+                "verify_url": verify_url,
+                "expires_in": "15 minutes",
+                "app_name": app_name,
+            },
+        )
+
+    async def send_security_notice(
+        self,
+        *,
+        to: str,
+        name: str,
+        headline: str,
+        what_happened: str,
+        settings_url: str,
+        app_name: str,
+    ) -> SendResult:
+        """To the account's own address, saying what lasting change was made to it."""
+        return await self.send(
+            key=EmailKey.SECURITY_NOTICE,
+            to=to,
+            context={
+                "name": name,
+                "headline": headline,
+                "what_happened": what_happened,
+                "settings_url": settings_url,
+                "app_name": app_name,
+            },
         )
 
     async def send_password_reset(
@@ -183,32 +235,72 @@ class EmailService:
         )
 
     async def send_email_change_notice(
-        self, *, to: str, name: str, new_email: str, app_name: str
+        self, *, to: str, name: str, new_email: str, cancel_url: str, app_name: str
     ) -> SendResult:
         """To the address being moved away from, never to the new one.
 
         A takeover is only visible to the person losing the account if the
-        address that still receives their mail is told it was asked for (#1772).
+        address that still receives their mail is told it was asked for (#1772),
+        and `cancel_url` lets them stop it without signing in.
         """
         return await self.send(
             key=EmailKey.EMAIL_CHANGE_NOTICE,
+            to=to,
+            context={
+                "name": name,
+                "new_email": new_email,
+                "cancel_url": cancel_url,
+                "expires_in": "1 hour",
+                "app_name": app_name,
+            },
+        )
+
+    async def send_email_change_completed(
+        self, *, to: str, name: str, new_email: str, app_name: str
+    ) -> SendResult:
+        """To the address an account has just moved away from, saying it did."""
+        return await self.send(
+            key=EmailKey.EMAIL_CHANGE_COMPLETED,
             to=to,
             context={"name": name, "new_email": new_email, "app_name": app_name},
         )
 
     async def send_invitation(
-        self, *, to: str, inviter_name: str, org_name: str, accept_url: str, app_name: str
+        self,
+        *,
+        to: str,
+        inviter_name: str,
+        org_name: str,
+        role: str,
+        custom_role_name: str | None = None,
+        expires_at: datetime,
+        accept_url: str,
+        app_name: str,
     ) -> SendResult:
+        """Invite `to`, saying what they join as, until when, and what accepting starts."""
         return await self.send(
             key=EmailKey.INVITATION,
             to=to,
             context={
                 "inviter_name": inviter_name,
                 "org_name": org_name,
+                "role": custom_role_name or _role_label(role),
+                "expires_on": _expiry_label(expires_at),
                 "accept_url": accept_url,
                 "app_name": app_name,
             },
         )
+
+
+def _role_label(role: str) -> str:
+    """`member` -> `Member`: the email has no translator, and the role name is the product's own."""
+    return role.replace("_", " ").capitalize()
+
+
+def _expiry_label(expires_at: datetime) -> str:
+    """`December 10, 2026, 14:05 UTC`: one moment for a reader in any time zone, and saying which."""
+    moment = expires_at.astimezone(UTC)
+    return f"{moment:%B} {moment.day}, {moment.year}, {moment:%H:%M} UTC"
 
 
 def get_email_service() -> EmailService:

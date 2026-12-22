@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PolicyPanel } from "./policy-panel";
@@ -53,6 +53,7 @@ function policy(overrides: Partial<SandboxPolicy> = {}): SandboxPolicy {
     max_open_sessions: null,
     max_sessions_per_tenant: 5,
     idle_timeout: 900,
+    max_read_bytes: 104857600,
     workspace_root: null,
     persist_containers: true,
     ...overrides,
@@ -77,6 +78,8 @@ describe("PolicyPanel", () => {
     // An operator whose agents keep hitting a memory limit has somewhere to look.
     render(<PolicyPanel connection={connection()} onOpenChange={vi.fn()} />);
 
+    expect(screen.getByText("100.0 MB")).toBeVisible();
+    expect(screen.getByText("SANDBOXD_MAX_READ_BYTES")).toBeVisible();
     expect(screen.getByText("python")).toBeVisible();
     expect(screen.getByText("python:3.12-slim")).toBeVisible();
     expect(screen.getByText("512m")).toBeVisible();
@@ -169,9 +172,28 @@ describe("PolicyPanel", () => {
     expect(screen.getByText("SANDBOXD_PERSIST_CONTAINERS")).toBeVisible();
   });
 
-  it("says why there is no way to write them from here", async () => {
+  it("keeps policy read-only and directs changes to the selected host's operator configuration", async () => {
     render(<PolicyPanel connection={connection()} onOpenChange={vi.fn()} />);
 
-    expect(await screen.findByText(/would own the host/)).toBeVisible();
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(/selected sandbox host.*operator configuration/)).toBeVisible();
+    expect(dialog.queryByRole("textbox")).toBeNull();
+    expect(dialog.queryByRole("switch")).toBeNull();
+    expect(dialog.queryByRole("button", { name: /save|apply|update/i })).toBeNull();
   });
+});
+
+it("shows interactive and persistence policy separately from running container state", () => {
+  state.policy = policy({
+    interactive_environments: true,
+    persist_browser_profiles: true,
+    persist_desktop_home: false,
+  });
+  render(<PolicyPanel connection={connection()} onOpenChange={vi.fn()} />);
+  expect(screen.getByText("Managed environments")).toBeVisible();
+  expect(screen.getByText("Encrypted browser profiles")).toBeVisible();
+  expect(screen.getByText("Desktop HOME persistence")).toBeVisible();
+  expect(screen.getAllByText("Enabled")).toHaveLength(2);
+  expect(screen.getByText("Disabled")).toBeVisible();
+  expect(screen.getByText("SANDBOXD_PERSIST_BROWSER_PROFILES")).toBeVisible();
 });

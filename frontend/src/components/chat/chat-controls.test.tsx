@@ -1,24 +1,38 @@
-import { useChatControlsStore } from "@/stores/chat-controls-store";
-import { render, screen } from "@testing-library/react";
+import { currentChatControlScope, useChatControlsStore } from "@/stores/chat-controls-store";
+import en from "@/../messages/en.json";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useWorkOnStore } from "@/stores/work-on-store";
 import { ChatControls } from "./chat-controls";
+import { ChatLayout, ComposerModel } from "./chat-layout";
 
 const state = vi.hoisted(() => ({
   desktop: false,
   personalModel: false,
-  profiles: [] as { id: string; label: string; provider: string; model: string }[],
+  profiles: [] as {
+    id: string;
+    label: string;
+    provider: string;
+    model: string;
+    chat_capable?: boolean;
+    missing_key?: boolean;
+  }[],
+  publishedModel: null as { provider: string; model: string; label: string } | null,
+  catalog: [] as { id: string; name: string }[],
   conversationId: null as string | null,
   // Both halves of "may this session waive approvals": the caller's permission
   // and the organization's ceiling (#925).
   mayDecide: true,
+  permissionsLoading: false,
   orgAllowsWaiving: true,
   orgLoaded: true,
   pathname: "/chat",
+  query: "",
   openPage: vi.fn(),
   personalHarness: null as "claude_code" | "codex" | null,
+  hidesToolCalls: false,
 }));
 
 vi.mock("@/hooks/use-shell", () => ({
@@ -34,7 +48,10 @@ vi.mock("./work-on", () => ({
     ) : null,
   ConversationNotifications: () => (state.desktop ? <p>Conversation notifications</p> : null),
 }));
-vi.mock("next/navigation", () => ({ usePathname: () => state.pathname }));
+vi.mock("next/navigation", () => ({
+  usePathname: () => state.pathname,
+  useSearchParams: () => new URLSearchParams(state.query),
+}));
 vi.mock("@/stores/onboarding-store", () => ({
   useOnboardingStore: (pick: (store: unknown) => unknown) => pick({ openPage: state.openPage }),
 }));
@@ -42,17 +59,23 @@ vi.mock("@/stores/onboarding-store", () => ({
 vi.mock("@/hooks", () => ({
   useModelProviders: () => ({
     profiles: state.profiles,
+    catalog: [{ id: "openai_codex", name: "ChatGPT (Codex)" }],
     createProfile: { mutateAsync: vi.fn(), isPending: false },
   }),
-  useProviderModels: () => ({ models: [], refused: [], source: "curated", isLoading: false }),
+  useProviderModels: () => ({
+    models: state.catalog,
+    refused: [],
+    source: "curated",
+    isLoading: false,
+  }),
   useSecretPurposes: () => ({ purposes: [], isLoading: false }),
   useSecrets: () => ({ secrets: [] }),
-  usePermissions: () => ({ can: () => state.mayDecide }),
-  useOrganizationList: () => ({
-    data: state.orgLoaded
-      ? [{ id: "org-1", chat_may_waive_approvals: state.orgAllowsWaiving }]
-      : [],
-  }),
+  usePermissions: () => ({ can: () => state.mayDecide, isLoading: state.permissionsLoading }),
+  useOrganizationList: () => organizationList(),
+}));
+vi.mock("@/hooks/use-organizations", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/hooks/use-organizations")>()),
+  useOrganizationList: () => organizationList(),
 }));
 vi.mock("@/stores", () => ({
   useConversationStore: (pick: (state: unknown) => unknown) =>
@@ -61,6 +84,12 @@ vi.mock("@/stores", () => ({
   useAgentSelectionStore: (pick: (state: unknown) => unknown) =>
     pick({ selectedAgentId: "agent-1" }),
 }));
+vi.mock("@/hooks/use-projects", () => ({
+  useProjectOfConversation: () => ({ data: null }),
+}));
+vi.mock("@/hooks/use-subscription-accounts", () => ({
+  useSubscriptionAccounts: () => ({ accounts: { data: { items: [] } } }),
+}));
 vi.mock("@/hooks/use-agents", () => ({
   useAgents: () => ({
     agents: [
@@ -68,6 +97,9 @@ vi.mock("@/hooks/use-agents", () => ({
         id: "agent-1",
         personal_coding_harness: state.personalHarness,
         personal_model_key: state.personalModel,
+        published_model: state.publishedModel,
+        hides_tool_calls: state.hidesToolCalls,
+        can_view_configuration: false,
       },
     ],
   }),
@@ -88,15 +120,25 @@ vi.mock("./chat-model-picker", () => ({
   ChatModelPicker: ({
     value,
     onChange,
+    presentation,
   }: {
+    presentation?: string;
     value: string | null;
     onChange: (next: string | null) => void;
   }) => (
-    <button type="button" onClick={() => onChange("p-1")}>
+    <button type="button" data-presentation={presentation} onClick={() => onChange("p-1")}>
       pick a model ({value ?? "none"})
     </button>
   ),
 }));
+
+function organizationList() {
+  return {
+    data: state.orgLoaded
+      ? [{ id: "org-1", chat_may_waive_approvals: state.orgAllowsWaiving }]
+      : [],
+  };
+}
 
 function open(props: Partial<Parameters<typeof ChatControls>[0]> = {}) {
   const handlers = { onModelProfileChange: vi.fn(), ...props };
@@ -108,17 +150,22 @@ const trigger = () => screen.getByRole("button", { name: /Chat controls/ });
 
 beforeEach(() => {
   useChatControlsStore.setState({ byScope: {} });
+  state.publishedModel = null;
+  state.catalog = [];
   state.desktop = false;
   state.personalModel = false;
   useWorkOnStore.setState({ byConversation: {}, draft: null, draftProjectKey: null });
   state.profiles = [{ id: "p-1", label: "openai default", provider: "openai", model: "gpt-4.1" }];
   state.conversationId = null;
   state.mayDecide = true;
+  state.permissionsLoading = false;
   state.orgAllowsWaiving = true;
   state.orgLoaded = true;
   state.pathname = "/chat";
+  state.query = "";
   state.openPage = vi.fn();
   state.personalHarness = null;
+  state.hidesToolCalls = false;
 });
 
 describe("the page's tips", () => {
@@ -153,21 +200,34 @@ describe("the chat controls trigger", () => {
     expect(document.querySelector("[data-chat-settings-trigger]")).toBe(found);
   });
 
-  it("stays open under the page tour's caption, and closes on an outside click otherwise", async () => {
+  it("stays open under a tour or coding account dialog and closes on other outside clicks", async () => {
     // The tour walks the popover's sections: its caption sits outside the popover,
     // and closing on it left the next stop pinned to a section that had gone.
-    render(<ChatControls onModelProfileChange={vi.fn()} />);
-    const caption = document.createElement("div");
-    caption.className = "driver-popover";
-    caption.style.pointerEvents = "auto";
-    document.body.appendChild(caption);
+    render(
+      <>
+        <ChatControls onModelProfileChange={vi.fn()} />
+        <button type="button" className="driver-popover">
+          Next tip
+        </button>
+        <div data-coding-account-connect>
+          <button type="button">Connect account</button>
+        </div>
+        <button type="button">Outside</button>
+      </>,
+    );
     await userEvent.click(trigger());
+    const caption = screen.getByText("Next tip");
     await userEvent.click(caption);
     expect(screen.getByText("Changes are saved automatically")).toBeInTheDocument();
 
-    caption.remove();
-    await userEvent.keyboard("{Escape}");
+    caption.classList.remove("driver-popover");
+    await userEvent.click(screen.getByText("Connect account"));
+    expect(screen.getByText("Changes are saved automatically")).toBeInTheDocument();
+    await userEvent.click(screen.getByText("Outside"));
     expect(screen.queryByText("Changes are saved automatically")).toBeNull();
+    await userEvent.click(trigger());
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Chat controls" })).toBeNull();
   });
 
   it("is one icon, titled 'Chat controls' when the agent's model could not be read", () => {
@@ -322,6 +382,21 @@ describe("the approval mode", () => {
     expect(screen.getByRole("radio", { name: /Ask about everything/ })).toBeEnabled();
   });
 
+  it("does not offer asking about everything on an agent that hides calls from this person", async () => {
+    useChatControlsStore.getState().update(currentChatControlScope(), { approvalMode: "ask_all" });
+    state.hidesToolCalls = true;
+    await openControls();
+
+    const askAll = screen.getByRole("radio", { name: /Ask about everything/ });
+    expect(askAll).toBeDisabled();
+    expect(askAll).toHaveAttribute("title", en.chat.controls.askAllLocked);
+    expect(screen.getByText(en.chat.controls.askAllLocked)).toBeVisible();
+    expect(screen.getByRole("radio", { name: /Follow the agent/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  });
+
   it("marks the trigger as overridden once the mode is not the agent's", async () => {
     // The dot is what says "this conversation is not running the defaults" - and
     // an approval mode is as much an override as a model is.
@@ -374,8 +449,7 @@ describe("the compact settings panel", () => {
   it("explains available permission modes before they are selected", async () => {
     open();
     await userEvent.click(trigger());
-    const askHint =
-      "Ask before every tool this agent can use, including the ones it does not normally gate.";
+    const askHint = "Ask before every tool call.";
     expect(screen.getByText(askHint)).not.toBeVisible();
     await userEvent.click(screen.getByRole("tab", { name: "Preferences" }));
     expect(screen.getByText(askHint)).toBeVisible();
@@ -421,14 +495,14 @@ it("offers no tools tab on the web for an agent that needs no account of the per
   expect(screen.queryByRole("tab", { name: "Tools & files" })).toBeNull();
 });
 
-it("offers the one coding account the agent codes on, under tools and not the model", async () => {
+it("offers both personal coding accounts under tools, with neither in the model tab", async () => {
   state.personalHarness = "codex";
   open();
   await userEvent.click(trigger());
   expect(screen.queryByRole("region", { name: "Your codex account" })).toBeNull();
   await userEvent.click(screen.getByRole("tab", { name: "Tools & files" }));
   expect(screen.getByRole("region", { name: "Your codex account" })).toBeVisible();
-  expect(screen.queryByRole("region", { name: "Your claude_code account" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Your claude_code account" })).toBeVisible();
 });
 
 it("returns to Model when the selected agent no longer offers Tools", async () => {
@@ -477,4 +551,206 @@ it("clears a saved model override when switching to a personal-key agent", async
   state.personalModel = true;
   rerender(<ChatControls onModelProfileChange={changed} />);
   expect(changed).toHaveBeenLastCalledWith(null);
+});
+
+describe("main chat composition", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  const openModel = () => userEvent.click(screen.getByRole("button", { name: "Model" }));
+
+  it("names the active model and provider without repeating the saved profile label", async () => {
+    state.publishedModel = {
+      provider: "openai_codex",
+      model: "gpt-6.2-astra",
+      label: "ChatGPT (Codex subscription) · gpt-6.2-astra",
+    };
+    state.catalog = [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra" }];
+
+    const { rerender } = render(
+      <ChatLayout>
+        <ComposerModel />
+      </ChatLayout>,
+    );
+    const button = screen.getByRole("button", { name: "Model" });
+    expect(button).toHaveAccessibleDescription("GPT-6.2 Astra ChatGPT (Codex)");
+    expect(button).not.toHaveTextContent("subscription");
+
+    state.catalog = [];
+    rerender(
+      <ChatLayout>
+        <ComposerModel />
+      </ChatLayout>,
+    );
+    expect(screen.getByRole("button", { name: "Model" })).toHaveAccessibleDescription(
+      "gpt-6.2-astra ChatGPT (Codex)",
+    );
+  });
+
+  it("keeps the model on its own button, out of the chat's menu, which has no permission choices", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    render(
+      <ChatLayout>
+        <ComposerModel />
+        <ChatControls />
+      </ChatLayout>,
+    );
+    await userEvent.click(trigger());
+    const menu = screen.getByRole("dialog", { name: "Chat controls" });
+    expect(menu).toBeVisible();
+    expect(screen.getByRole("button", { name: "Model" })).toBeVisible();
+    expect(within(menu).queryByText(/^Model/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Permissions" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Model" })).not.toBeInTheDocument();
+  });
+
+  it("does not add a design switcher to the chat", () => {
+    vi.stubEnv("NODE_ENV", "development");
+    render(
+      <ChatLayout>
+        <ChatControls />
+      </ChatLayout>,
+    );
+    expect(screen.queryByRole("navigation", { name: "Chat design previews" })).toBeNull();
+    expect(trigger()).toBeVisible();
+  });
+
+  it("keeps what the chat has used inside its menu", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    render(
+      <ChatLayout>
+        <ChatControls usageSlot={<p>Current context usage</p>} />
+      </ChatLayout>,
+    );
+    expect(screen.queryByText("Current context usage")).toBeNull();
+    await userEvent.click(trigger());
+    // A closed row until asked, like the menu's other sections.
+    await userEvent.click(screen.getByText("Usage"));
+    expect(screen.getByText("Current context usage")).toBeVisible();
+  });
+
+  it("leaves the account palette unchanged in the main chat", () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const view = render(
+      <ChatLayout>
+        <ComposerModel />
+        <ChatControls />
+      </ChatLayout>,
+    );
+    expect(document.documentElement).not.toHaveAttribute("data-chat-preview");
+    view.unmount();
+    expect(document.documentElement).not.toHaveAttribute("data-chat-preview");
+  });
+
+  it("delegates main-chat model selection to the provider library", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    state.profiles.push(
+      {
+        id: "image",
+        label: "Image only",
+        provider: "openai",
+        model: "image-model",
+        chat_capable: false,
+      },
+      {
+        id: "keyless",
+        label: "Missing key",
+        provider: "openai",
+        model: "chat-model",
+        missing_key: true,
+      },
+    );
+    render(
+      <ChatLayout>
+        <ComposerModel />
+      </ChatLayout>,
+    );
+    await openModel();
+    expect(screen.getByRole("button", { name: /pick a model/ })).toHaveAttribute(
+      "data-presentation",
+      "library",
+    );
+  });
+
+  it("keeps model inspection reachable while the picker owns permission checks", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    state.mayDecide = false;
+    render(
+      <ChatLayout>
+        <ComposerModel />
+      </ChatLayout>,
+    );
+    await openModel();
+    expect(screen.getByRole("button", { name: /pick a model/ })).toHaveAttribute(
+      "data-presentation",
+      "library",
+    );
+  });
+
+  it("keeps the library's panel while the initial permissions load", async () => {
+    state.permissionsLoading = true;
+    state.mayDecide = false;
+    const chat = (
+      <ChatLayout>
+        <ComposerModel />
+      </ChatLayout>
+    );
+    const { rerender } = render(chat);
+    await openModel();
+    const panel = screen.getByRole("dialog", { name: "Model" });
+    const size = "h-[min(29rem,var(--radix-popover-content-available-height,29rem))]";
+    expect(panel).toHaveClass(size);
+    expect(panel.querySelector('[aria-busy="true"]')).not.toBeNull();
+    expect(screen.queryByRole("button", { name: /pick a model/ })).toBeNull();
+
+    state.permissionsLoading = false;
+    state.mayDecide = true;
+    rerender(
+      <ChatLayout>
+        <ComposerModel />
+      </ChatLayout>,
+    );
+    expect(screen.getByRole("dialog", { name: "Model" })).toBe(panel);
+    expect(panel).toHaveClass(size);
+    expect(screen.getByRole("button", { name: /pick a model/ })).toBeVisible();
+  });
+
+  it("saves model overrides through the existing scoped controls", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const changed = vi.fn();
+    render(
+      <ChatLayout>
+        <ComposerModel onModelProfileChange={changed} />
+      </ChatLayout>,
+    );
+    await openModel();
+    await userEvent.click(screen.getByRole("button", { name: /pick a model/ }));
+    expect(changed).toHaveBeenCalledWith("p-1");
+    expect(screen.queryByRole("dialog", { name: "Model" })).not.toBeInTheDocument();
+  });
+
+  it("keeps personal model connections separate from organization overrides", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    state.personalModel = true;
+    render(
+      <ChatLayout>
+        <ComposerModel />
+      </ChatLayout>,
+    );
+    await openModel();
+    expect(screen.getByText("Private model connection form")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /pick a model/ })).not.toBeInTheDocument();
+  });
+
+  it("uses the selected composition in production without experimental flags", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    render(
+      <ChatLayout>
+        <ComposerModel />
+        <ChatControls />
+      </ChatLayout>,
+    );
+    expect(document.querySelector("[data-chat-layout]")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Model" })).toBeVisible();
+    expect(screen.queryByRole("tab", { name: "Model" })).toBeNull();
+  });
 });

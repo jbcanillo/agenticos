@@ -14,7 +14,8 @@ class AssistantRead(BaseSchema):
     status: AssistantStatus = Field(
         description=(
             "`ready` to talk to; `needs_model` until the organization has a model "
-            "to run it on; `disabled` when an administrator switched it off; "
+            "to run it on; `disabled` when it is off - never switched on, the default "
+            "since 2026-12-10, or switched off by an administrator; "
             "`unavailable` when it could not be installed (the agent ceiling)"
         )
     )
@@ -37,8 +38,8 @@ class AssistantRead(BaseSchema):
     wears_mark: bool = Field(
         default=True,
         description=(
-            "Whether it still wears the mark it shipped with, which the console draws "
-            "in the theme's colours; false once somebody gave it a picture of its own"
+            "Legacy indication that the assistant has its default appearance rather than "
+            "an uploaded replacement. New consoles use the ordinary generated agent avatar."
         ),
     )
     can_use: bool = Field(

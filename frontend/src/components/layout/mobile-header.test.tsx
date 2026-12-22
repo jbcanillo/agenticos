@@ -9,13 +9,13 @@ import { MobileHeader } from "./mobile-header";
 
 const pathname = vi.hoisted(() => ({ current: "/chat" }));
 vi.mock("next/navigation", () => ({ usePathname: () => pathname.current }));
-vi.mock("@/components/layout/brand-link", () => ({ BrandLink: () => null }));
-vi.mock("@/components/layout/notification-bell", () => ({ NotificationBell: () => null }));
 
 const architect = vi.hoisted(() => ({
   assistant: null as Pick<AssistantState, "can_use" | "agent_id" | "status"> | null,
 }));
 vi.mock("@/hooks/use-assistant", () => ({ useAssistant: () => architect }));
+const scrolled = vi.hoisted(() => ({ title: null as string | null }));
+vi.mock("@/hooks/use-scrolled-title", () => ({ useScrolledTitle: () => scrolled.title }));
 
 function mount() {
   return render(
@@ -35,6 +35,31 @@ describe("MobileHeader", () => {
     const { container } = mount();
 
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("carries the page's title once it has scrolled up under the bar", () => {
+    pathname.current = "/agents";
+    scrolled.title = "Agents";
+    const { container } = mount();
+
+    expect(container.querySelector("[data-scrolled-title]")).toHaveTextContent("Agents");
+    expect(container.querySelectorAll("button, a")).toHaveLength(1);
+    scrolled.title = null;
+  });
+
+  it("draws its edge only once the page runs under it", () => {
+    pathname.current = "/agents";
+    const { container, rerender } = mount();
+    expect(container.querySelector("header")).toHaveClass("border-transparent");
+
+    scrolled.title = "Agents";
+    rerender(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <MobileHeader />
+      </NextIntlClientProvider>,
+    );
+    expect(container.querySelector("header")).toHaveClass("border-border");
+    scrolled.title = null;
   });
 
   it("offers no conversation list away from the chat", () => {

@@ -1,9 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useThemeStore } from "@/stores/theme-store";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
 import { AgentFilter } from "./agent-filter";
 import { ArtifactCard } from "./artifact-card";
 import {
@@ -14,6 +16,7 @@ import {
   readyFrom,
   requestedLink,
 } from "./artifact-frame";
+vi.mock("@/hooks/use-phone-layout", () => ({ usePhoneLayout: vi.fn(() => false) }));
 import { PublicArtifact } from "./public-artifact";
 import { PublicLinkCard } from "./public-link-card";
 import {
@@ -64,6 +67,9 @@ vi.mock("@/hooks/use-artifact-actions", async (importActual) => {
   const idle = {
     pending: null,
     paused: [],
+    agentRuns: [],
+    answered: () => {},
+    dismiss: () => {},
     cancel: () => {},
     confirm: async () => {},
     onLoad: () => {},
@@ -71,6 +77,8 @@ vi.mock("@/hooks/use-artifact-actions", async (importActual) => {
   return { useArtifactActions: () => idle, useAskingGate: actual.useAskingGate };
 });
 vi.mock("sonner", () => ({ toast: { error: (...args: unknown[]) => toastError(...args) } }));
+// The frame's App task half has its own tests (`app-task-frame.test.tsx`).
+vi.mock("@/hooks/use-app-tasks", () => ({ useAppTaskActions: () => ({}) }));
 
 function version(number: number, overrides: Partial<ArtifactVersion> = {}): ArtifactVersion {
   return {
@@ -163,7 +171,7 @@ describe("the frame", () => {
       isLoading: false,
       data: { url: "https://x/c/t", nonce: "n", live: false, version: version(2) },
     });
-    render(<ArtifactFrame artifactId="a1" versionId="v2" title="Report" />);
+    renderLive(<ArtifactFrame artifactId="a1" versionId="v2" title="Report" />);
     expect(useArtifactViewMock).toHaveBeenCalledWith("a1", "v2", true, false);
     // A page with no bindings asks for nothing.
     expect(useArtifactDataMock).toHaveBeenCalledWith("a1", "v2", false);
@@ -172,7 +180,7 @@ describe("the frame", () => {
 
   it("says a pruned or withdrawn version is not available", () => {
     useArtifactViewMock.mockReturnValue({ isLoading: false, data: undefined });
-    render(<ArtifactFrame artifactId="a1" versionId="gone" title="Report" />);
+    renderLive(<ArtifactFrame artifactId="a1" versionId="gone" title="Report" />);
     expect(screen.getByText("This version is not available")).toBeInTheDocument();
     expect(screen.queryByTitle("Report")).toBeNull();
   });
@@ -197,14 +205,66 @@ describe("the frame", () => {
         />
       );
     }
-    render(<Host />);
+    renderLive(<Host />);
     expect(lent).not.toBeNull();
     expect(renders).toBeLessThan(5);
   });
 
+  it("keeps a chat preview placeholder until the version actually loads", () => {
+    useArtifactViewMock.mockReturnValue({ isLoading: true });
+    const pending = renderLive(
+      <ArtifactFrame previewSkeleton artifactId="a1" versionId="v2" title="Report" />,
+    );
+    const skeleton = pending.container.querySelector("[data-preview-skeleton]");
+    expect(skeleton).toHaveClass("skeleton-sheen");
+    expect(skeleton).toBeEmptyDOMElement();
+    pending.unmount();
+    useArtifactViewMock.mockReturnValue({
+      isLoading: false,
+      data: { url: "https://x/c/t", nonce: "n", live: false, version: version(2) },
+    });
+    const { container } = renderLive(
+      <ArtifactFrame previewSkeleton artifactId="a1" versionId="v2" title="Report" />,
+    );
+    expect(container.querySelector("[data-preview-skeleton]")).toBeInTheDocument();
+    fireEvent.load(screen.getByTitle("Report"));
+    expect(container.querySelector("[data-preview-skeleton]")).toBeNull();
+  });
+
+  it("releases a chat draft only when its replacement loads or becomes unavailable", () => {
+    const settled = vi.fn();
+    const page = () => (
+      <ArtifactFrame
+        previewSkeleton
+        onPreviewSettled={settled}
+        artifactId="a1"
+        versionId="v2"
+        title="Report"
+      />
+    );
+    useArtifactViewMock.mockReturnValue({ isLoading: true, data: undefined });
+    const waiting = renderLive(page());
+    expect(waiting.container.querySelector("[data-preview-skeleton]")).toBeNull();
+    expect(settled).not.toHaveBeenCalled();
+    waiting.unmount();
+    useArtifactViewMock.mockReturnValue({
+      isLoading: false,
+      data: { url: "https://x/c/t", nonce: "n", live: false, version: version(2) },
+    });
+    const loaded = renderLive(page());
+    expect(loaded.container.querySelector("[data-preview-skeleton]")).toBeNull();
+    expect(settled).not.toHaveBeenCalled();
+    fireEvent.load(screen.getByTitle("Report"));
+    expect(settled).toHaveBeenCalledOnce();
+    loaded.unmount();
+    useArtifactViewMock.mockReturnValue({ isLoading: false, data: undefined });
+    renderLive(page());
+    expect(settled).toHaveBeenCalledTimes(2);
+  });
+
   it("shows a skeleton while the address is minted", () => {
     useArtifactViewMock.mockReturnValue({ isLoading: true, data: undefined });
-    const { container } = render(<ArtifactFrame artifactId="a1" versionId={null} title="R" />);
+    const { container } = renderLive(<ArtifactFrame artifactId="a1" versionId={null} title="R" />);
     expect(container.querySelector("iframe")).toBeNull();
   });
 });
@@ -353,7 +413,7 @@ function renderLive(ui: ReactElement) {
     <QueryClientProvider client={client}>{node}</QueryClientProvider>
   );
   const result = render(wrap(ui));
-  return { client, rerender: (next: ReactElement) => result.rerender(wrap(next)) };
+  return { ...result, client, rerender: (next: ReactElement) => result.rerender(wrap(next)) };
 }
 
 /** The frame once its address is in, loaded, with its window's inbox watched. */
@@ -1013,11 +1073,22 @@ describe("the list card", () => {
     expect(screen.getByText("v3")).toBeInTheDocument();
   });
 
+  it("gives a phone draft an accessible row without a fictitious version", () => {
+    vi.mocked(usePhoneLayout).mockReturnValue(true);
+    try {
+      render(<ArtifactCard artifact={artifact({ current_version: null })} />);
+      expect(screen.getByRole("link", { name: /Weekly report/ })).toBeInTheDocument();
+      expect(screen.queryByText(/Version 0/)).toBeNull();
+    } finally {
+      vi.mocked(usePhoneLayout).mockReturnValue(false);
+    }
+  });
   it("shows no reach badge for a private page", () => {
     render(<ArtifactCard artifact={artifact({ current_version: null })} />);
     expect(screen.queryByText("Whole organization")).toBeNull();
     expect(screen.queryByText("Public link")).toBeNull();
-    expect(screen.getByText(/Version 0/)).toBeInTheDocument();
+    expect(screen.queryByText(/Version 0/)).not.toBeInTheDocument();
+    expect(screen.getAllByText("Draft").length).toBeGreaterThan(0);
   });
 
   it("names the environment a page was published from, when it is not the default", () => {
@@ -1027,12 +1098,23 @@ describe("the list card", () => {
     expect(screen.getByText("staging")).toHaveAttribute("title", "Published from this environment");
   });
 
+  it("rings a served page green, read out as published", () => {
+    useArtifactViewMock.mockReturnValue({ isLoading: false, data: undefined });
+    const { container } = render(<ArtifactCard artifact={artifact()} />);
+    const ring = container.querySelector('[data-status-ring="live"]');
+    expect(ring).not.toBeNull();
+    expect(ring?.querySelector(".peek-paper")).not.toBeNull();
+    expect(screen.getByText("Published")).toHaveClass("status-ring-word");
+  });
+
   it("marks an archived page and draws no thumbnail of a page that would not load", () => {
     useArtifactViewMock.mockReset();
-    render(
+    const { container } = render(
       <ArtifactCard artifact={artifact({ archived_at: "2026-10-01T09:00:00Z", live: true })} />,
     );
-    expect(screen.getByText("Archived")).toBeInTheDocument();
+    // A dashed ring round the page, not a badge beside it.
+    expect(container.querySelector('[data-status-ring="off"]')).not.toBeNull();
+    expect(screen.getByText("Archived")).toHaveClass("status-ring-word");
     // Archived serves nothing, so it is not live, whatever its bindings.
     expect(screen.queryByText("Live")).toBeNull();
     expect(useArtifactViewMock).not.toHaveBeenCalled();
@@ -1310,6 +1392,25 @@ describe("the public link settings", () => {
     fireEvent.click(screen.getByText("Link settings", { selector: "summary" }));
     return onSave;
   }
+
+  it("shows a refused workflow grant under visitor access", async () => {
+    const refusal = new ApiError(400, "Bad", {
+      error: {
+        code: "BAD_REQUEST",
+        message: "Bad",
+        details: { fields: [{ field: "execution", message: "Review this workflow again." }] },
+      },
+    });
+    const versions = { app_version_id: "app-v1", workflow_id: "flow", workflow_version_id: "v2" };
+    const onSave = renderSettings(
+      { execution_choices: [{ ...versions, label: "Generate", name: "Build", version: 2 }] },
+      vi.fn().mockRejectedValue(refusal),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Enable public execution" }));
+    expect(onSave).toHaveBeenCalledWith({ execution: expect.objectContaining(versions) });
+    expect(await screen.findByText("Review this workflow again.")).toBeVisible();
+    expect(toastError).not.toHaveBeenCalled();
+  });
 
   it("starts with optional settings collapsed and preserves drafts across toggles", async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
@@ -1609,16 +1710,27 @@ describe("the public page", () => {
     expect(get).not.toHaveBeenCalled();
   });
 
-  it("lets an anonymous reader switch app theme without replacing the page", async () => {
-    render(<PublicArtifact artifact={opened} publicKey="k" />);
-    const frame = screen.getByTitle("Weekly report");
-    expect(frame).toHaveStyle({ colorScheme: "light" });
-    await userEvent.click(screen.getByRole("button", { name: "Use dark app theme" }));
-    expect(screen.getByTitle("Weekly report")).toBe(frame);
-    expect(frame).toHaveStyle({ colorScheme: "dark" });
-    await userEvent.click(screen.getByRole("button", { name: "Use light app theme" }));
-    expect(frame).toHaveStyle({ colorScheme: "light" });
-  });
+  it.each([undefined, "https://embed.test/report"])(
+    "follows the reader's theme and lets them override it in the public viewer (%s)",
+    async (interactive_url) => {
+      const initialTheme = useThemeStore.getState().theme;
+      useThemeStore.setState({ theme: "dark" });
+      try {
+        render(<PublicArtifact artifact={{ ...opened, interactive_url }} publicKey="k" />);
+        const frame = screen.getByTitle("Weekly report");
+        expect(frame).toHaveAttribute("src", interactive_url ?? opened.view.url);
+        expect(frame).toHaveStyle({ colorScheme: "dark" });
+        await userEvent.click(screen.getByRole("button", { name: "Use light app theme" }));
+        expect(screen.getByTitle("Weekly report")).toBe(frame);
+        expect(frame).toHaveStyle({ colorScheme: "light" });
+        expect(useThemeStore.getState().theme).toBe("dark");
+        await userEvent.click(screen.getByRole("button", { name: "Use dark app theme" }));
+        expect(frame).toHaveStyle({ colorScheme: "dark" });
+      } finally {
+        act(() => useThemeStore.setState({ theme: initialTheme }));
+      }
+    },
+  );
 
   it("asks for the password first and says nothing else about the page", async () => {
     const mutate = vi.fn();

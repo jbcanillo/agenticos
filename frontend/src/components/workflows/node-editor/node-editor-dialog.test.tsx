@@ -19,6 +19,7 @@ import { NodeEditorDialog } from "./node-editor-dialog";
 vi.mock("@/hooks", () => ({
   useWorkflowRuns: () => ({ start: { mutate: vi.fn() } }),
   useWorkflowTable: () => ({ table: null }),
+  useWorkflowTables: () => ({ tables: [{ id: "t", name: "Cases" }], isLoading: false }),
 }));
 vi.mock("./step-evals", async (original) => ({
   ...(await original<typeof import("./step-evals")>()),
@@ -158,6 +159,18 @@ describe("NodeEditorDialog", () => {
     expect(scroller?.parentElement).toBe(screen.getByRole("dialog"));
   });
 
+  it("marks a read-only step's form so its values read at full strength, and an editable one not", () => {
+    seed(node("a", "debug.echo", { message: "hi" }));
+    store.getState().editNode("a");
+    const { unmount } = render(<NodeEditorDialog catalog={[DEBUG_ECHO]} readOnly />);
+    expect(screen.getByDisplayValue("hi")).toBeDisabled();
+    expect(screen.getByDisplayValue("hi").closest("[data-read-only]")).not.toBeNull();
+    unmount();
+
+    render(<NodeEditorDialog catalog={[DEBUG_ECHO]} />);
+    expect(screen.getByDisplayValue("hi").closest("[data-read-only]")).toBeNull();
+  });
+
   it("scrolls its form at the edge while a field from the Input pane is dragged", () => {
     seed(node("a", "debug.echo", { message: "hi" }));
     store.getState().editNode("a");
@@ -286,6 +299,68 @@ describe("a step looked at in a run", () => {
     render(<NodeEditorDialog workflowId="wf" catalog={[DEBUG_ECHO]} readOnly runData />);
     expect(screen.getByRole("tab", { name: "Parameters" })).toBeInTheDocument();
     expect(screen.getByDisplayValue("yo")).toBeDisabled();
+  });
+
+  it("links a failed agent step to its agent run, with a reference to quote", () => {
+    seed(node("a", "debug.echo"));
+    store.getState().mergeStepData({
+      a: {
+        output: null,
+        error: { code: "AGENT_FAILED", message: "no" },
+        runId: "r",
+        nodeRunId: "node-run-1",
+        agentRunId: "agent-run-1",
+      },
+    });
+    store.getState().editNode("a");
+    render(<NodeEditorDialog workflowId="wf" catalog={[DEBUG_ECHO]} readOnly runData />);
+    expect(screen.getByRole("link", { name: "Open agent run" })).toHaveAttribute(
+      "href",
+      "/runs?run=agent-run-1",
+    );
+    expect(screen.getByText("node-run-1")).toBeInTheDocument();
+    expect(screen.getByText("Error reference")).toBeInTheDocument();
+  });
+
+  it("links a step that succeeded to its agent run without an error reference", () => {
+    seed(node("a", "debug.echo"));
+    store.getState().mergeStepData({
+      a: {
+        output: {},
+        error: null,
+        runId: "r",
+        nodeRunId: "node-run-1",
+        agentRunId: "agent-run-1",
+      },
+    });
+    store.getState().editNode("a");
+    render(<NodeEditorDialog workflowId="wf" catalog={[DEBUG_ECHO]} readOnly runData />);
+    expect(screen.getByRole("link", { name: "Open agent run" })).toBeInTheDocument();
+    expect(screen.queryByText("Error reference")).toBeNull();
+  });
+
+  it("shows neither for a step with no agent run, or outside a run", () => {
+    seed(node("a", "debug.echo"));
+    store.getState().mergeStepData({
+      a: {
+        output: null,
+        error: { code: "X", message: "no" },
+        runId: "r",
+        nodeRunId: "node-run-1",
+      },
+    });
+    store.getState().editNode("a");
+    const { unmount } = render(
+      <NodeEditorDialog workflowId="wf" catalog={[DEBUG_ECHO]} readOnly runData />,
+    );
+    expect(screen.queryByRole("link", { name: "Open agent run" })).toBeNull();
+    expect(screen.queryByText("Error reference")).toBeNull();
+    unmount();
+    store.getState().mergeStepData({
+      a: { output: {}, error: null, runId: "r", nodeRunId: "n", agentRunId: "agent-run-1" },
+    });
+    render(<NodeEditorDialog workflowId="wf" catalog={[DEBUG_ECHO]} />);
+    expect(screen.queryByRole("link", { name: "Open agent run" })).toBeNull();
   });
 
   it("shows only what the run's first step handed on, its parameters beside it", () => {
@@ -475,6 +550,55 @@ describe("a step's missing values", () => {
     const field = document.querySelector("[data-field='mode']") as HTMLElement;
     await waitFor(() => expect(document.activeElement).toBe(field.querySelector("button")));
   });
+
+  it.each([false, true])(
+    "opens the Python alias named in a drift problem and focuses its control (read only: %s)",
+    async (readOnly) => {
+      const script = makeDefinition({
+        id: "code.python.actions",
+        config_schema: { type: "object", properties: { actions: { type: "object" } } },
+      });
+      const get = makeDefinition({
+        id: "table.record.get",
+        name: "Find record",
+        python_callable: true,
+        config_schema: {
+          type: "object",
+          properties: { table: { "x-resource": "table" } },
+          required: ["table"],
+        },
+      });
+      const pin = { kind: "table" as const, table_id: "t", schema_version: 1, column_ids: null };
+      const bind = { type: get.id, config: { table: pin } };
+      seed(node("script", script.id, { actions: { lookup: bind, verify: bind } }));
+      store.getState().editNode("script");
+      store.getState().setTableDrift(
+        ["lookup", "verify"].map((alias) => ({
+          nodeId: "script",
+          field: `actions/${alias}/config/table`,
+          site: { nodeId: "script", binding: null, action: alias },
+          rebound: { ...pin, schema_version: 2 },
+        })),
+      );
+      render(<NodeEditorDialog catalog={[script, get]} readOnly={readOnly} />);
+      await userEvent.click(screen.getByRole("button", { name: /^lookup\(/ }));
+      await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+      await userEvent.click(screen.getByRole("button", { name: /items to finish setup/ }));
+      await userEvent.click(screen.getByRole("button", { name: /^verify:/ }));
+      const header = screen.getByRole("button", { name: /^verify\(/ });
+      expect(header).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: /^lookup\(/ })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      const picker = screen.getByRole("combobox", { name: "Table" });
+      expect(picker.closest("[data-field]")).toHaveAttribute(
+        "data-field",
+        "actions/verify/config/table",
+      );
+      await waitFor(() => expect(readOnly ? header : picker).toHaveFocus());
+    },
+  );
 
   it("has not left a field while focus moves into its own list", () => {
     seed(node("a", "test.noted"));

@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
 from app.core.exceptions import AuthenticationError, NotFoundError
+from app.core.permissions import Perm, Scope
 from app.services.directory import (
     DirectorySignInService,
     DirectorySyncService,
@@ -24,7 +25,8 @@ from app.services.directory import (
 from app.services.directory.contract import AcceptedTicket, DirectoryIdentity
 from app.services.directory.kerberos import GssapiTicketAcceptor
 from app.services.directory.ldap_directory import LdapDirectory
-from app.services.directory.sync import winning_role
+from app.services.directory.sync import MappedRole, winning_role
+from app.services.user import OAuthAccount
 
 pytestmark = pytest.mark.anyio
 
@@ -64,8 +66,8 @@ def wired():
     user = _user()
     with (
         patch(
-            "app.services.directory.sign_in.UserService.get_or_create_oauth_user",
-            new=AsyncMock(return_value=user),
+            "app.services.directory.sign_in.UserService.get_or_create_oauth_account",
+            new=AsyncMock(return_value=OAuthAccount(user, False)),
         ) as account,
         patch(
             "app.services.directory.sign_in.DirectorySyncService.admits",
@@ -86,7 +88,7 @@ async def test_a_password_sign_in_creates_the_account_admitted_by_its_groups(wir
         MagicMock(), directory=directory, acceptor=None
     ).sign_in_with_password("jane", "pw", invitation_token="tok")
 
-    assert signed_in is user
+    assert signed_in == OAuthAccount(user, False)
     assert directory.asked == [("authenticate", "jane", "pw")]
     assert account.call_args.kwargs == {
         "provider": "ldap",
@@ -110,7 +112,7 @@ async def test_a_ticket_resolves_to_the_same_account_as_the_password(wired):
         MagicMock(), directory=directory, acceptor=_Acceptor()
     ).sign_in_with_ticket(b"token")
 
-    assert (signed_in, answer) == (user, b"answer")
+    assert (signed_in, answer) == (OAuthAccount(user, False), b"answer")
     assert directory.asked == [("lookup", "jane@CORP.EXAMPLE")]
     assert account.call_args.kwargs["provider"] == "ldap"
     assert account.call_args.kwargs["provider_id"] == "guid-1"
@@ -239,10 +241,28 @@ class TestTheSyncRacingItself:
 class TestWinningRole:
     def test_a_role_outside_the_catalog_resolves_to_the_least_a_member_holds(self):
         """The schema forbids it, so such a row was written some other way - fail low."""
-        assert winning_role(["superuser"]) == "viewer"
+        assert winning_role([MappedRole(role="superuser")]).role == "viewer"
 
     def test_the_first_role_of_the_precedence_wins(self):
-        assert winning_role(["viewer", "operator", "admin"]) == "admin"
+        roles = [MappedRole(role=name) for name in ("viewer", "operator", "admin")]
+        assert winning_role(roles).role == "admin"
+
+    def test_a_higher_priority_wins_over_the_precedence(self):
+        """A custom role has no place in the fixed order; its mapping's priority puts it first."""
+        custom = MappedRole(
+            role="custom",
+            custom_role_id=uuid.uuid4(),
+            priority=10,
+            grants=((Perm.AGENTS_VIEW, Scope.ALL),),
+            name="Auditor",
+        )
+        assert winning_role([MappedRole(role="viewer"), custom]) == custom
+        admin = MappedRole(role="admin", priority=-1000)
+        assert winning_role([admin, custom, MappedRole(role="viewer", priority=1000)]) == admin
+
+    def test_on_equal_priority_a_custom_role_comes_after_every_built_in_one(self):
+        custom = MappedRole(role="custom", custom_role_id=uuid.uuid4(), name="Auditor")
+        assert winning_role([custom, MappedRole(role="viewer")]).role == "viewer"
 
 
 @pytest.mark.security

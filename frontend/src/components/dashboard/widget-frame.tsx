@@ -32,6 +32,8 @@ interface WidgetFrameProps {
   hint?: string;
   /** Route of the page that shows the whole answer; renders the corner link. */
   seeAll?: string;
+  /** The corner link's words when the page it opens has a name worth saying ("Inbox"). */
+  seeAllLabel?: string;
   className?: string;
   children: ReactNode;
 }
@@ -55,6 +57,7 @@ export function WidgetFrame({
   title,
   hint,
   seeAll,
+  seeAllLabel,
   options,
   className,
   surface = "card",
@@ -73,7 +76,7 @@ export function WidgetFrame({
       // a card that is waiting reads as waiting rather than as disabled.
       className={cn(
         CARD_SURFACE,
-        "dash-widget group @container/widget flex h-full min-w-0 flex-col overflow-hidden shadow-none [&:has([data-widget-empty]:not([open]))>div:last-child]:pt-2 [&:has([data-widget-empty]:not([open]))>div:last-child]:pb-3",
+        "dash-widget group @container/widget flex h-full min-w-0 flex-col overflow-hidden shadow-none",
         surface === "plain" && "rounded-none border-0 bg-transparent",
         className,
       )}
@@ -97,9 +100,9 @@ export function WidgetFrame({
         {seeAll ? (
           <Link
             href={seeAll}
-            className="text-muted-foreground hover:text-foreground touch:min-h-11 inline-flex shrink-0 items-center rounded-md text-xs"
+            className="text-muted-foreground hover:text-foreground touch:min-h-10 inline-flex shrink-0 items-center rounded-md text-xs"
           >
-            {t("seeAll")}
+            {seeAllLabel ?? t("seeAll")}
           </Link>
         ) : null}
       </div>
@@ -139,7 +142,7 @@ function WidgetHint({ title, text }: { title: string; text: string }) {
           // the *box* 44px, not the clickable area. The pseudo-element takes
           // pointer events for the button and occupies no layout at all -
           // 14 + 15 + 15 = 44.
-          className="text-muted-foreground hover:text-foreground relative shrink-0 transition-colors before:absolute before:-inset-[15px] before:content-['']"
+          className="text-muted-foreground hover:text-foreground relative shrink-0 transition-colors before:absolute before:-inset-[15px] before:content-[''] max-md:hidden"
         >
           <Info className="size-3.5" aria-hidden />
         </button>

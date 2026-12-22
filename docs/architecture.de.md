@@ -1,5 +1,5 @@
 ---
-source_sha: "0a32b884bf8a"
+source_sha: "115f2cce8a93"
 ---
 
 # Architektur { #architecture }
@@ -216,6 +216,8 @@ WebSocket-Handler und CLI-Kommandos öffnen `get_db_context()`, Worker-Tasks
 `get_worker_db_context()`; alle drei laufen über dasselbe `_managed_session`, sie
 committen also beim sauberen Verlassen ihres eigenen `async with` und starten ihre
 aufgeschobene Arbeit an derselben Stelle — was mit einer Antwort nichts zu tun hat.
+
+MFA-Fehlversuche verwenden `get_independent_db_context()` und eine separate kontogebundene Zeile. Die auf fünf Sekunden begrenzte Transaktion committet nur Sicherheitszähler und Audit-Einträge zu Sperrwechseln, bevor sie eine Verifizierung ablehnt. Sie committet niemals ausstehende oder bereits geflushte Schreibvorgänge der Anfrage. Die vorhandene Benutzersperre `NO KEY UPDATE` serialisiert den Faktorverbrauch; eine unabhängige NullPool-Verbindung verhindert Ressourcenmangel, wenn die Anfrage die letzte Verbindung des Anwendungspools hält. Ein Abbruch oder fehlgeschlagener Sicherheitsschreibvorgang lehnt die Verifizierung ab und schließt die eigene Verbindung.
 
 ### Die zwei Commits des Run-Pfads { #the-run-paths-two-commits }
 
@@ -437,6 +439,25 @@ bloßen Daten:
 | --------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------- |
 | `WORKSPACE_RESOURCE`        | dem geöffneten Workspace, den der Run auch als `ctx.workspace` erhält | `tool_output_limits` und einem Delegierten, der `sandbox` teilt |
 | `SUBAGENT_RUNTIME_RESOURCE` | dem aufgelösten Delegationsbaum                                       | der `subagents`-Capability                                      |
+
+Live-Projekt-Mounts verwenden eine zweite, bewusst schmale Servicegrenze. Der Runner
+injiziert einen Projektauswahl-Port; Capabilities lesen nicht direkt die Datenbank.
+Das Projektdateisystem-Gateway prüft Mitgliedschaft, Grants, Lease und Workspace-
+Generation bei jedem RPC in einer eigenen Transaktion neu. Ein Binding-Zugangstoken
+bezeichnet einen privaten Agenten-Workspace; unveränderliche Lease-Verzeichnisse
+bezeichnen autorisierten Projektzugriff eines Laufs. Leases laufen nach 90 Sekunden
+ab, werden alle 30 Sekunden erneuert und bei Laufende, Pause oder Auswahlwechsel
+widerrufen.
+
+Der vertrauenswürdige SDK-Broker prüft die Binding-Identität vor Sitzungsstart und
+Ausführung, hält den Exporter auf einer privaten Bridge und bindet nur ein benanntes
+NFS-Volume in den bestehenden Agentencontainer ein. Projektprovider bleiben für die
+Dateien maßgeblich. State liefert transaktionale Prüfung exklusiver Dateierstellung;
+nativer Speicher benötigt dauerhafte erweiterte Attribute und atomare Hardlinks.
+Nicht unterstützte Provider oder Scopes verweigern die Zulassung. Exporter-Epochen
+bleiben für gemountete Handles unveränderlich; ein Wechsel stoppt den behaltenen
+Agenten bis zur expliziten Wiederherstellung, ohne leeren Ersatz oder automatische
+Wiederholung unterbrochener Befehle.
 
 Delegation ist der schärfste Fall für diese Regel. Ein Delegierter ist eine Zeile;
 ebenso seine gepinnte Version, seine Collections, seine Skills und seine Secrets,
@@ -955,10 +976,13 @@ Upload (POST /files/upload)
 
 ### Wahl des Parsers { #parser-selection }
 
-Chat-Anhänge werden mit PyMuPDF gelesen und sind nicht konfigurierbar: Ein Anhang
-gehört zu keiner Collection, es gibt also keine gespeicherte Konfiguration, aus der
-sich eine Parser-Wahl lesen ließe. Die Wahl des Parsers gilt für
-Knowledge-Collections, wo sie eine Einstellung je Collection ist.
+Einen Chat-Anhang liest der Leser, den seine Organisation gewählt hat, es sei
+denn, die Spec des Agenten nennt einen anderen: die eingebauten Leser, eine
+Dokumentparser-Verbindung (Docling Serve, ein Vision-Modell oder ein
+Markdown-Server) oder keiner. Eine Verbindung liest in einem Hintergrundjob, und
+der Zug wartet darauf. Eine Wissens-Collection wählt ihren Parser in ihrer
+eigenen Ingestion-Konfiguration. Siehe
+[Wer einen Anhang liest](file-processing.md#who-reads-an-attachment).
 
 ### Ablage { #storage }
 
@@ -970,8 +994,8 @@ Datei kann auf seine Dateien zugreifen.
 ### Größenbeschränkungen { #size-limits }
 
 Es gibt zwei, weil es zwei Oberflächen gibt. `MAX_UPLOAD_SIZE_MB` (voreingestellt
-50 MB) ist die Obergrenze für Dokumente der Knowledge Base;
-`CHAT_MAX_UPLOAD_SIZE_MB` (voreingestellt 10 MB) ist das, was im Chat angehängt
+100 MiB) ist die Obergrenze für Dokumente der Knowledge Base;
+`CHAT_MAX_UPLOAD_SIZE_MB` (voreingestellt 100 MiB) ist das, was im Chat angehängt
 werden darf. Es sind getrennte Einstellungen statt einer, denn ein Dokument wird
 gechunkt und über Retrieval zurückgelesen, während ein Anhang an einen Agent ohne
 Workspace ganz in den Prompt eingefügt wird — dieselbe Größe schlägt bei jedem
@@ -1076,4 +1100,7 @@ durchgearbeitetes Beispiel.
 Telefonaktionen benötigen ebenfalls eine dauerhafte Grenze: `telephony.runtime.dial`, Eingangsannahme, Weiterleitung und Auflegen bestätigen ihre Absicht vor dem Provideraufruf. Unklare Annahme bleibt für signierte Callbacks und Bereinigung gespeichert, ohne automatische Neuwahl. Die Medienannahme bestätigt ihren einmaligen Anspruch vor der Modellsitzung.
 
 
-Auch die Kanalannahme bestätigt ihre Transaktion vor der Run-Vorbereitung: `ChannelMessageRouter._route_inner` speichert Identität, Sitzung und Unterhaltung nach Zugriffs- und Limitprüfungen. Der Plattform-MCP-Schlüssel entsteht in einer unabhängigen Transaktion und verweist auf die Unterhaltung; ein Flush allein macht sie dort nicht sichtbar. Schlägt der Commit fehl, beginnt die Vorbereitung nicht.
+Auch die Kanalannahme bestätigt ihre Transaktion vor der Run-Vorbereitung: `ChannelMessageRouter._route_inner` speichert Identität, Sitzung und Unterhaltung nach Zugriffs- und Limitprüfungen. Der Plattform-MCP-Schlüssel entsteht in einer unabhängigen Transaktion und verweist auf die Unterhaltung; ein Flush allein macht sie dort nicht sichtbar. Schlägt der Commit fehl, beginnt die Vorbereitung nicht. Die gespeicherten Anhänge der Nachricht werden vor dem Run erneut bestätigt, weil der Turn sie in eigenen Sitzungen liest, während ein Dokumentparser sie im Hintergrund liest.
+
+
+Persönliche Coding-Sitzungen überschreiten ebenfalls Grenzen externer Effekte: `PersonalCodingSessionFactory` bestätigt den privaten Workspace-Besitz vor Arbeiten mit Zugangsdaten, danach die Ausgangsquellen und den Zulassungsaudit vor der nativen Aufgabe. Vor Abbruch geschützte Abschlussbereinigung bestätigt Aufbewahrung oder eingereihte Container-Löschung auch bei Fehlern und Abbruch. Änderungen der Kontofreigabe und Eigentümerlöschung reihen die Bereinigung in derselben Transaktion ein, bevor Konto- und Workspace-Zeilen kaskadieren. Ein Rollback behält Sitzungsmetadaten und Bereinigungspflicht.

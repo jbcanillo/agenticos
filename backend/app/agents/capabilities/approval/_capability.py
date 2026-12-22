@@ -1,10 +1,11 @@
-"""Holding a side-effecting tool call until a human says yes.
+"""Holding a gated tool call until a human says yes.
 
 The gate wraps *tool execution* rather than living inside a tool, for the same
 reason the budget guard wraps model requests: enforcement that a tool has to
 remember to call is enforcement that a new tool will forget. Wrapping means a
-capability marked side-effecting is gated whether or not its author thought
-about approval.
+tool the spec gates is held whether or not its author thought about approval.
+Which tools those are is the spec's decision, read by `_policy`: a capability
+marked side-effecting is not gated for being so.
 
 Three rules the rest of the design follows from:
 
@@ -24,13 +25,15 @@ happen instead of the run dying with a stack trace.
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 
-from pydantic_ai import AgentRunResult, ApprovalRequired, RunContext
+from pydantic import ValidationError
+from pydantic_ai import AgentRunResult, ApprovalRequired, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, WrapToolExecuteHandler
+from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     LoadCapabilityReturnPart,
@@ -39,14 +42,16 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.tools import ToolDefinition
-from pydantic_core import to_jsonable_python
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from app.agents.approval import (
     ApprovalPending,
     ApprovalRejected,
     ApprovalRequest,
+    PlanSteps,
     refusal,
 )
+from app.agents.audience import acting_decider
 from app.agents.capabilities._registry import (
     FRAMEWORK_TOOL_NAMES,
     LOAD_CAPABILITY,
@@ -57,7 +62,14 @@ from app.agents.capabilities._registry import (
 from app.agents.code_checkpoint import CodeApprovalPause
 from app.agents.deps import AgentDeps
 from app.agents.durable_code import active_code
-from app.agents.mcp import ACCOUNT, ALWAYS_ASKS, NEEDS_APPROVAL
+from app.agents.mcp import (
+    ACCOUNT,
+    ALWAYS_ASKS,
+    CONDITIONAL_EXECUTION,
+    NEEDS_APPROVAL,
+    PLATFORM_TOOL,
+)
+from app.agents.platform_describers import platform_describer
 from app.agents.routine_actions import RoutineToolDecision, RoutineToolPolicy
 from app.core.exceptions import AuthorizationError
 
@@ -114,6 +126,9 @@ class ApprovalGate(AbstractCapability[AgentDeps]):
     # Effective tool name to the stable id its capability declares it under, from
     # `approval_tool_ids`, so the request names the tool the way a surface words it.
     tool_ids: Mapping[str, str] = field(default_factory=dict)
+    # Asked per call whether a tool the spec left ungated needs a person now, for a
+    # voice call that re-reads the published version it answers for while it lasts.
+    escalated: Callable[[ToolCallPart, ToolDefinition], Awaitable[bool]] | None = None
 
     async def wrap_run(
         self, ctx: RunContext[AgentDeps], *, handler: WrapRunHandler
@@ -181,12 +196,19 @@ class ApprovalGate(AbstractCapability[AgentDeps]):
         that must not run on consent given in advance.
         """
         if tool_def.capability_id is None:
-            # Only `ApprovalMarked` writes this key, and only for this
-            # deployment's own server: a server cannot claim it.
-            return (tool_def.metadata or {}).get(ALWAYS_ASKS) is True
-        if tool_def.name in self.always_asking_tool_names:
-            return True
-        check = self.always_asking_checks.get(tool_def.name)
+            from app.agents.platform_approval import always_asks
+
+            metadata = tool_def.metadata or {}
+            if metadata.get(ALWAYS_ASKS) is True:
+                return True
+            condition = metadata.get(CONDITIONAL_EXECUTION)
+            if metadata.get(PLATFORM_TOOL) is not True or not isinstance(condition, str):
+                return False
+            check = partial(always_asks, condition)
+        else:
+            if tool_def.name in self.always_asking_tool_names:
+                return True
+            check = self.always_asking_checks.get(tool_def.name)
         if check is None:
             return False
         try:
@@ -224,6 +246,46 @@ class ApprovalGate(AbstractCapability[AgentDeps]):
             )
         )
 
+    async def _unasked(
+        self,
+        ctx: RunContext[AgentDeps],
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Run a call nobody is asked about; a platform call an approved plan lists
+        next still takes its place in the plan, and settles it (#3959 review)."""
+        channel = ctx.deps.request_approval
+        if (
+            not isinstance(channel, PlanSteps)
+            or tool_def.capability_id is not None
+            or (tool_def.metadata or {}).get(PLATFORM_TOOL) is not True
+        ):
+            return await handler(args)
+        try:
+            asked = to_jsonable_python(args)
+        except PydanticSerializationError, UnicodeDecodeError:
+            return await handler(args)
+        settle = await channel.ran_unasked(
+            ApprovalRequest(
+                capability_id=None,
+                tool_name=tool_def.name,
+                tool_call_id=call.tool_call_id,
+                tool_args=asked,
+                platform_call=True,
+            )
+        )
+        if settle is None:
+            return await handler(args)
+        try:
+            result = await handler(args)
+        except BaseException:
+            settle(None)
+            raise
+        settle(result)
+        return result
+
     async def wrap_tool_execute(
         self,
         ctx: RunContext[AgentDeps],
@@ -236,13 +298,14 @@ class ApprovalGate(AbstractCapability[AgentDeps]):
         """Ask before executing, and execute only what was asked about."""
         capability_id = tool_def.capability_id
         always_asks = await self._always_asks(ctx, tool_def, args)
+        continuation = active_code.get() == call.tool_call_id and (
+            ctx.deps.code_continuations.requires_approval(call.tool_call_id)
+        )
         gated = (
             always_asks
             or self.gates(tool_def)
-            or (
-                active_code.get() == call.tool_call_id
-                and ctx.deps.code_continuations.requires_approval(call.tool_call_id)
-            )
+            or continuation
+            or (self.escalated is not None and await self.escalated(call, tool_def))
         )
         try:
             routine = (
@@ -259,8 +322,7 @@ class ApprovalGate(AbstractCapability[AgentDeps]):
         # A routine exception never weakens an explicit spec/connection gate.
         consented_by = routine.consented_by if not gated else None
         if not gated and not routine.required and consented_by is None:
-            return await handler(args)
-
+            return await self._unasked(ctx, call, tool_def, args, handler)
         ask = ctx.deps.request_approval
         if ask is None:
             logger.warning(
@@ -275,12 +337,31 @@ class ApprovalGate(AbstractCapability[AgentDeps]):
         # As JSON, which is how the queue stores them and a person reads them: a tool
         # taking a `UUID` - every table write - otherwise failed to be
         # asked about at all.
-        asked = to_jsonable_python(args)
+        try:
+            asked = to_jsonable_python(args)
+        except (PydanticSerializationError, UnicodeDecodeError) as error:
+            logger.warning(
+                "Tool %s in run %s has arguments that cannot be frozen for approval (%s)",
+                tool_def.name,
+                ctx.deps.run_id,
+                type(error).__name__,
+            )
+            if active_code.get() == call.tool_call_id:
+                raise RuntimeError(
+                    "The tool call's arguments cannot be shown to a person for approval"
+                ) from error
+            return refusal(tool_def.name, "its arguments cannot be shown to a person for approval")
         # Only a capability's own tool is named or described, so an MCP tool sharing
         # a name with one under `ASK_ALL` is never handed a describer written for
-        # another tool.
+        # another tool. The platform's own tools are described only when the platform
+        # binding marked them so - a connection may be named after the platform too.
         owned = capability_id is not None
-        describer = self.describers.get(tool_def.name) if owned else None
+        if owned:
+            describer = self.describers.get(tool_def.name)
+        elif (tool_def.metadata or {}).get(PLATFORM_TOOL) is True:
+            describer = platform_describer(tool_def.name)
+        else:
+            describer = None
         decision = await ask(
             ApprovalRequest(
                 capability_id=capability_id,
@@ -293,6 +374,7 @@ class ApprovalGate(AbstractCapability[AgentDeps]):
                 # tool can be given an account by metadata.
                 account=(tool_def.metadata or {}).get(ACCOUNT) if capability_id is None else None,
                 capability_tool_id=self.tool_ids.get(tool_def.name) if owned else None,
+                platform_call=not owned and (tool_def.metadata or {}).get(PLATFORM_TOOL) is True,
                 # Handed over unawaited: the channel runs it only for a call it is
                 # about to record, never for one a resumed run already decided.
                 describe=(
@@ -302,6 +384,8 @@ class ApprovalGate(AbstractCapability[AgentDeps]):
                 ),
             )
         )
+        if isinstance(decision, ApprovalPending) or decision.on_card:
+            _named_on_a_card(ctx.deps, call.tool_call_id)
         if isinstance(decision, ApprovalPending):
             # Ends the run with the parked call recorded against it, rather than
             # holding a coroutine open for however long a person takes.
@@ -310,9 +394,60 @@ class ApprovalGate(AbstractCapability[AgentDeps]):
             raise ApprovalRequired()
         if isinstance(decision, ApprovalRejected):
             if active_code.get() == call.tool_call_id:
-                raise RuntimeError("The tool call was not approved")
+                reason = "The tool call was not approved"
+                raise RuntimeError(f"{reason}: {decision.note}" if decision.note else reason)
             return refusal(tool_def.name, decision.note or "a reviewer rejected it")
         # The arguments approved are what runs. When they are this call's own, run
         # them as the tool validated them, so an id is a `UUID` again and not its text.
+        # Any others are JSON from the row, so they are validated as a model call would
+        # be before they run: raw JSON never reaches a tool.
         approved = decision.tool_args
-        return await handler(args if approved == asked else approved)
+        if approved != asked:
+            stale = "the approved arguments are no longer valid; call it again"
+            manager = ctx.tool_manager
+            validated = None
+            if manager is not None:
+                try:
+                    validated = await manager.validate_tool_call(
+                        replace(call, args=approved),
+                        approved=ctx.tool_call_approved,
+                        metadata=ctx.tool_call_metadata,
+                        wrap_validation_errors=False,
+                    )
+                except ValidationError, ModelRetry, ToolFailed:
+                    validated = None
+            if (
+                validated is None
+                or validated.deferral is not None
+                or validated.validated_args is None
+            ):
+                if decision.on_result is not None:
+                    decision.on_result(None)
+                if active_code.get() == call.tool_call_id:
+                    raise RuntimeError("The approved arguments are no longer valid")
+                return refusal(tool_def.name, stale)
+            args = validated.validated_args
+        # Only an agent run acts as the person who approved, and only for this call.
+        decider = decision.decided_by if ctx.deps.acts_as_agent else None
+        with acting_decider(call.tool_call_id, decider):
+            if decision.on_result is None:
+                return await handler(args)
+            try:
+                result = await handler(args)
+            except BaseException:
+                decision.on_result(None)
+                raise
+            decision.on_result(result)
+            return result
+
+
+def _named_on_a_card(deps: AgentDeps, tool_call_id: str) -> None:
+    """Show a private call redacted once its approval card names it to the person asked.
+
+    Only a call that parks, or that a person decided on its card, was named: one a
+    remembered approval, an approved plan or a check that did not ask let through
+    stays private.
+    """
+    identity = deps.tool_identities.get(tool_call_id)
+    if identity is not None and identity.ui_visibility == "private":
+        deps.tool_identities[tool_call_id] = replace(identity, ui_visibility="redacted")

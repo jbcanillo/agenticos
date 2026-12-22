@@ -1,5 +1,5 @@
 ---
-source_sha: "6aec4865a6f4"
+source_sha: "802cad62b263"
 ---
 
 # Configurar un trigger de evento { #setting-up-an-event-trigger }
@@ -9,8 +9,8 @@ Un **trigger de evento** dispara un agent cuando pasa algo en otro sitio.
 Hay dos maneras de que eso nos llegue, y cuál usa una fuente es asunto de la
 fuente y no tuyo:
 
-- **Por envío (push).** Un provider hace POST de una carga firmada: **GitHub**,
-  **HubSpot**, **Zendesk**, o cualquier cosa que pueda enviar JSON firmado (la
+- **Por envío (push).** Un provider hace POST de una carga autenticada: **GitHub**,
+  **HubSpot**, **Zendesk**, **Linear** o cualquier cosa que pueda enviar JSON autenticado (la
   fuente **API**).
 - **Por sondeo (polling).** La plataforma lee una cuenta conectada con una
   cadencia: los buzones (**Gmail**, **Outlook**), los archivos (**Google Drive**,
@@ -50,6 +50,22 @@ el run se mueve con ella. Una programación guardada antes de que las
 programaciones tuvieran zona se lee en UTC, como siempre, hasta que alguien le
 elija una. Una programación por intervalo no tiene hora del día ni zona.
 
+## Expresiones cron directas { #raw-cron-expressions }
+
+Las programaciones nuevas y editadas explícitamente usan cinco campos según
+croniter 7. Un paso que empieza en el máximo del campo selecciona solo ese valor:
+`59/15 * * * *` significa el minuto 59; `*/15 * * * *`, cada 15 minutos.
+Use la segunda forma para repetir el paso.
+
+La migración `0376_croniter7_schedules.py` reescribe los pasos existentes desde el
+máximo para mantener su frecuencia anterior. Incluye rutinas, exposiciones y
+grafos guardados de workflows y suites de evaluación. Conserva las zonas horarias
+y las próximas ejecuciones pendientes. Detenga antes la API y los workers antiguos.
+Una programación ejecutable que no puede conservarse rechaza la transacción e
+identifica su fila; corríjala antes de reintentar. Los borradores incompletos siguen
+editables. El downgrade guarda los nuevos pasos de máximo como valores únicos.
+Se omiten las horas inexistentes durante los cambios de horario.
+
 ## Una programación cuyo último run sigue en marcha { #a-schedule-whose-last-run-is-still-going }
 
 Una programación puede vencer mientras el run que disparó la vez anterior sigue
@@ -75,6 +91,11 @@ además la respuesta, para la persona que lo creó (#2575): `primary`, el valor 
 conversación con el agente, así que todo lo que le dice está en un solo lugar; `conversation` es uno de
 sus otros chats (`delivery_conversation_id`), para una rutina creada en ese chat; `run_log` no la publica
 en ningún otro sitio.
+
+Cuando una rutina creada en un chat privado de una aplicación de chat abre un chat nuevo
+para cada ejecución (`chat_mode=per_run`), el bot también publica cada respuesta en ese chat (véase
+[Respuestas de rutinas en un chat privado](channels.md#routine-answers-in-a-private-chat)); el estado es
+`pending` hasta que se envía.
 
 Solo se entrega una ejecución completada con respuesta, y una entrega que no puede
 llegar - el chat se borró - deja la ejecución en el registro en lugar de hacerla fallar. Un chat que no es
@@ -119,9 +140,64 @@ defecto bajo **Needs attention**. Lee esa misma lista de toda la organización,
 así que quien puede ver los agents ve sus rutinas; el resultado y el coste de
 cada fila necesitan `runs:view` y sin ese permiso sencillamente no aparecen.
 
+## Fuentes de eventos reutilizables { #reusable-event-sources }
+
+Abre **Event sources** en **Build & manage** en la barra lateral. Los selectores de fuentes de rutinas y workflows también enlazan a la página de administración en `/event-sources`.
+
+Añade el widget **Fuentes de eventos** a tu panel para ver cuántas de las fuentes a las que tienes acceso están activas o pausadas.
+
+Abre **Fuentes de eventos** o elige **Seleccionar existente / Crear nueva** en el editor de webhooks de una rutina o un workflow. Cada fuente tiene sus propias credenciales, configuración del proveedor y una única URL de entrega: `{PUBLIC_BASE_URL}{API_V1_STR}/webhooks/{source_id}`, donde `source_id` es el UUID de la fuente. Copia esta URL de la consola. No depende del proveedor ni de qué workflows estén suscritos.
+
+El valor predeterminado de `API_V1_STR` es `/api/v1`. Si se configura `/custom/v2`, la fuente recibe eventos en `/custom/v2/webhooks/{source_id}`. La barra final de `PUBLIC_BASE_URL` se elimina antes de añadir el prefijo.
+
+Los remitentes envían solicitudes POST a la fuente, no a workflows individuales ni a disparadores directos de rutinas. Varias rutinas y entradas publicadas de workflows pueden suscribirse a la fuente, cada una con sus filtros, identidad de ejecución, permisos, consentimientos y presupuestos.
+
+Usa la API de administración autenticada en `{API_V1_STR}/event-sources` para configurar fuentes, no para enviar entregas.
+
+!!! warning "Actualiza las URL de los remitentes existentes"
+
+    La URL anterior, `{API_V1_STR}/webhooks/sources/{source_id}`, se elimina sin alias ni redirección. Al cambiar de versión, actualiza los remitentes a `{API_V1_STR}/webhooks/{source_id}` y ajusta a la vez las reglas de ingress basadas en rutas. Los ID de fuentes y las suscripciones existentes no cambian. Envía un evento firmado nuevo a través del ingress público y comprueba `202 Accepted` (`200 OK` para Linear) y el inicio de un workflow suscrito.
+
+Las fuentes son **Privadas** de forma predeterminada. **Organización** comparte la fuente según los permisos de la organización. El permiso de lectura permite ver su configuración. El de uso permite escuchar los datos entrantes antes de que los suscriptores apliquen sus filtros, incluso sin una rutina o un workflow. Solo quien inició la escucha puede leer la muestra y debe conservar el permiso de uso. Para vincular la fuente también se necesitan permisos de edición y ejecución sobre el destino. Los workers vuelven a comprobar los permisos antes de ejecutar el trabajo en cola.
+
+Elige GitHub, Linear, HubSpot o Zendesk para la verificación del proveedor, o **Webhook personalizado** para uno de estos métodos. El registro sigue siendo manual: copia la URL de la fuente en la configuración del proveedor.
+
+| Autenticación personalizada | Configuración |
+| --- | --- |
+| HMAC personalizado | SHA-256, nombre de cabecera, prefijo de firma opcional y codificación hex, base64 o base64url; también está disponible el formato anterior con marca de tiempo |
+| Basic Auth | Nombre de usuario y contraseña |
+| Clave API | Nombre de cabecera, clave secreta y prefijo opcional |
+| Standard Webhooks | Firmas simétricas `v1` sobre ID, marca de tiempo y cuerpo; listas de firmas, tolerancia de cinco minutos y claves de 24–64 bytes codificadas en Base64 |
+
+En el formulario de la fuente, selecciona una clave de Vault visible para la organización o créala allí mismo. La fuente guarda `credentials.vault_secret_id`, no una copia del valor. La autenticación HMAC, por clave API y de proveedor usa `api_key`; Basic Auth entrante usa `webhook_credentials` con nombre de usuario y contraseña. No combines `vault_secret_id` con campos `secret`, `username` o `password` enviados directamente. Vincular la clave exige `secrets:view`; se rechazan secretos personales, de otra organización o de tipo incompatible.
+
+Cada webhook entrante consulta de nuevo el valor actual de Vault. Rota la clave en Vault sin volver a guardar todas las fuentes que la referencian. Una clave eliminada o sin visibilidad para la organización impide la autenticación; la fuente no recurre a una copia anterior. Las credenciales existentes enviadas directamente por API y las generadas automáticamente para fuentes siguen siendo compatibles.
+
+Envía un POST con un objeto JSON; se mantiene la adaptación existente de lotes de HubSpot. La fuente verifica las firmas sobre el cuerpo original de la solicitud antes de analizar el JSON. Las credenciales solo se escriben y se guardan en el almacén seguro de la organización. Guárdalas en Vault o en la fuente, nunca en una definición de workflow ni en una muestra. Los ID de entrega del proveedor o una cabecera de ID configurada reconocen reintentos. Las credenciales Basic Auth y las claves API no son ID de eventos. Sin ID de evento, los reintentos pueden iniciar ejecuciones adicionales.
+
+La entrega autenticada y sus tareas de envío se guardan juntas antes de confirmar la recepción. Los fallos de los suscriptores son independientes. El worker reintenta la entrega si un suscriptor alcanza un límite temporal de frecuencia o de capacidad. Un evento en cola solo puede usar la aprobación de la fuente de la rutina vigente en el momento de la recepción. Al cambiar de fuente, la rutina queda en pausa. Su propietario debe revisar la nueva fuente antes de reanudarla.
+
+Una URL compartida confirma la recepción duradera de forma asíncrona con `202 Accepted` (`200 OK` para Linear) y no devuelve una respuesta personalizada del workflow. Un workflow con fuente compartida no puede alcanzar **Responder al webhook**. Los endpoints dedicados de workflows conservan las respuestas síncronas.
+
+**Pausar fuente** impide iniciar suscriptores para nuevas entregas. Una fuente pausada sigue verificando y almacenando cada entrega, y una escucha abierta aún puede capturarla. Pausar una rutina o workflow afecta solo a ese destino. Las cargas de las entregas terminadas siguen la política de retención de tareas en segundo plano.
+
+Elige **Subscribers** en una fuente para ver qué rutinas y workflows la usan. Selecciona un suscriptor con nombre para abrir directamente su rutina o workflow. Los suscriptores que no tienes permiso para ver aparecen como privados, sin nombre ni enlace. Desvincula todos los suscriptores antes de eliminar la fuente.
+
+En la fila de una fuente, elige **Recent deliveries** para ver hasta 20 entregas aceptadas, de más reciente a más antigua. Cada entrada muestra la hora de recepción, un ID interno y cuántos envíos a suscriptores están pendientes, se transfirieron, se omitieron o fallaron. **Handed off** indica que un suscriptor aceptó el evento, no que su run haya terminado correctamente. No se registran las peticiones rechazadas ni se genera otro recibo para las peticiones duplicadas.
+
+Si tienes permiso de uso de la fuente, elige **Inspect** junto a un recibo. **Request** muestra el método `POST` y la cabecera `X-GitHub-Event` de las entregas de GitHub mientras se conserve. El cuerpo es el JSON normalizado, no los bytes originales de la petición. No se muestran las cabeceras de autenticación ni los identificadores de deduplicación enviados por el remitente. Después de la limpieza, el recibo se conserva, pero ya no puedes leer el cuerpo ni la cabecera del evento.
+
+**Response** muestra la confirmación del endpoint: `202 Accepted` (`200 OK` para Linear), con `content-length: 0` y el cuerpo vacío. No muestra las cabeceras del proxy ni el resultado de la rutina o del workflow. **Dispatch outcomes** muestra el estado de cada envío y, si se registraron, su código de error y hora de finalización, sin identificar al suscriptor. Esta vista no permite reenviar un evento.
+
+### Escuchar en la URL activa { #listen-on-the-live-url }
+
+Desde la fuente o el editor de webhooks, elige **Escuchar evento** y envía un evento autenticado a la URL activa mostrada en un plazo de dos minutos. La escucha recibe el siguiente evento sin interrumpir el envío: **los suscriptores activos siguen ejecutándose**. La captura no inicia otra ejecución. La muestra se conserva durante diez minutos y respeta el límite existente de 64 KB para datos fijados. Un fallo, exceso de tamaño o vencimiento no cambia el procesamiento en vivo.
+
+En el editor de workflows también puedes pegar JSON de ejemplo. Las muestras no son necesarias para guardar una rutina ni publicar un workflow. Una muestra de workflow mantiene `{body, delivery_id}`, los datos fijados, las vinculaciones y las pruebas de pasos. Si hay varios disparadores, selecciona la entrada Webhook adecuada; no se añade ninguna transformación de la carga. Consulta [Workflows](workflows.md#reusable-webhook-sources).
+
 ## El mecanismo, una vez { #the-mechanism-once }
 
-Un trigger de evento usa dos cosas: una **URL de webhook** y un **secreto
+Un trigger de evento dedicado usa dos cosas: una **URL de webhook** y un **secreto
 de firma**. Un provider hace POST de su carga a la URL y firma la petición; la
 plataforma recalcula la firma y dispara el agent solo si las dos coinciden.
 
@@ -213,11 +289,37 @@ reintentarlo tras el minuto, siempre que la firma siga siendo reciente. Solo cue
 correcta, así que nadie sin el secreto puede agotarlo - y es lo que impide que un
 secreto filtrado o un relé en bucle gaste el budget en una tarde.
 
-**Lo que llegó son datos, nunca instrucciones.** El mensaje del run es tu prompt,
-y después el evento dentro de un bloque `<event_content>` que le dice al modelo
-que lo lea como datos. Una issue, un correo o un nombre de archivo lo escribe
-quien lo envió, y una frase dentro que suene a orden sigue siendo parte del
-evento.
+**Los valores del evento se tratan como datos.** Por defecto, el mensaje
+del run contiene tu prompt seguido del evento dentro de un bloque
+`<event_content>`. Una issue, un correo o un nombre de archivo los escribe
+quien los envía. Una frase que suena a orden sigue siendo parte del evento.
+
+Al crear o editar una rutina por eventos, abre **Event fields** debajo de
+**Message**. Usa **Or paste example JSON** o elige **Listen for event** si la
+rutina usa un origen de webhook reutilizable. Si el conector consulta los
+eventos, usa una muestra de los datos que entrega a la rutina. Coloca el cursor
+en el mensaje o selecciona el texto que quieras reemplazar. Elige un campo.
+El editor inserta una referencia como `{{ issue.title }}` y activa
+**Use inline event fields**.
+
+Activa **Use inline event fields** para escribir referencias. Usa un índice
+para acceder a un elemento de una lista, como en `{{ items[0].name }}`, y
+comillas para las claves literales, como en `{{ issue["short title"] }}`.
+Un mensaje admite hasta 20 referencias. Puedes repetir el mismo campo.
+Desactiva **Use inline event fields** para conservar las llaves dobles tal
+como están escritas.
+
+**Preview with sample** compone el prompt solo con los datos de la muestra.
+Cuando llega un evento, las
+referencias se completan con texto, números, valores booleanos o nulos,
+marcados como datos del evento. Los campos ausentes, los objetos, las listas
+y los valores que superan el límite de tamaño aparecen como no disponibles.
+La rutina guarda el mensaje y la opción elegida. Al cambiar de origen,
+añade una muestra del nuevo origen para comprobar las referencias.
+**Run now** usa el mensaje tal como está escrito.
+
+La API de triggers activa las referencias con `event_prompt_template: true`.
+Con esta opción desactivada, la rutina usa el mensaje tal como está escrito.
 
 ## Rotar el secreto y editar el filtro { #rotating-the-secret-and-editing-the-filter }
 
@@ -253,6 +355,8 @@ La fuente y el secreto no se editan así. Reapuntar un trigger de evento a otra
 fuente es un trigger nuevo: borra este, crea aquel.
 
 ## Gmail (~1 minuto, y sin ningún secreto) { #gmail-1-minute-and-no-secret-anywhere }
+
+Ajusta `event_config.body_limit` entre 1 y 20 000 caracteres. El mensaje que activa la rutina aporta 2000 caracteres de forma predeterminada. Más texto consume más presupuesto. Los campos insertados conservan sus propios límites. Como el remitente es externo, las ejecuciones por eventos no pueden usar cuentas personales, aunque se ejecuten como el creador.
 
 Gmail se sondea, así que el montaje es una pantalla de consentimiento y nada más.
 
@@ -318,8 +422,12 @@ que el montaje vuelve a ser una pantalla de consentimiento.
 1. **Registra una aplicación** en el centro de administración de Microsoft Entra:
    un URI de redirección web `{FRONTEND_URL}/api/me/mcp-connections/oauth/callback`,
    un secreto de cliente y los permisos delegados de Microsoft Graph `Mail.Read`,
-   `Mail.Read.Shared` y `offline_access`. Ninguno necesita el consentimiento de un
-   administrador.
+   `Mail.Read.Shared`, `Mail.ReadWrite`, `Mail.ReadWrite.Shared` y
+   `offline_access`. Ninguno necesita el consentimiento de un administrador. Los
+   dos permisos `ReadWrite` son para el paso de workflow [Marcar un
+   mensaje](reference/workflow-nodes.md#outlook-message-mark). Una conexión hecha
+   antes de que se pidieran sigue leyendo, y se vuelve a conectar para permitir la
+   escritura.
 2. **Guárdala en Vault** como secreto **Microsoft OAuth app**
    (`microsoft_oauth_app`): el id o dominio del inquilino, el client id y el valor
    del secreto. Usa `organizations` como inquilino solo para una aplicación
@@ -579,6 +687,30 @@ porque no existe; uno bajo **GitHub** tiene exactamente uno, añadido por la
 plataforma al crearlo.
 
 ### Configurar la App (una vez por organización) { #setting-up-the-app-once-per-organization }
+
+**Asistente de manifiesto (recomendado).** Desde `backend/`, ejecuta:
+
+```bash
+uv run agenticos cmd github-app-setup --base-url https://agents.example.com \
+  --org ORGANIZATION_UUID --name "AgenticOS triggers" --github-org YOUR_GITHUB_ORG
+```
+
+El comando pide un token temporal de AgenticOS con `secrets:view` y `secrets:edit` (entrada oculta
+o `--access-token-file`) y crea un formulario temporal de registro. Ábrelo en el
+navegador y aprueba la aplicación privada en GitHub. El callback vinculado al
+estado solo escucha en localhost; el PEM y el secreto del webhook van directamente
+al Vault de la organización seleccionada, nunca a un archivo. Limita los eventos
+con opciones `--event` repetidas; todos los permisos son de lectura. Instala la
+aplicación en los repositorios elegidos y conecta su ID de instalación como en
+los pasos 4–5. No se registra ninguna aplicación sin tu aprobación en GitHub.
+
+Ejecuta el asistente en el equipo del navegador. Para SSH usa `--callback-port 8765`,
+reenvía el puerto al localhost del servidor y copia el HTML temporal a tu equipo.
+El plazo predeterminado es de 15 minutos. Si no se confirma el registro o el guardado,
+revisa GitHub App y Vault antes de repetir; una escritura con resultado desconocido
+no se reintenta automáticamente.
+
+**Alternativa manual:**
 
 1. **Registra la App** en [github.com/settings/apps](https://github.com/settings/apps)
    (o el equivalente de tu organización).
@@ -857,3 +989,6 @@ cualquier relé alojado - no pueden ver tu máquina. Dos maneras de salvarlo:
   remitente.
 - La hora de una programación se lee en su zona horaria, la tuya por defecto.
 - En un portátil, echa mano de **Run now** antes que de un túnel.
+
+
+Las conexiones incorporadas de Google, Microsoft, Slack e IMAP también funcionan aquí. [Integraciones incorporadas](integrations.md) explica configuración, selección de cuenta, capabilities, operaciones workflow, sincronización de conocimiento y cursores persistentes.

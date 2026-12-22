@@ -7,22 +7,25 @@ from app.api.routes.v1 import (
     api_keys,
     assistant,
     browse_live,
+    conversation_environments,
     change_events,
     device_hub,
+    event_sources,
     diagnostics,
     admin_updates,
     health,
     mcp_oauth,
     public_openapi,
 )
-from app.api.routes.v1 import admin_users, auth, users
+from app.api.routes.v1 import admin_users, auth, mfa, users
 from app.api.routes.v1 import admin_ratings
+from app.api.routes.v1 import content_reports
 from app.api.routes.v1 import oauth
 from app.api.routes.v1 import push
 from app.api.routes.v1 import sessions
 from app.api.routes.v1 import conversations
 from app.api.routes.v1 import admin_conversations
-from app.api.routes.v1 import me_channel_link
+from app.api.routes.v1 import me_agenda, me_channel_link
 from app.api.routes.v1 import me_connected_accounts
 from app.api.routes.v1 import me_mcp_connections
 from app.api.routes.v1 import org_connected_accounts
@@ -30,12 +33,13 @@ from app.api.routes.v1 import me_onboarding
 from app.api.routes.v1 import me_suggestions
 from app.api.routes.v1 import me_watches
 from app.api.routes.v1 import org_mcp_connections
-from app.api.routes.v1 import local_services
+from app.api.routes.v1 import service_connections
 from app.api.routes.v1 import ml as ml_services
 from app.api.routes.v1 import sandbox_connections
 from app.api.routes.v1 import agent
 from app.api.routes.v1 import rag
 from app.api.routes.v1 import files
+from app.api.routes.v1 import app_tasks
 from app.api.routes.v1 import generated_media
 from app.api.routes.v1 import channels
 from app.api.routes.v1 import audit
@@ -45,13 +49,14 @@ from app.api.routes.v1 import agent_environments, agent_exposures, agent_trigger
 from app.api.routes.v1 import trigger_webhooks
 from app.api.routes.v1 import agents as agent_registry
 from app.api.routes.v1 import model_providers
+from app.api.routes.v1 import project_filesystem
 from app.api.routes.v1 import secrets
 from app.api.routes.v1 import runs as agent_runs
 from app.api.routes.v1 import stats
 from app.api.routes.v1 import context_changes, skill_changes, skill_checks
 from app.api.routes.v1 import workspaces as agent_workspaces
 from app.api.routes.v1 import skills as agent_skills
-from app.api.routes.v1 import artifacts
+from app.api.routes.v1 import artifact_documents, artifact_slides, artifact_workspace, artifacts
 from app.api.routes.v1 import visuals
 from app.api.routes.v1 import context as context_files
 from app.api.routes.v1 import datasets
@@ -75,11 +80,14 @@ from app.api.routes.v1 import memory as memory_files
 from app.api.routes.v1 import outcomes, primary_conversations, system_agents
 from app.api.routes.v1 import browser_sign_ins
 from app.api.routes.v1 import coding_accounts
+from app.api.routes.v1 import subscription_accounts
 from app.api.routes.v1 import permissions
 from app.api.routes.v1 import email_webhook, imessage_webhook, sms_webhook, telegram_webhook, phone
 from app.api.routes.v1 import slack_webhook
-from app.api.routes.v1 import a2a, external_agents, mattermost_webhook, projects
+from app.api.routes.v1 import a2a, external_agents, mattermost_webhook, portability, projects
+from app.api.routes.v1 import google_chat_webhook
 from app.api.routes.v1 import teams_webhook
+from app.api.routes.v1 import whatsapp_webhook
 from app.api.routes.v1 import embed as embed_widget
 from app.api.routes.v1 import embed_generated_media
 from app.api.routes.v1 import members, organizations
@@ -104,6 +112,11 @@ from app.api.routes.v1 import admin_background_jobs
 from app.api.routes.v1 import run_requests
 
 v1_router = APIRouter()
+v1_router.include_router(event_sources.router, prefix="/event-sources", tags=["event-sources"])
+v1_router.include_router(
+    sharing.event_source_sharing_router, prefix="/event-sources", tags=["event-sources"]
+)
+v1_router.include_router(event_sources.public_router, prefix="/webhooks", tags=["event-sources"])
 v1_router.include_router(admin_updates.router, prefix="/admin/updates", tags=["admin:updates"])
 v1_router.include_router(diagnostics.router, tags=["diagnostics"])
 
@@ -111,6 +124,7 @@ v1_router.include_router(health.router, tags=["health"])
 v1_router.include_router(public_openapi.router)
 
 v1_router.include_router(auth.router, prefix="/auth", tags=["auth"])
+v1_router.include_router(mfa.router, prefix="/auth/mfa", tags=["auth"])
 v1_router.include_router(directory_auth.router, prefix="/auth", tags=["auth"])
 v1_router.include_router(users.router, prefix="/users", tags=["users"])
 v1_router.include_router(permissions.router, tags=["permissions"])
@@ -199,7 +213,11 @@ v1_router.include_router(virtual_table_triggers.router, prefix="/tables", tags=[
 # Apps were called artifacts until #2071. The old paths stay as deprecated
 # aliases for the v1 policy's 90 days (docs/api.md), so a script written against
 # them keeps working while it is moved.
+v1_router.include_router(artifact_documents.router, prefix="/apps", tags=["apps"])
+v1_router.include_router(artifact_slides.router, prefix="/apps", tags=["apps"])
+v1_router.include_router(artifact_workspace.router, prefix="/apps", tags=["apps"])
 v1_router.include_router(artifacts.router, prefix="/apps", tags=["apps"])
+v1_router.include_router(app_tasks.router, tags=["apps:tasks"])
 v1_router.include_router(artifacts.public_router, prefix="/public/apps", tags=["apps:public"])
 v1_router.include_router(artifacts.router, prefix="/artifacts", tags=["apps"], deprecated=True)
 v1_router.include_router(visuals.router, prefix="/visuals", tags=["visuals"])
@@ -264,7 +282,9 @@ v1_router.include_router(
 v1_router.include_router(
     sandbox_connections.router, prefix="/sandbox-connections", tags=["sandbox-connections"]
 )
-v1_router.include_router(local_services.router, prefix="/local-services", tags=["local-services"])
+v1_router.include_router(
+    service_connections.router, prefix="/service-connections", tags=["service-connections"]
+)
 v1_router.include_router(
     agent_workspaces.router, prefix="/sandbox-workspaces", tags=["sandbox-workspaces"]
 )
@@ -279,6 +299,7 @@ v1_router.include_router(
 )
 v1_router.include_router(me_suggestions.router, prefix="/me/suggestions", tags=["me:suggestions"])
 v1_router.include_router(me_watches.router, prefix="/me/watches", tags=["me:watches"])
+v1_router.include_router(me_agenda.router, prefix="/me/agenda", tags=["me:agenda"])
 
 v1_router.include_router(
     me_channel_link.router, prefix="/me/channel-link", tags=["me:channel-link"]
@@ -289,6 +310,7 @@ v1_router.include_router(workflow_run_socket.router, tags=["workflow-runs"])
 v1_router.include_router(change_events.router, tags=["change-events"])
 v1_router.include_router(device_hub.router, tags=["devices"])
 v1_router.include_router(browse_live.router, tags=["browse-live"])
+v1_router.include_router(conversation_environments.router, tags=["conversation-environments"])
 
 v1_router.include_router(rag.router, prefix="/rag", tags=["rag"])
 
@@ -303,6 +325,9 @@ v1_router.include_router(
 v1_router.include_router(admin_users.router, prefix="/admin/users", tags=["admin:users"])
 
 v1_router.include_router(channels.router, prefix="/channels", tags=["channels"])
+v1_router.include_router(
+    content_reports.router, prefix="/content-reports", tags=["content-reports"]
+)
 
 v1_router.include_router(telegram_webhook.router, prefix="/telegram", tags=["telegram"])
 v1_router.include_router(sms_webhook.router, prefix="/sms", tags=["sms"])
@@ -318,11 +343,17 @@ v1_router.include_router(a2a.router, prefix="/a2a", tags=["a2a"])
 v1_router.include_router(
     external_agents.router, prefix="/external-agents", tags=["external-agents"]
 )
+v1_router.include_router(portability.router)
 v1_router.include_router(projects.router, prefix="/projects", tags=["projects"])
+v1_router.include_router(
+    project_filesystem.router, prefix="/project-filesystem", tags=["project-filesystem"]
+)
 v1_router.include_router(
     sharing.project_sharing_router, prefix="/projects", tags=["projects:sharing"]
 )
 v1_router.include_router(teams_webhook.router, prefix="/teams", tags=["teams"])
+v1_router.include_router(whatsapp_webhook.router, prefix="/whatsapp", tags=["whatsapp"])
+v1_router.include_router(google_chat_webhook.router, prefix="/google-chat", tags=["google-chat"])
 
 v1_router.include_router(organizations.router, prefix="/orgs", tags=["organizations"])
 v1_router.include_router(members.router, prefix="/orgs", tags=["members"])
@@ -353,6 +384,9 @@ v1_router.include_router(phone.router, prefix="/phone", tags=["voice"])
 
 v1_router.include_router(
     coding_accounts.router, prefix="/coding-accounts", tags=["coding-accounts"]
+)
+v1_router.include_router(
+    subscription_accounts.router, prefix="/subscription-accounts", tags=["subscription-accounts"]
 )
 
 v1_router.include_router(me_onboarding.router, prefix="/me/onboarding", tags=["me:onboarding"])

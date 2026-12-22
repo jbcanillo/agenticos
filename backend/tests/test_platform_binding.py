@@ -12,6 +12,7 @@ from app.core.permissions import AuthContext, Perm
 from app.db.models.agent_run import AgentRun, RunSurface
 from app.services.agent_registry import AgentRegistryService
 from app.services.agent_runner import AgentRunnerService, _routine_source
+from app.services.authz import PrincipalService
 
 pytestmark = pytest.mark.anyio
 
@@ -28,10 +29,14 @@ class TestTheCredential:
         unbound = AgentSpec(name="Support")
 
         with patch("app.services.agent_runner.mint_for_run", new=mint):
-            assert await runner._platform_credential(bound, CTX) == "aos_minted"
-            assert await runner._platform_credential(unbound, CTX) is None
+            assert (
+                await runner._platform_credential(bound, CTX, runs_as_agent=False) == "aos_minted"
+            )
+            assert await runner._platform_credential(unbound, CTX, runs_as_agent=False) is None
 
-        mint.assert_awaited_once_with(CTX, agent_id=None, conversation_id=None)
+        mint.assert_awaited_once_with(
+            CTX, agent_id=None, conversation_id=None, run_id=None, reporting_only=False
+        )
 
     async def test_a_fresh_agent_is_named_before_its_run_row_exists(self) -> None:
         runner = AgentRunnerService(MagicMock())
@@ -41,11 +46,13 @@ class TestTheCredential:
             "app.services.agent_runner.mint_for_run", new=AsyncMock(return_value="aos_minted")
         ) as mint:
             assert await runner._platform_credential(bound, CTX, agent_id=agent_id) == "aos_minted"
-        mint.assert_awaited_once_with(CTX, agent_id=agent_id, conversation_id=None)
+        mint.assert_awaited_once_with(
+            CTX, agent_id=agent_id, conversation_id=None, run_id=None, reporting_only=False
+        )
 
     async def test_existing_agent_identity_travels_with_its_platform_credential(self) -> None:
         runner = AgentRunnerService(MagicMock())
-        run = MagicMock(agent_id=uuid.uuid4())
+        run = MagicMock(id=uuid.uuid4(), agent_id=uuid.uuid4(), routine_origin_id=None)
         bound = AgentSpec(name="Researcher", mcp_servers=[PlatformMcpServerRef(account="platform")])
         with (
             patch.object(runner, "_run_owner_context", new=AsyncMock(return_value=CTX)),
@@ -54,7 +61,9 @@ class TestTheCredential:
             ) as mint,
         ):
             assert await runner._platform_credential(bound, CTX, run) == "aos_minted"
-        mint.assert_awaited_once_with(CTX, agent_id=run.agent_id, conversation_id=None)
+        mint.assert_awaited_once_with(
+            CTX, agent_id=run.agent_id, conversation_id=None, run_id=run.id, reporting_only=False
+        )
 
     async def test_a_run_resumed_by_somebody_else_keeps_its_owner_s_authority(self) -> None:
         """Codex on #2062: an administrator answering an approval lent the run their role."""
@@ -63,9 +72,15 @@ class TestTheCredential:
         run = MagicMock(user_id=owner, initiated_by_publisher_fallback=False, key_scopes=None)
         membership = MagicMock(role="member")
 
-        with patch(
-            "app.services.agent_runner.member_repo.get_active",
-            new=AsyncMock(return_value=membership),
+        with (
+            patch(
+                "app.services.authz.principals.user_repo.get_by_id",
+                AsyncMock(return_value=MagicMock(is_app_admin=False)),
+            ),
+            patch(
+                "app.services.authz.principals.member_repo.get_active",
+                new=AsyncMock(return_value=membership),
+            ),
         ):
             rebuilt = await runner._run_owner_context(CTX, run)
         assert rebuilt is not None
@@ -76,17 +91,17 @@ class TestTheCredential:
         )
         with (
             patch(
-                "app.services.agent_runner.member_repo.get_active",
+                "app.services.authz.principals.member_repo.get_active",
                 new=AsyncMock(return_value=None),
             ),
             patch("app.services.agent_runner.mint_for_run", new=AsyncMock()) as mint,
         ):
             assert await runner._run_owner_context(CTX, run) is None
-            assert await runner._platform_credential(bound, CTX, run) is None
+            assert await runner._platform_credential(bound, CTX, run, runs_as_agent=False) is None
         mint.assert_not_awaited()
 
         assert await runner._run_owner_context(CTX, None) is CTX
-        own = MagicMock(user_id=CTX.user_id, key_scopes=None)
+        own = MagicMock(user_id=CTX.user_id, initiated_by_publisher_fallback=False, key_scopes=None)
         assert await runner._run_owner_context(CTX, own) is CTX
 
     @pytest.mark.security
@@ -99,14 +114,20 @@ class TestTheCredential:
             user_id=owner, initiated_by_publisher_fallback=False, key_scopes=["agents:run", "nope"]
         )
 
-        with patch(
-            "app.services.agent_runner.member_repo.get_active",
-            new=AsyncMock(return_value=MagicMock(role="owner")),
+        with (
+            patch(
+                "app.services.authz.principals.user_repo.get_by_id",
+                AsyncMock(return_value=MagicMock(is_app_admin=False)),
+            ),
+            patch(
+                "app.services.authz.principals.member_repo.get_active",
+                new=AsyncMock(return_value=MagicMock(role="owner")),
+            ),
         ):
             rebuilt = await runner._run_owner_context(CTX, run)
         assert rebuilt is not None
         assert rebuilt.key_scopes == frozenset({Perm.AGENTS_RUN})
-        assert not rebuilt.has(Perm.MEMBERS_MANAGE)
+        assert not PrincipalService.holds(rebuilt, Perm.MEMBERS_MANAGE)
 
         # The owner resuming it themselves stays under it too, and a key they
         # resume with narrows it further.
@@ -189,6 +210,16 @@ class TestPublishing:
             "runs for, so it cannot run freely"
         ]
         assert asked == []
+
+    async def test_a_waivable_tool_may_be_published_to_run_freely(self) -> None:
+        """Released only in a conversation with the person, which the run decides (#3959)."""
+        registry = AgentRegistryService(MagicMock())
+        binding = PlatformMcpServerRef(
+            account="platform",
+            tool_approval={"create_routine": "never", "delete_routine": "never"},
+        )
+
+        assert await registry._mcp_problems(CTX, [binding], taken={}) == []
 
 
 class TestTheStoredBinding:

@@ -17,7 +17,7 @@ import enum
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from pydantic import JsonValue
 from sqlalchemy import (
@@ -39,6 +39,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.db.models.background_job import JOB_STATUSES, BackgroundJob, JobStatus
+from app.db.models.background_task_kind import BackgroundTaskKind
+from app.worker.jobs import RUN_AGENT, RunAgent
 
 NOTIFY_CHANNEL = "background_jobs"
 """What a worker `LISTEN`s on; the payload is the pool that has new work."""
@@ -167,7 +169,7 @@ _CLAIM = text(
         attempts = attempts + 1,
         lease_until = now() + make_interval(secs => :lease_seconds),
         worker_id = :worker_id,
-        started_at = now(),
+        started_at = clock_timestamp(),
         updated_at = now()
     WHERE id = (
         SELECT j.id FROM background_jobs j
@@ -190,7 +192,7 @@ _CLAIM = text(
         FOR UPDATE SKIP LOCKED
         LIMIT 1
     )
-    RETURNING id, kind, payload, attempts, max_attempts, organization_id, schedule_name
+    RETURNING id, kind, payload, attempts, max_attempts, organization_id, schedule_name, started_at
     """
 )
 
@@ -207,10 +209,15 @@ async def claim(
     ).one_or_none()
     if row is None:
         return None
+    payload = row.payload
+    if row.kind == RUN_AGENT.kind:
+        # Handler-only metadata: an older API replica can still read the stored
+        # payload of an ordinary run during a rolling upgrade.
+        payload = {**payload, "execution_token": str(_api_attempt_token(row.id, row.started_at))}
     return ClaimedJob(
         id=row.id,
         kind=row.kind,
-        payload=row.payload,
+        payload=payload,
         attempts=row.attempts,
         max_attempts=row.max_attempts,
         organization_id=row.organization_id,
@@ -242,12 +249,25 @@ async def extend_leases(
     return len(rows.all())
 
 
-def _finished_reply_payload(terminal: ColumnElement[bool]) -> ColumnElement[dict[str, JsonValue]]:
-    """Keep delivery identity/fences, not duplicate answer bodies after settlement."""
+def _finished_payload(terminal: ColumnElement[bool]) -> ColumnElement[dict[str, JsonValue]]:
+    """Drop what a finished job must not keep.
+
+    A reply keeps its delivery identity and fences but not the duplicate answer
+    bodies; a Dropbox grant retirement keeps its ids but not the sealed grant; a
+    lesson from a person's edit keeps where the draft was but not their text.
+    """
     return case(
         (
             (BackgroundJob.kind == "deliver-channel-reply") & terminal,
             BackgroundJob.payload.op("||")({"output": "", "tool_calls": [], "generated_files": []}),
+        ),
+        (
+            (BackgroundJob.kind == "retire-dropbox-grant") & terminal,
+            BackgroundJob.payload.op("||")({"sealed": ""}),
+        ),
+        (
+            (BackgroundJob.kind == "learn-from-correction") & terminal,
+            BackgroundJob.payload.op("||")({"text": ""}),
         ),
         else_=BackgroundJob.payload,
     )
@@ -265,7 +285,7 @@ async def complete(
             BackgroundJob.attempts == fence,
         )
         .values(
-            payload=_finished_reply_payload(true()),
+            payload=_finished_payload(true()),
             status="succeeded",
             finished_at=func.now(),
             lease_until=None,
@@ -290,7 +310,7 @@ async def fail(
                 BackgroundJob.attempts == fence,
             )
             .values(
-                payload=_finished_reply_payload(_after_attempt() != "queued"),
+                payload=_finished_payload(_after_attempt() != "queued"),
                 status=_after_attempt(),
                 run_after=func.now() + retry_in,
                 finished_at=_finished_unless_queued(),
@@ -322,7 +342,7 @@ async def bury(db: AsyncSession, job_id: UUID, *, fence: int, error: str) -> boo
             BackgroundJob.attempts == fence,
         )
         .values(
-            payload=_finished_reply_payload(true()),
+            payload=_finished_payload(true()),
             status="dead",
             finished_at=func.now(),
             lease_until=None,
@@ -377,7 +397,7 @@ async def release(db: AsyncSession, job_id: UUID, *, fence: int) -> JobStatus | 
             BackgroundJob.attempts == fence,
         )
         .values(
-            payload=_finished_reply_payload(_after_attempt() != "queued"),
+            payload=_finished_payload(_after_attempt() != "queued"),
             status=_after_attempt(),
             finished_at=_finished_unless_queued(),
             last_error=(
@@ -430,6 +450,10 @@ _RESCUE = text(
                   AND newer.status = 'queued' AND newer.id <> background_jobs.id
             )
         ) THEN payload || '{"output":"","tool_calls":[],"generated_files":[]}'::jsonb
+        WHEN kind = 'retire-dropbox-grant' AND attempts >= max_attempts
+            THEN payload || '{"sealed":""}'::jsonb
+        WHEN kind = 'learn-from-correction' AND attempts >= max_attempts
+            THEN payload || '{"text":""}'::jsonb
         ELSE payload END
     WHERE id IN (
         SELECT id FROM background_jobs
@@ -516,6 +540,16 @@ async def mark_settled(db: AsyncSession, job_id: UUID) -> None:
     )
 
 
+async def active_for_dedupe_key(db: AsyncSession, dedupe_key: str) -> bool:
+    """Whether a queued or running job holds `dedupe_key` now, read without waiting."""
+    result = await db.execute(
+        select(BackgroundJob.id)
+        .where(BackgroundJob.dedupe_key == dedupe_key, BackgroundJob.status.in_(ACTIVE_STATUSES))
+        .limit(1)
+    )
+    return result.scalar_one_or_none() is not None
+
+
 async def _active_with_key(db: AsyncSession, dedupe_key: str) -> bool:
     """Whether a queued or running job holds `dedupe_key`, decided one enqueuer at a time.
 
@@ -548,6 +582,27 @@ async def has_active_for_schedule(db: AsyncSession, schedule_name: str) -> bool:
         .limit(1)
     )
     return result.scalar_one_or_none() is not None
+
+
+async def payload_job_active(
+    db: AsyncSession, *, kind: str, organization_id: UUID, payload_key: str, payload_value: UUID
+) -> bool | None:
+    """Whether `organization_id`'s job of `kind` naming `payload_value` is still queued or running.
+
+    `None` when no such job was ever enqueued (or retention removed it), `False`
+    when every one of them has finished, however it ended.
+    """
+    result = await db.execute(
+        select(BackgroundJob.status).where(
+            BackgroundJob.kind == kind,
+            BackgroundJob.organization_id == organization_id,
+            BackgroundJob.payload[payload_key].astext == str(payload_value),
+        )
+    )
+    statuses = set(result.scalars().all())
+    if not statuses:
+        return None
+    return not statuses.isdisjoint(ACTIVE_STATUSES)
 
 
 async def get(db: AsyncSession, job_id: UUID) -> BackgroundJob | None:
@@ -780,7 +835,7 @@ async def cancel_queued(db: AsyncSession, job_id: UUID) -> bool:
     result = await db.execute(
         update(BackgroundJob)
         .where(BackgroundJob.id == job_id, BackgroundJob.status == "queued")
-        .values(payload=_finished_reply_payload(true()), status="cancelled", finished_at=func.now())
+        .values(payload=_finished_payload(true()), status="cancelled", finished_at=func.now())
         .returning(BackgroundJob.id)
     )
     return result.scalar_one_or_none() is not None
@@ -805,7 +860,7 @@ async def cancel_queued_for_payload(
             BackgroundJob.payload[payload_key].astext == str(payload_value),
         )
         .values(
-            payload=_finished_reply_payload(true()),
+            payload=_finished_payload(true()),
             status="cancelled",
             finished_at=func.now(),
             settled_at=func.now(),
@@ -876,9 +931,7 @@ def _finished_unless_queued() -> ColumnElement[datetime | None]:
     )
 
 
-async def lock_workspace_attempt(
-    db: AsyncSession, job_id: UUID, *, attempt: int
-) -> BackgroundJob | None:
+async def lock_attempt(db: AsyncSession, job_id: UUID, *, attempt: int) -> BackgroundJob | None:
     """Fence activation against cancellation, takeover and an expired lease."""
     result = await db.execute(
         select(BackgroundJob)
@@ -933,6 +986,77 @@ async def retained_payload_usage(
     return count, size
 
 
+def _api_run_identity(job: RunAgent) -> ColumnElement[bool]:
+    """An issuer's other key (or session) must not drive this credential's tools."""
+    return (
+        (BackgroundJob.kind == RUN_AGENT.kind)
+        & (BackgroundJob.organization_id == job.organization_id)
+        & (BackgroundJob.concurrency_key == f"conversation:{job.conversation_id}")
+        & (
+            func.coalesce(BackgroundJob.payload["project_execution_target"].astext, "")
+            == (job.project_execution_target or "")
+        )
+        & BackgroundJob.payload.contains(
+            job.model_dump(
+                mode="json", include={"agent_id", "user_id", "api_key_id", "environment_id"}
+            )
+        )
+    )
+
+
+def _api_attempt_token(job_id: UUID, started_at: datetime) -> UUID:
+    # The attempt count alone repeats if an operator requeues a dead job.
+    return uuid5(job_id, started_at.astimezone(UTC).isoformat())
+
+
+async def api_steering_target(
+    db: AsyncSession, *, job: RunAgent, for_update: bool = False
+) -> UUID | None:
+    """Pin to this attempt, not whichever run happens to read its inbox next."""
+    statement = select(BackgroundJob.id, BackgroundJob.started_at).where(
+        _api_run_identity(job),
+        BackgroundJob.status == "running",
+        BackgroundJob.lease_until > func.now(),
+    )
+    if for_update:
+        statement = statement.with_for_update()
+    row = (await db.execute(statement)).one_or_none()
+    return (
+        None
+        if row is None or row.started_at is None
+        else _api_attempt_token(row.id, row.started_at)
+    )
+
+
+async def lock_api_steering_target(db: AsyncSession, *, job: RunAgent) -> bool:
+    """Do not let settlement or rescue race this attempt's transfer of queued input."""
+    target = await api_steering_target(db, job=job, for_update=True)
+    return target is not None and target == job.execution_token
+
+
+async def queued_api_steers(db: AsyncSession, *, job: RunAgent) -> list[BackgroundJob]:
+    """Only pending additions for this exact attempt; all other jobs remain ordinary turns."""
+    rows = await db.scalars(
+        select(BackgroundJob)
+        .where(
+            _api_run_identity(job),
+            BackgroundJob.status == "queued",
+            BackgroundJob.payload["steer_target"].astext == str(job.execution_token),
+            # Taking a correction starts queued work, just as a worker claim does.
+            ~exists().where(
+                BackgroundTaskKind.kind == RUN_AGENT.kind,
+                BackgroundTaskKind.paused_at.is_not(None),
+                BackgroundTaskKind.organization_id.is_(None)
+                | (BackgroundTaskKind.organization_id == job.organization_id),
+            ),
+        )
+        .order_by(BackgroundJob.created_at, BackgroundJob.id)
+        .limit(8)
+        .with_for_update()
+    )
+    return list(rows)
+
+
 async def queued_channel_additions(
     db: AsyncSession,
     *,
@@ -957,7 +1081,7 @@ async def queued_channel_additions(
     return list(result.scalars().all())
 
 
-async def finish_channel_addition(db: AsyncSession, *, job_id: UUID, run_id: UUID) -> None:
+async def finish_run_addition(db: AsyncSession, *, job_id: UUID, run_id: UUID) -> None:
     await db.execute(
         update(BackgroundJob)
         .where(BackgroundJob.id == job_id, BackgroundJob.status == "queued")
@@ -1037,7 +1161,7 @@ async def settle_channel_reply(db: AsyncSession, *, job_id: UUID, delivered: boo
             BackgroundJob.payload["submission_started"].astext == "true",
         )
         .values(
-            payload=_finished_reply_payload(true()),
+            payload=_finished_payload(true()),
             status="succeeded" if delivered else "dead",
             finished_at=func.now(),
             result={"delivery": "delivered" if delivered else "unconfirmed"},

@@ -36,6 +36,7 @@ from app.main import app
 from app.schemas.api_key import ApiKeyCreate
 from app.services import rate_limit
 from app.services.api_key import ApiKeyService
+from app.services.authz import PrincipalService
 from app.services.platform_mcp import PlatformApi, platform_tools
 
 pytestmark = pytest.mark.anyio
@@ -278,7 +279,11 @@ class TestMembershipEnds:
         member = await _join(db, organization, OrgRoleName.MEMBER)
         key = await _issue(db, organization, member, Perm.AGENTS_VIEW, role="member")
 
-        await MemberService(db).remove(organization.id, member.id, owner.id)
+        await MemberService(db).remove(
+            organization.id,
+            member.id,
+            AuthContext(user_id=owner.id, organization_id=organization.id, role="owner"),
+        )
         db.add(
             OrganizationMember(
                 organization_id=organization.id, user_id=member.id, role=OrgRoleName.ADMIN
@@ -325,7 +330,9 @@ class TestAudit:
     ) -> None:
         owner = await _person(db)
         organization = await _organization(db, owner)
-        key = await _issue(db, organization, owner, Perm.AGENTS_VIEW, Perm.AGENTS_EDIT)
+        key = await _issue(
+            db, organization, owner, Perm.AGENTS_VIEW, Perm.AGENTS_EDIT, Perm.AGENTS_CREATE
+        )
 
         async with client() as http:
             created = await http.post(
@@ -640,6 +647,34 @@ class TestAdministration:
         assert accepted.json()["filename"] == "notes.txt"
         assert refused.status_code == 403
 
+        # The upload's state is read back the same way, by the same keys (#3986).
+        file_id = accepted.json()["id"]
+        async with client() as http:
+            polled = await http.get(_url(f"/files/{file_id}/info"), headers=_bearer(runner))
+            unpolled = await http.get(_url(f"/files/{file_id}/info"), headers=_bearer(reader))
+
+        assert polled.status_code == 200
+        assert polled.json()["read_status"] == "ready"
+        assert unpolled.status_code == 403
+
+    @pytest.mark.security
+    async def test_a_key_reads_no_file_of_its_issuer_s_other_organization(
+        self, db: AsyncSession, client: Client
+    ) -> None:
+        """Codex on #3991: the issuer may open it, but the key was issued elsewhere."""
+        owner = await _person(db)
+        home = await _issue(db, await _organization(db, owner), owner, Perm.AGENTS_RUN)
+        elsewhere = await _issue(db, await _organization(db, owner), owner, Perm.AGENTS_RUN)
+        upload = {"file": ("notes.txt", b"hello", "text/plain")}
+
+        async with client() as http:
+            sent = await http.post(_url("/files/upload"), headers=_bearer(elsewhere), files=upload)
+            file_id = sent.json()["id"]
+            own = await http.get(_url(f"/files/{file_id}/info"), headers=_bearer(elsewhere))
+            other = await http.get(_url(f"/files/{file_id}/info"), headers=_bearer(home))
+
+        assert (own.status_code, other.status_code) == (200, 404)
+
     @pytest.mark.security
     async def test_a_key_changes_roles_only_when_issued_for_roles_manage(
         self, db: AsyncSession, client: Client
@@ -801,9 +836,9 @@ class TestTheAssistantsCredential:
         assert minted is not None
         caller = await service.authenticate(minted)
         # Everything the member holds, except minting keys: no key manages keys.
-        assert caller.context.permissions == {
+        assert PrincipalService.effective_permissions(caller.context) == {
             perm: scope
-            for perm, scope in ctx.permissions.items()
+            for perm, scope in PrincipalService.effective_permissions(ctx).items()
             if perm is not Perm.API_KEYS_CREATE
         }
         rows = (await db.execute(select(ApiKey))).scalars().all()
@@ -836,7 +871,45 @@ class TestTheAssistantsCredential:
         assert key.source_agent_id == agent_id
         assert caller.context.source_conversation_id == conversation.id
         assert caller.context.subject_id == member.id
-        assert not caller.context.has(Perm.API_KEYS_CREATE)
+        assert not PrincipalService.holds(caller.context, Perm.API_KEYS_CREATE)
+
+    @pytest.mark.security
+    async def test_only_a_run_credential_names_its_agent_on_me_permissions(
+        self, db: AsyncSession, client: Client
+    ) -> None:
+        from app.db.models.agent import Agent
+
+        owner = await _person(db)
+        organization = await _organization(db, owner)
+        other_owner = await _person(db)
+        other_organization = await _organization(db, other_owner)
+        agents = [
+            Agent(
+                organization_id=org.id,
+                owner_user_id=who.id,
+                name="Bot",
+                slug=f"bot-{uuid.uuid4().hex[:8]}",
+            )
+            for org, who in ((organization, owner), (other_organization, other_owner))
+        ]
+        db.add_all(agents)
+        await db.flush()
+        ctx = AuthContext(user_id=owner.id, organization_id=organization.id, role="owner")
+        service = ApiKeyService(db)
+        run_key = await service.issue_for_run(ctx, agent_id=agents[0].id)
+        foreign_key = await service.issue_for_run(ctx, agent_id=agents[1].id)
+        person_key = await _issue(db, organization, owner, Perm.AGENTS_VIEW)
+        assert run_key is not None and foreign_key is not None
+
+        async with client() as http:
+            named = [
+                (await http.get(_url("/me/permissions"), headers=_bearer(key))).json()[
+                    "run_agent_id"
+                ]
+                for key in (run_key, person_key, foreign_key)
+            ]
+
+        assert named == [str(agents[0].id), None, None]
 
     async def test_nobody_behind_a_run_gets_nothing(self, db: AsyncSession) -> None:
         owner = await _person(db)
@@ -921,7 +994,7 @@ class TestThePlatformServerAsAnAgentsBinding:
         assert "refused" in created
         refusal = json.loads(refusals[0])["error"]
         assert refusal["status"] == 403
-        assert refusal["details"]["required"] == ["agents:edit"]
+        assert refusal["details"]["required"] == ["agents:create"]
 
 
 class TestWorkAKeyAskedForEarlier:
@@ -1289,3 +1362,46 @@ async def test_personal_mcp_delegation_resolves_only_the_key_issuers_credentials
             await keys.personal_mcp_context(
                 authenticated.api_key_id, organization_id=org.id, user_id=person.id
             )
+
+
+@pytest.mark.security
+async def test_run_key_changes_only_its_membership_console_experience(
+    db: AsyncSession, client: Client
+) -> None:
+    owner = await _person(db)
+    organization = await _organization(db, owner)
+    other = await _organization(db, owner)
+    run_key = await _issue(db, organization, owner, Perm.AGENTS_RUN)
+    narrow_key = await _issue(db, organization, owner, Perm.AGENTS_VIEW)
+    other_key = await _issue(db, other, owner, Perm.AGENTS_RUN)
+    path = _url("/users/me/console-experience")
+    async with client() as http:
+        for method in ("GET", "PATCH"):
+            denied = await http.request(
+                method,
+                path,
+                headers=_bearer(narrow_key),
+                **({"json": {"preferences": {"greeting": False}}} if method == "PATCH" else {}),
+            )
+            assert denied.status_code == 403
+        updated = await http.patch(
+            path,
+            headers=_bearer(run_key),
+            json={"preferences": {"greeting": False}, "reminders": {"snooze_days": 7}},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["effective"]["greeting"] is False
+        assert updated.json()["reminders"]["effective"]["snooze_days"] == 7
+        read = await http.get(path, headers=_bearer(run_key))
+        assert read.status_code == 200 and read.json()["preferences"]["greeting"] is False
+        isolated = await http.get(path, headers=_bearer(other_key))
+        assert isolated.status_code == 200 and isolated.json()["preferences"]["greeting"] is None
+        assert isolated.json()["reminders"]["effective"]["snooze_days"] == 1
+        crossed = await http.patch(
+            path,
+            headers={**_bearer(run_key), "X-Organization-Id": str(other.id)},
+            json={"preferences": {"greeting": True}},
+        )
+        assert crossed.status_code == 400
+        unchanged = await http.get(path, headers=_bearer(run_key))
+        assert unchanged.json()["preferences"]["greeting"] is False

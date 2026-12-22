@@ -1,5 +1,5 @@
 ---
-source_sha: "f35b4353727e"
+source_sha: "3ff259f55dd7"
 ---
 
 # API HTTP { #the-http-api }
@@ -30,7 +30,8 @@ Klient API czyta rozmowę przez `GET /api/v1/conversations/{id}/transcript`.
 ### Klucze API organizacji { #organization-api-keys }
 
 Klucz wydaje członek, w jednej organizacji, w **Ustawienia → API** (albo
-przez `POST /api/v1/api-keys` z zalogowanej sesji). Niesie uprawnienia tego
+przez `POST /api/v1/api-keys` z zalogowanej sesji, która najpierw
+[potwierdza, że to ta osoba](#confirming-its-you)). Niesie uprawnienia tego
 członka, zawężone dwukrotnie:
 
 - **Do uprawnień, z którymi został wydany.** Wybierz preset — _Tylko odczyt_,
@@ -77,11 +78,13 @@ Zatwierdzanie osobistych routines i watchy wymaga jawnego scope’u `personal:co
 **Pracę, która działa jako ty, ustawiasz też kluczem, który sam wydałeś.** Klucz,
 który utworzyłeś, albo token klienta MCP, który autoryzowałeś, może tworzyć i
 zmieniać twoje [routines](triggers.md) działające jako ty (`runs_as_creator`) i
-twoje [watche](console.md), przeglądać źródła routine oraz publikować agenta bez
+twoje [watche](console.md), przeglądać dostęp routine oraz publikować agenta bez
 cofania zgody routines, które działają jako ty. Przebieg takiej routine nadal
-podlega jej przejrzanym źródłom i budżetowi. Nie może tego zrobić credential
+podlega jej przeglądowi dostępu, aktualnym uprawnieniom i budżetowi. Nie może tego zrobić credential
 uruchomionego agenta poza twoim prywatnym czatem ani administrator, który się pod
 ciebie podszywa.
+
+Utworzenie rutyny przegląda jej dostęp w granicach uprawnień twórcy; nie zatwierdza późniejszego przyrostu źródeł. `GET /agents/{agent_id}/triggers/{trigger_id}/access` zwraca [przegląd dostępu](governance.md#routine-access) rutyny: jej źródła, ustawienie każdego narzędzia i `review_token`. `PUT` na tę samą ścieżkę z tym tokenem zapisuje nowy przegląd i jest odrzucany kodem 409, jeśli od tego czasu zmieniły się źródła, narzędzia lub rutyna. Klucz wydany przez Ciebie z `personal:consent` może ustawiać `ask`, `off` i `allow` dla odczytów. `allow` dla narzędzia, które coś zmienia, `delegates: allow` i `mode: trust_agent` wymagają sesji konsoli, więc rutyna utworzona kluczem zaczyna z takimi narzędziami ustawionymi na pytanie. Przegląd oddziela `required_unavailable_sources` od opcjonalnych braków MCP w `unavailable_sources`.
 
 Rozmowy też są publiczne: `GET /api/v1/conversations` wypisuje czaty wydawcy
 klucza (`runs:view`), a `POST /api/v1/conversations` z `title` i
@@ -168,6 +171,69 @@ tylko następne żądanie HTTP.
 Odświeżenie nie zaczyna nowej sesji — refresh token rotuje w miejscu, a access
 token dalej nazywa tę samą sesję — więc długo żyjące połączenie nie zostaje
 przerwane przez rutynowe odświeżenie.
+
+Refresh token, który sesja już zrotowała, kończy sesję, gdy zostanie pokazany
+ponownie, niezależnie od tego, która rotacja go zużyła, chyba że zużyto go w ciągu
+ostatnich `REFRESH_REUSE_GRACE_SECONDS`. Wylogowanie dowolnym tokenem z łańcucha
+sesji ją kończy. Sesja trwa `SESSION_MAX_LIFETIME_DAYS` od logowania, niezależnie
+od liczby odświeżeń, po czym urządzenie loguje się ponownie. Link logowania działa
+raz, najnowszy zastępuje wcześniejsze, a zmiana hasła unieważnia już wysłany.
+
+Wylogowanie się wszędzie kończy sesje i nic więcej. Klucze API wydane przez
+osobę, połączone przez nią aplikacje, powiązane z nią konta czatu i sekrety
+podpisu rutyn zdarzeniowych działających jako ona dalej działają.
+`GET /api/v1/users/me/credentials` wypisuje je ze wszystkich organizacji, a
+`POST /api/v1/users/me/credentials/revoke` kończy je razem wyłącznie na jawne
+żądanie. Zmiana hasła (`POST /auth/password/change`) albo jego reset
+(`POST /auth/password-reset/confirm`) kończy istniejące sesje, zachowując integracje.
+
+Wymieniony
+sekret rutyny nie jest nikomu pokazywany: zrotuj go jeszcze raz, żeby odczytać
+sekret do wklejenia u nadawcy. Webhooki workflow działające jako ta osoba dostają
+nowy sekret w ten sam sposób, źródła zdarzeń, których jest właścicielem, przestają
+przyjmować dostawy, a jej rutyny i workflow zasilane ze źródła należącego do kogoś
+innego zostają wstrzymane.
+
+Jawne zbiorcze unieważnienie zapisuje podsumowania `user.credentials_revoked` dla zmienionych
+poświadczeń organizacji i dla konta, dopiero po zakończeniu wszystkich zmian. Nie
+emituje osobnych wpisów rotacji, odłączenia kont ani synchronizacji Discorda z tej
+operacji. Ręczne operacje zachowują swój zwykły audyt; podsumowania zawierają
+liczniki, nigdy wartości poświadczeń.
+
+### Potwierdzanie, że to Ty { #confirming-its-you }
+
+Wrażliwe akcje tej samej osoby czekają na siebie do zatwierdzenia transakcji żądania. Zwykły chat, uruchomienia agentów i żądania z kluczami API zachowują dotychczasową współbieżność.
+
+Zmiana adresu e-mail konta, przekazanie własności organizacji, usunięcie
+organizacji, zapraszanie ludzi, wydanie klucza API i zatwierdzenie aplikacji
+wymagają sesji zalogowanej w ciągu ostatnich dziesięciu minut. Starsze sesje
+dostają odmowę `403` z kodem `STEP_UP_REQUIRED`:
+
+```json
+{
+  "error": {
+    "code": "STEP_UP_REQUIRED",
+    "message": "Confirm it's you to continue",
+    "details": { "method": "password", "within_minutes": 10 }
+  }
+}
+```
+
+Przy `method` równym `password` wyślij hasło do `POST /api/v1/auth/step-up`
+(`{"password": "..."}`) i powtórz żądanie. Przy `sign_in` konto nie ma tu hasła,
+więc zaloguj się ponownie. Odświeżenie nie liczy się jako logowanie. Urządzenie
+sparowane z innej sesji i impersonacja dostają odmowę, dopóki nie potwierdzą.
+Klucz API nie może potwierdzić, więc też dostaje odmowę, z wyjątkiem zapraszania
+ludzi.
+
+### Niepotwierdzony adres { #an-unconfirmed-address }
+
+Tam, gdzie wdrożenie [wymaga potwierdzonych adresów
+e-mail](deployment.md#confirmed-email-addresses), konto z niepotwierdzonym adresem
+dostaje odmowę z `403` i `EMAIL_CONFIRMATION_REQUIRED` — przy logowaniu, przy
+odświeżeniu, z tokenem dostępu i z kluczem API, który wydało. Otwarcie linku
+logowania wysłanego na adres potwierdza go; te same żądania wtedy się udają.
+Administratorzy aplikacji nigdy nie dostają takiej odmowy.
 
 ### Praca, która działa po żądaniu { #work-that-runs-after-the-request }
 
@@ -270,6 +336,13 @@ urządzeniu, a `PATCH /api/v1/users/me/agent-context` zapisuje jego rolę
 (`job_title`) i to, czym się zajmuje (`about`), co słyszy każdy agent. Każda
 wymaga klucza wydanego na `agents:run`.
 
+Klucz może też zapisać odpowiedź agenta w datasecie:
+`POST /api/v1/datasets/{dataset_id}/cases/from-message` z `message_id` odpowiedzi,
+tak jak **Add to dataset** w Activity - na przykład zaplanowany workflow, który
+zbiera odpowiedzi ocenione negatywnie. Wymaga `datasets:edit` na datasecie oraz
+`runs:view` albo dostępu do rozmowy, aby odczytać odpowiedź. Ta sama odpowiedź po
+raz drugi jest odrzucana z `409`. Pozostałe trasy datasetów zostają tylko dla sesji.
+
 `POST /api/v1/agents` tworzy agenta ze speca w treści i zostawia puste pole
 puste. Z `"from_starter": true` uzupełnia to, czego spec nie podaje -
 instrukcje, skille, własne narzędzia platformy i budżet - z agenta startowego
@@ -293,9 +366,16 @@ serwer kontynuuje run jako ona i wysyła odpowiedź na czat. Decyzja klucza nie
 kontynuuje niczego: osoba musi wznowić ten run z konsoli w ciągu około godziny od
 ostatniej decyzji, inaczej zostanie zakończony.
 
+Run zadany na czacie webowym konsoli również kontynuuje serwer, gdy osoba
+rozstrzygnie jego ostatnie oczekujące zatwierdzenie, a jego postęp dociera na czat
+jako bieżąca tura. Gdy decyzja została zapisana, worker kontynuuje wykonanie
+również po przekroczeniu limitu czasu proxy. Osoba, która uruchomiła czat, może zatrzymać wznowione wykonanie podczas podglądu. Pozostali mogą zamknąć swój podgląd. Wywołanie, o które poprosiła aplikacja MCP, nadal zostaje dla aplikacji. Decyzja klucza w takim runie również niczego nie kontynuuje; jeśli osoba go nie wznowi, run zostaje zakończony 15 minut po tej decyzji.
+
 Mówi o tym `continues_in_chat`: jest na `ApprovalRead`, na `AgentRunRead` (pojedynczy odczyt)
 i w wyniku wznowienia oraz odpowiedzi. Na `POST /agents/{id}/run` zawsze jest false,
-podobnie dla klucza API. Gdy jest true, nie wołaj `/resume`. `/resume`, które
+podobnie dla klucza API. Przy decyzji osoby w sprawie runa z czatu webowego jest true,
+a `AgentRunRead` tego runa nadal ma false: nie ma innego czatu, na który można by
+wysłać odpowiedź. Gdy jest true, nie wołaj `/resume`. `/resume`, które
 przyjdzie jako drugie, dostaje istniejące `400` ze `status` runa. Zob.
 [Rozstrzygnięte poza czatem](channels.md#decided-outside-the-chat).
 
@@ -336,6 +416,39 @@ ciałem, którym odpowiada wywołanie synchroniczne - albo `failed` z `error`. J
 `conversation_id` jest znane od pierwszej odpowiedzi, więc kolejną wiadomość
 można wysłać, zanim run się skończy. Wykonuje je worker, przez ten sam runner,
 budżet i zatwierdzenia co na każdej innej powierzchni.
+
+**Skoryguj trwający run.** Wyślij wiadomość bez załączników na ten sam endpoint,
+z nagłówkiem `Prefer: respond-async`, identyfikatorem `conversation_id` z
+pierwszej odpowiedzi i polem `"steer": true`. Każdemu zdarzeniu webhooka nadaj
+osobny `Idempotency-Key`; ponawiając wysyłkę tego zdarzenia, użyj tego samego
+klucza. Nie musisz wcześniej sprawdzać stanu runa.
+
+```json
+{
+  "conversation_id": "c41652a2-3bb4-44c4-9e5c-82065e62b0d6",
+  "prompt": "Use the revised forecast instead.",
+  "steer": true
+}
+```
+
+Przed każdym żądaniem do modelu agent może pobrać do ośmiu korekt, w kolejności
+ich nadejścia. Pozostałe czekają w kolejce. Trwające wywołanie narzędzia lub
+modelu nie zostaje przerwane.
+
+Korektę może pobrać tylko trwające asynchroniczne żądanie API dla tej samej
+rozmowy, tego samego agenta i środowiska. Musi korzystać z aktualnie wybranej
+opublikowanej wersji oraz z tego samego klucza API (lub pochodzić od tej samej
+zalogowanej osoby, bez klucza). Jeśli żaden taki run nie odbierze wiadomości,
+worker przetworzy ją jako osobną turę. Pomiń `steer`, aby zawsze kolejkować
+osobną turę.
+
+Odpytuj żądanie przypisane do wiadomości uzupełniającej. Końcowy stan
+`steered` oznacza, że run wskazany przez `steered_into_run_id` pobrał
+korektę do żądania wysyłanego do modelu, a nie że zakończył pracę. Wiadomość
+nie ma osobnego `result`. Jeśli run później zakończy się błędem, korekta nie
+wróci do kolejki. Jeśli zostanie
+przetworzona jako osobna tura, otrzymasz zwykły stan i wynik runa. W przypadku
+załączników lub żądań synchronicznych użyj zwykłej tury.
 
 To, co da się sprawdzić od razu, jest sprawdzane od razu: nieznana rozmowa albo
 załącznik to `404` na `POST`, a nie błąd, na który trzeba czekać. Uprawnienia
@@ -425,6 +538,26 @@ ze ścieżkami względem obiektu wejścia. Kontrakt pochodzi z bieżącej opubli
 wersji albo ze szkicu dla `"mode": "test"`. Obowiązuje tak samo przez WebSocket
 i MCP oraz gdy wywołuje inny workflow.
 
+Pola **file** i **files** wyzwalacza przyjmują pliki wgrane razem ze startem.
+`POST /api/v1/workflow-runs/with-files` to multipart: `start` to powyższe ciało JSON
+jako tekst, a każda część `files` ma część `fields` z nazwą swojego pola, w tej samej
+kolejności.
+
+Pole `file` przyjmuje jeden plik, pole `files` do 20. Każdy plik to
+dokument, arkusz, tekst albo obraz do `MAX_UPLOAD_SIZE_MB`, razem najwyżej
+`WORKFLOW_RUN_MAX_FILE_BYTES` (`413 FILE_QUOTA_EXCEEDED`), i staje się jednym z
+własnych plików runa, usuwanym razem z nimi przez retencję runów. Plik dla pola, które
+nie przyjmuje plików, albo o jeden za dużo daje `422 WORKFLOW_RUN_INPUT_INVALID`;
+referencja wpisana w `input` dla pola plikowego jest odrzucana z `file_not_supplied`.
+
+```bash
+curl -X POST "$BASE/api/v1/workflow-runs/with-files" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "X-Organization-Id: $ORG_ID" \
+  -F "start={\"workflow_id\": \"$WORKFLOW_ID\", \"input\": {\"brief\": \"Quote it\"}}" \
+  -F "fields=contract" -F "files=@contract.pdf"
+```
+
 `deadline_seconds` (do trzydziestu dni) ustawia termin
 sprawdzany za każdym razem, gdy węzeł ma zostać wysłany: pierwszy węzeł gotowy
 po jego upływie kończy run błędem `DEADLINE_EXCEEDED`, a węzeł, który już działa,
@@ -473,8 +606,8 @@ curl "$BASE/api/v1/workflows/$WORKFLOW_ID/logs/summary?days=30&tz=Europe/Warsaw"
 `GET /api/v1/workflows/{id}/logs` zwraca linie od najnowszej - według `created_at`,
 potem `seq`, czyli miejsca, które linia zajęła w logu przy zapisie. Zawężają je
 `node_instance_id` (jeden krok), `outcome` (port albo `error`; powtórz go, by dopasować dowolny z kilku, a wiersz, który
-wyszedł kilkoma portami, pasuje do każdego z nich), `run` (id runa albo jego
-pierwsze 4 lub więcej znaków), `q` (tekst w wiadomości) oraz okno czasu `from` (włącznie)
+wyszedł kilkoma portami, pasuje do każdego z nich), `run` (id runa, jego
+pierwsze 4 lub więcej znaków albo `last` dla najnowszego runa, który zapisał linię), `q` (tekst w wiadomości) oraz okno czasu `from` (włącznie)
 i `to` (wyłącznie); `include_test=true` dodaje linie zapisane przez runy testowe. `skip`
 i `limit` przeglądają wynik - `limit` to najwyżej 100 - a `total` liczy wszystkie
 pasujące linie, więc klient pobiera strony, aż `skip` go osiągnie.
@@ -649,8 +782,8 @@ Każdy działa z kluczem organizacji w `$AGENTICOS_KEY` i adresem API w `$BASE`.
 Utwórz klucz w **Ustawienia → API** z uprawnieniami, które przykład
 wymienia; konsola pokaże klucz raz.
 
-**Wgraj dokument do bazy wiedzy i przeszukaj ją** — klucz z `collections:view` i
-`collections:edit` (preset _Zasilanie bazy wiedzy_). Ingest działa w tle, więc
+**Wgraj dokument do bazy wiedzy i przeszukaj ją** — klucz z `collections:view`,
+`collections:edit` i `collections:create` (preset _Zasilanie bazy wiedzy_). Ingest działa w tle, więc
 wyszukiwanie zaraz po wgraniu może jeszcze nie znaleźć dokumentu; jego status
 pokazuje `GET /api/v1/kb/$KB_ID/documents`, a `GET /api/v1/kb/$KB_ID/ingestion`
 odpowiada `complete`, gdy żaden nie jest już przetwarzany.
@@ -738,6 +871,11 @@ Dwa endpointy WebSocket, dla dwóch odbiorców.
 Oba strumieniują tokeny w miarę ich napływania (agent z guardrailem na wyjściu
 streamuje krok po kroku, zobacz [Guardrails](reference/capabilities.md#guardrails))
 i oba tworzą zwyczajny run, z tymi samymi księgami co wszystko inne.
+
+Gdy późniejsza próba zastąpi odpowiedź, która właśnie płynie, oba wysyłają
+`response_replaced`: odrzuć to, co żądanie wysłało od `model_request_start`.
+Ramki są opisane w
+[ramkach socketu](channels.md#the-raw-websocket).
 
 Trzeci, **`/api/v1/ws/events`**, tylko nasłuchuje. Dzięki niemu otwarta konsola
 [nadąża za zmianami wprowadzonymi gdzie indziej](console.md#changes-made-elsewhere):
@@ -875,7 +1013,9 @@ oznaczyć pole zamiast pokazywać zdanie, którego ktoś musi szukać, przegląd
 stronę ponownie.
 
 Odpowiedź `401` niesie `WWW-Authenticate: Bearer`. Odczyt spoza najemcy
-odpowiada `404`, a nie `403`, z podanego wyżej powodu.
+odpowiada `404`, a nie `403`, z podanego wyżej powodu. Odpowiedź `403` z
+`STEP_UP_REQUIRED` prosi osobę, by [potwierdziła, że to ona](#confirming-its-you),
+i spróbowała ponownie.
 
 **Run, który się zaczął i nie powiódł, podaje swoje id.** `POST /agents/{id}/run`
 odpowiada `502` z `MODEL_CALL_FAILED`, gdy dostawca modelu odrzucił żądanie albo

@@ -1,5 +1,5 @@
 ---
-source_sha: "f35b4353727e"
+source_sha: "3ff259f55dd7"
 ---
 
 # Die HTTP-API { #the-http-api }
@@ -33,7 +33,8 @@ benötigen eine angemeldete Sitzung. API-Clients lesen Unterhaltungen über `GET
 
 Ein Schlüssel wird von einem Mitglied in einer Organisation ausgestellt, unter
 **Einstellungen → API** (oder mit `POST /api/v1/api-keys` aus einer
-angemeldeten Sitzung). Er trägt die Befugnisse dieses Mitglieds, zweifach
+angemeldeten Sitzung, die zuerst [bestätigt, dass es die Person ist](#confirming-its-you)).
+Er trägt die Befugnisse dieses Mitglieds, zweifach
 eingeschränkt:
 
 - **Auf die Berechtigungen, mit denen er ausgestellt wurde.** Wählen Sie eine
@@ -84,11 +85,13 @@ Für das Genehmigen persönlicher Routinen und Watches ist der ausdrückliche Sc
 Schlüssel ein.** Ein Schlüssel, den Sie erstellt haben, oder das Token eines
 MCP-Clients, den Sie autorisiert haben, darf Ihre eigenen [Routinen](triggers.md),
 die als Sie handeln (`runs_as_creator`), und Ihre [Watches](console.md) anlegen und
-ändern, die Quellen einer Routine prüfen und einen Agenten veröffentlichen, ohne
+ändern, den Zugriff einer Routine prüfen und einen Agenten veröffentlichen, ohne
 die Zustimmung Ihrer als Sie handelnden Routinen zu entziehen. Der Lauf einer
-solchen Routine bleibt an ihre geprüften Quellen und ihr Budget gebunden. Die
+solchen Routine bleibt an ihre Zugriffsprüfung, aktuelle Berechtigungen und ihr Budget gebunden. Die
 Laufberechtigung eines Agenten außerhalb Ihres privaten Chats kann das nicht,
 ebenso wenig ein Administrator, der Sie imitiert.
+
+Das Erstellen einer Routine prüft ihren Zugriff innerhalb der Befugnisse des Erstellers; spätere Quellenerweiterungen genehmigt es nicht. `GET /agents/{agent_id}/triggers/{trigger_id}/access` liefert die [Zugriffsprüfung](governance.md#routine-access) der Routine: ihre Quellen, die Einstellung jedes Tools und ein `review_token`. `PUT` auf denselben Pfad mit diesem Token speichert eine neue und wird mit 409 abgelehnt, wenn sich Quellen, Tools oder die Routine seitdem geändert haben. Ein von Ihnen mit `personal:consent` ausgestellter Schlüssel darf `ask`, `off` und `allow` für lesende Tools setzen. `allow` für ein Tool, das etwas ändert, `delegates: allow` und `mode: trust_agent` brauchen eine Konsolensitzung; eine über einen Schlüssel erstellte Routine beginnt daher mit diesen Tools auf Fragen. Die Prüfung trennt `required_unavailable_sources` von optionalen MCP-Lücken in `unavailable_sources`.
 
 Auch Unterhaltungen sind öffentlich: `GET /api/v1/conversations` listet die Chats
 des Ausstellers (`runs:view`), `POST /api/v1/conversations` mit `title` und
@@ -181,6 +184,76 @@ HTTP-Anfrage.
 Ein Refresh startet keine neue Session — das Refresh-Token rotiert an Ort und
 Stelle und das Access-Token nennt weiterhin dieselbe —, sodass eine langlebige
 Verbindung von einem routinemäßigen Refresh nicht gekappt wird.
+
+Ein Refresh-Token, das die Session bereits wegrotiert hat, beendet die Session,
+wenn es erneut vorgelegt wird, gleich welche Rotation es verbraucht hat, es sei
+denn, es wurde in den letzten `REFRESH_REUSE_GRACE_SECONDS` verbraucht. Eine
+Abmeldung mit einem beliebigen Token aus der Kette der Session beendet sie. Eine
+Session hält ab der Anmeldung `SESSION_MAX_LIFETIME_DAYS`, wie oft sie auch
+erneuert wird, danach meldet sich das Gerät erneut an. Ein Anmeldelink gilt einmal,
+der neueste ersetzt frühere, und eine Passwortänderung widerruft einen schon
+verschickten.
+
+Eine Abmeldung überall beendet Sessions und sonst nichts. API-Schlüssel, die eine
+Person ausgestellt hat, Anwendungen, die sie verbunden hat, mit ihr verknüpfte
+Chat-Konten und die Signaturgeheimnisse von Ereignis-Routinen, die als sie laufen,
+funktionieren weiter. `GET /api/v1/users/me/credentials` listet sie über alle
+Organisationen auf, und `POST /api/v1/users/me/credentials/revoke` beendet sie
+zusammen, nur wenn Sie dies ausdrücklich anfordern. Eine Passwortänderung
+(`POST /auth/password/change`) oder ein Zurücksetzen
+(`POST /auth/password-reset/confirm`) beendet bestehende Sessions und erhält
+diese Integrationen.
+
+Das ersetzte Geheimnis
+einer Routine wird niemandem gezeigt: Rotieren Sie es erneut, um eines zum
+Einfügen beim Absender zu lesen. Workflow-Webhooks, die als die Person laufen,
+erhalten auf dieselbe Weise ein neues Geheimnis, Ereignisquellen, die ihr gehören,
+nehmen keine Lieferungen mehr an, und ihre Routinen und Workflows, die aus einer
+Quelle einer anderen Person gespeist werden, werden pausiert.
+
+Der ausdrücklich angeforderte Sammelwiderruf protokolliert nach Abschluss aller Änderungen
+`user.credentials_revoked`-Zusammenfassungen für geänderte Organisationszugänge
+und das Konto. Sie erzeugt keine einzelnen Rotations-, Trennungs- oder
+Discord-Synchronisationseinträge aus diesem Vorgang. Manuelle Aktionen behalten
+ihre üblichen Audit-Einträge; Zusammenfassungen enthalten Anzahlen, niemals
+Zugangsdaten.
+
+### Bestätigen, dass Sie es sind { #confirming-its-you }
+
+Sensible Aktionen desselben Kontos warten bis zum Commit der jeweils laufenden Anfrage aufeinander. Normale Chats, Agentenausführungen und Anfragen mit API-Schlüsseln behalten ihre bisherige Parallelität.
+
+Die E-Mail-Adresse des Kontos ändern, die Eigentümerschaft einer Organisation
+übertragen, eine Organisation löschen, Personen einladen, einen API-Schlüssel
+ausstellen und eine Anwendung freigeben erfordern eine Session, die sich in den
+letzten zehn Minuten angemeldet hat. Ältere Sessions werden mit `403` und
+`STEP_UP_REQUIRED` abgelehnt:
+
+```json
+{
+  "error": {
+    "code": "STEP_UP_REQUIRED",
+    "message": "Confirm it's you to continue",
+    "details": { "method": "password", "within_minutes": 10 }
+  }
+}
+```
+
+Bei `method` `password` senden Sie das Passwort an `POST /api/v1/auth/step-up`
+(`{"password": "..."}`) und wiederholen die Anfrage. Bei `sign_in` hat das Konto
+hier kein Passwort, also melden Sie sich erneut an. Ein Refresh zählt nicht als
+Anmeldung. Ein von einer anderen Session gekoppeltes Gerät und eine
+Impersonation werden abgelehnt, bis sie bestätigen. Ein API-Schlüssel kann nicht
+bestätigen und wird daher ebenfalls abgelehnt, außer beim Einladen von Personen.
+
+### Eine unbestätigte Adresse { #an-unconfirmed-address }
+
+Wo das Deployment [bestätigte E-Mail-Adressen
+verlangt](deployment.md#confirmed-email-addresses), wird ein Konto, dessen Adresse
+nicht bestätigt ist, mit `403` und `EMAIL_CONFIRMATION_REQUIRED` abgelehnt — bei der
+Anmeldung, bei einem Refresh, mit einem Access-Token und mit einem von ihm
+ausgestellten API-Schlüssel. Das Öffnen des an die Adresse gesendeten
+Anmeldelinks bestätigt sie; danach gelingen dieselben Anfragen.
+App-Admins werden nie auf diese Weise abgelehnt.
 
 ### Arbeit, die nach der Anfrage läuft { #work-that-runs-after-the-request }
 
@@ -291,6 +364,14 @@ speichert seine Rolle (`job_title`) und woran er arbeitet (`about`), was jeder
 Agent erfährt. Jede braucht einen Schlüssel, der für `agents:run` ausgestellt
 wurde.
 
+Ein Schlüssel kann auch die Antwort eines Agents in einem Dataset ablegen:
+`POST /api/v1/datasets/{dataset_id}/cases/from-message` mit der `message_id` der
+Antwort, wie **Add to dataset** in Activity - etwa ein geplanter Workflow, der die
+negativ bewerteten Antworten sammelt. Er braucht `datasets:edit` auf dem Dataset
+und `runs:view` oder Zugriff auf die Unterhaltung, um die Antwort zu lesen. Dieselbe
+Antwort ein zweites Mal wird mit `409` abgelehnt. Die übrigen Dataset-Routen
+bleiben der Sitzung vorbehalten.
+
 `POST /api/v1/agents` legt einen Agent aus dem Spec im Body an und lässt ein
 leeres Feld leer. Mit `"from_starter": true` füllt es, was der Spec auslässt -
 die Instruktionen, Skills, die eigenen Tools der Plattform und das Budget - aus
@@ -317,9 +398,17 @@ Server den Run als sie fort und postet die Antwort in den Chat. Die Entscheidung
 Schlüssels setzt nichts fort: Eine Person muss diesen Run innerhalb von etwa einer Stunde
 nach der letzten Entscheidung in der Konsole fortsetzen, sonst wird er beendet.
 
+Einen im Web-Chat der Konsole gestellten Run setzt ebenfalls der Server fort, wenn eine
+Person seine letzte offene Freigabe entscheidet, und sein Fortschritt erreicht den Chat
+als laufender Turn. Sobald die Freigabe gespeichert ist, läuft der Worker
+bei einem Proxy-Timeout weiter. Wer den Chatlauf gestartet hat, kann ihn während der Fortsetzung stoppen. Andere Leser können ihre Live-Ansicht schließen. Einen Aufruf, den eine MCP-App angefordert hat, setzt
+weiterhin die App fort. Auch die Entscheidung eines Schlüssels über einen solchen Run setzt nichts fort; setzt die Person ihn nicht fort, wird der Run 15 Minuten nach dieser Entscheidung beendet.
+
 `continues_in_chat` sagt das: Es steht auf `ApprovalRead`, auf `AgentRunRead` (Einzelabruf) und im
 Ergebnis eines Fortsetzens und einer Antwort. Auf `POST /agents/{id}/run` ist es
-immer false, ebenso für einen API-Schlüssel. Ist es true, rufe `/resume` nicht auf.
+immer false, ebenso für einen API-Schlüssel. Bei der Entscheidung einer Person über einen
+Run aus dem Web-Chat ist es true, während das `AgentRunRead` dieses Runs false bleibt: Es
+gibt keinen anderen Chat, in den gepostet würde. Ist es true, rufe `/resume` nicht auf.
 Ein `/resume`, das als zweites ankommt, erhält das bestehende `400` mit dem `status`
 des Runs. Siehe [Außerhalb des Chats entschieden](channels.md#decided-outside-the-chat).
 
@@ -362,6 +451,39 @@ demselben Body, mit dem der synchrone Aufruf antwortet - oder `failed` mit
 Folgenachricht kann also gesendet werden, bevor der Run endet. Ein Worker führt
 sie aus, durch denselben Runner, dasselbe Budget und dieselben Freigaben wie
 jede andere Oberfläche.
+
+**Einen laufenden Run steuern.** Senden Sie eine Folgenachricht ohne Anhänge an
+denselben Endpunkt, mit `Prefer: respond-async`, der `conversation_id` aus der
+ersten Antwort und `"steer": true`. Verwenden Sie für jede Webhook-Zustellung
+einen eigenen `Idempotency-Key` und bei einem erneuten Versuch denselben
+Schlüssel. Sie müssen den Status des Runs nicht vorher abfragen.
+
+```json
+{
+  "conversation_id": "c41652a2-3bb4-44c4-9e5c-82065e62b0d6",
+  "prompt": "Use the revised forecast instead.",
+  "steer": true
+}
+```
+
+Vor jeder Modellanfrage kann der Agent bis zu acht Korrekturen in der
+Reihenfolge ihres Eingangs übernehmen. Die übrigen bleiben in der Warteschlange.
+Ein laufender Tool- oder Modellaufruf wird nicht unterbrochen.
+
+Nur eine laufende asynchrone API-Anfrage für dieselbe Unterhaltung, denselben
+Agent und dieselbe Umgebung kann eine Korrektur übernehmen. Sie muss die aktuell
+ausgewählte veröffentlichte Version und denselben API-Schlüssel verwenden (oder
+ohne Schlüssel von derselben angemeldeten Person stammen). Übernimmt kein
+solcher Run die Nachricht, verarbeitet der Worker sie als eigenen Zug. Lassen
+Sie `steer` weg, um immer einen eigenen Zug einzureihen.
+
+Fragen Sie die Anfrage der Folgenachricht ab. Der Endstatus `steered` bedeutet,
+dass der Run mit der ID `steered_into_run_id` die Korrektur für eine
+Modellanfrage übernommen hat, nicht dass er abgeschlossen ist. Es gibt kein
+eigenes `result`. Schlägt der Run danach fehl, wird die Korrektur nicht
+erneut eingereiht. Bei einem eigenen Zug erhalten Sie wie gewohnt
+Status und Ergebnis des Runs. Für Anhänge oder synchrone Anfragen verwenden Sie
+einen gewöhnlichen Zug.
 
 Was sich sofort prüfen lässt, wird sofort geprüft: Eine unbekannte Konversation
 oder Anlage ist ein `404` auf den `POST`, kein Fehler, auf den man warten muss.
@@ -460,6 +582,27 @@ aktuellen veröffentlichten Version oder bei `"mode": "test"` aus dem Draft.
 Er gilt ebenso über WebSocket und MCP sowie beim Aufruf durch einen anderen
 Workflow.
 
+Die Felder **file** und **files** eines Triggers nehmen Dateien an, die mit dem Start
+hochgeladen werden. `POST /api/v1/workflow-runs/with-files` ist multipart: `start` ist
+der JSON-Body von oben als Zeichenfolge, und zu jedem `files`-Teil nennt ein
+`fields`-Teil sein Feld, in derselben Reihenfolge.
+
+Ein `file`-Feld nimmt eine Datei, ein
+`files`-Feld bis zu 20. Jede Datei ist ein Dokument, eine Tabelle, Text oder ein Bild bis
+`MAX_UPLOAD_SIZE_MB`, zusammen höchstens `WORKFLOW_RUN_MAX_FILE_BYTES`
+(`413 FILE_QUOTA_EXCEEDED`), und wird eine der eigenen Dateien des Runs, die die
+Run-Aufbewahrung mit ihnen entfernt. Eine Datei für ein Feld, das keine nimmt, oder eine
+zu viel ergibt `422 WORKFLOW_RUN_INPUT_INVALID`; ein in `input` geschriebener Verweis für
+ein Dateifeld wird mit `file_not_supplied` abgewiesen.
+
+```bash
+curl -X POST "$BASE/api/v1/workflow-runs/with-files" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "X-Organization-Id: $ORG_ID" \
+  -F "start={\"workflow_id\": \"$WORKFLOW_ID\", \"input\": {\"brief\": \"Quote it\"}}" \
+  -F "fields=contract" -F "files=@contract.pdf"
+```
+
 `deadline_seconds` (bis zu dreißig Tage) setzt eine Deadline, die jedes Mal
 geprüft wird, bevor ein Knoten ausgeführt wird: Der erste nach Ablauf fällige
 Knoten lässt den Run mit `DEADLINE_EXCEEDED` fehlschlagen, während ein bereits
@@ -515,7 +658,7 @@ curl "$BASE/api/v1/workflows/$WORKFLOW_ID/logs/summary?days=30&tz=Europe/Warsaw"
 nach `seq`, der Position, die eine Zeile beim Schreiben im Log erhielt. Einschränken
 lässt sich mit `node_instance_id` (ein Schritt), `outcome` (ein Port oder `error`; wiederholt, um einen von mehreren zu treffen, und eine
 Zeile, die über mehrere Ports ging, passt zu jedem davon), `run`
-(eine Run-ID oder ihre ersten 4 oder mehr Zeichen), `q` (Text in der Nachricht) und dem
+(eine Run-ID, ihre ersten 4 oder mehr Zeichen oder `last` für den neuesten Run, der eine Zeile schrieb), `q` (Text in der Nachricht) und dem
 Zeitfenster `from` (einschließlich) und `to` (ausschließlich); `include_test=true` nimmt
 die Zeilen von Test-Runs hinzu. `skip` und `limit` blättern - `limit` höchstens 100 -,
 und `total` zählt alle passenden Zeilen, ein Client blättert also, bis `skip` ihn erreicht.
@@ -700,7 +843,8 @@ der API in `$BASE`. Erstellen Sie den Schlüssel unter **Einstellungen → API**
 ihn einmal.
 
 **Ein Dokument in eine Wissensbasis legen und sie durchsuchen** — ein Schlüssel
-mit `collections:view` und `collections:edit` (die Vorlage _Wissen einspeisen_).
+mit `collections:view`, `collections:edit` und `collections:create` (die Vorlage
+_Wissen einspeisen_).
 Das Einlesen läuft im Hintergrund, eine Suche direkt nach dem Hochladen findet das
 Dokument also womöglich noch nicht; `GET /api/v1/kb/$KB_ID/documents` zeigt seinen
 Status, und `GET /api/v1/kb/$KB_ID/ingestion` antwortet `complete`, sobald keines
@@ -791,6 +935,11 @@ Zwei WebSocket-Endpunkte, für zwei Zielgruppen.
 Beide streamen Token, sobald sie eintreffen (ein Agent mit Ausgabe-Guardrail streamt
 Schritt für Schritt, siehe [Guardrails](reference/capabilities.md#guardrails)), und
 beide erzeugen einen gewöhnlichen Run, mit derselben Buchführung wie alles andere.
+
+Ersetzt ein späterer Versuch die gerade streamende Antwort, senden beide
+`response_replaced`: Verwerfen Sie, was die Anfrage seit `model_request_start`
+gestreamt hat. Die Frames stehen unter
+[den Frames des Sockets](channels.md#the-raw-websocket).
 
 Ein dritter, **`/api/v1/ws/events`**, hört nur zu. Über ihn
 [hält eine offene Konsole mit Änderungen von anderswo Schritt](console.md#changes-made-elsewhere):
@@ -931,7 +1080,9 @@ Aufrufer eingereicht hat, ist `details.fields` eine Liste aus
 statt einen Satz zu zeigen, für den jemand die Seite erneut absuchen muss.
 
 Ein `401` trägt `WWW-Authenticate: Bearer`. Ein Lesezugriff über Tenant-Grenzen
-hinweg antwortet mit `404`, nicht mit `403`, aus dem oben genannten Grund.
+hinweg antwortet mit `404`, nicht mit `403`, aus dem oben genannten Grund. Ein
+`403` mit `STEP_UP_REQUIRED` bittet die Person, [zu bestätigen, dass sie es
+ist](#confirming-its-you), und es erneut zu versuchen.
 
 **Ein Run, der begann und dann scheiterte, nennt sich selbst.**
 `POST /agents/{id}/run` antwortet `502` mit `MODEL_CALL_FAILED`, wenn der

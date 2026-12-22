@@ -2,11 +2,18 @@ import { createTranslator } from "next-intl";
 import { describe, expect, it } from "vitest";
 
 import {
+  chooseParser,
   DEFAULT_IMAGE_PROMPT,
   DEFAULT_INGESTION_CONFIG,
+  hintOf,
+  INGESTION_FORM_FIELDS,
   ingestionOverride,
   ingestionProblems,
+  isConnectedParser,
   overrideSize,
+  PDF_PARSERS,
+  PYMUPDF_OUTPUT_FORMATS,
+  readsWithModel,
   sameIngestion,
   settleHiddenFields,
   toNumber,
@@ -247,6 +254,29 @@ describe("settleHiddenFields", () => {
     expect(settled.parse_timeout_seconds).toBe(DEFAULT_INGESTION_CONFIG.parse_timeout_seconds);
   });
 
+  it("puts a hidden picture-size pair back together when the minimum blocks the maximum", () => {
+    // A collection saved before the maximum existed may keep a minimum of 95; the
+    // maximum's default of 90 alone would still sit below it.
+    const settled = settleHiddenFields(
+      config({
+        describe_images: false,
+        image_description: {
+          ...DEFAULT_INGESTION_CONFIG.image_description,
+          min_image_area_percent: 95,
+        },
+      }),
+      t,
+    );
+
+    expect(settled.image_description.min_image_area_percent).toBe(
+      DEFAULT_INGESTION_CONFIG.image_description.min_image_area_percent,
+    );
+    expect(settled.image_description.max_image_area_percent).toBe(
+      DEFAULT_INGESTION_CONFIG.image_description.max_image_area_percent,
+    );
+    expect(ingestionProblems(settled, t)).toEqual({});
+  });
+
   it("settles an emptied image prompt once images are no longer described", () => {
     const settled = settleHiddenFields(
       config({
@@ -259,7 +289,375 @@ describe("settleHiddenFields", () => {
     expect(settled.image_description.prompt).toBe(DEFAULT_IMAGE_PROMPT);
   });
 
+  it("keeps a refused image prompt in view while PyMuPDF's OCR still reads with it", () => {
+    const settled = settleHiddenFields(
+      config({
+        pdf_parser: "pymupdf",
+        ocr: true,
+        describe_images: false,
+        image_description: { ...DEFAULT_INGESTION_CONFIG.image_description, prompt: "" },
+      }),
+      t,
+    );
+
+    expect(settled.image_description.prompt).toBe("");
+  });
+
   it("returns the same object when nothing hidden is refused", () => {
     expect(settleHiddenFields(DEFAULT_INGESTION_CONFIG, t)).toBe(DEFAULT_INGESTION_CONFIG);
+  });
+});
+
+describe("readsWithModel", () => {
+  it.each([
+    [{ describe_images: true }, true],
+    [{ pdf_parser: "pymupdf", ocr: true }, true],
+    [{ pdf_parser: "liteparse", ocr: true }, false],
+    [{ pdf_parser: "docling", ocr: true }, false],
+    [{ pdf_parser: "pymupdf", ocr: false }, false],
+  ] as const)("%o reads with a model: %s", (changes, expected) => {
+    expect(readsWithModel(config(changes))).toBe(expected);
+  });
+});
+
+describe("Docling options", () => {
+  it("starts with the API's defaults, so an old collection and a new one agree", () => {
+    expect(DEFAULT_INGESTION_CONFIG).toMatchObject({
+      parser_connection_id: null,
+      docling_ocr_languages: [],
+      docling_ocr_preset: "auto",
+      docling_table_mode: "accurate",
+    });
+  });
+
+  it("offers Docling, a vision model and a Markdown server beside the other three parsers", () => {
+    expect(PDF_PARSERS.map((choice) => choice.value)).toEqual([
+      "pymupdf",
+      "llamaparse",
+      "liteparse",
+      "docling",
+      "openai_vision",
+      "markdown_http",
+    ]);
+  });
+
+  it("refuses a language that is not two letters, and more than eight", () => {
+    expect(ingestionProblems(config({ docling_ocr_languages: ["de", "en"] }), t)).toEqual({});
+    expect(ingestionProblems(config({ docling_ocr_languages: ["deu"] }), t)).toHaveProperty(
+      "docling_ocr_languages",
+    );
+    expect(
+      ingestionProblems(
+        config({ docling_ocr_languages: ["aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "ii"] }),
+        t,
+      ),
+    ).toHaveProperty("docling_ocr_languages");
+  });
+
+  it("refuses a preset the API would", () => {
+    expect(ingestionProblems(config({ docling_ocr_preset: "Rapid OCR" }), t)).toHaveProperty(
+      "docling_ocr_preset",
+    );
+    expect(ingestionProblems(config({ docling_ocr_preset: "" }), t)).toHaveProperty(
+      "docling_ocr_preset",
+    );
+    expect(ingestionProblems(config({ docling_ocr_preset: "rapidocr" }), t)).toEqual({});
+  });
+
+  it("settles a refused Docling option when another parser is chosen", () => {
+    const settled = settleHiddenFields(
+      config({
+        pdf_parser: "pymupdf",
+        docling_ocr_preset: "Not Valid",
+        docling_ocr_languages: ["x"],
+      }),
+      t,
+    );
+
+    expect(settled.docling_ocr_preset).toBe("auto");
+    expect(settled.docling_ocr_languages).toEqual([]);
+  });
+
+  it("settles LiteParse's limits only when neither LiteParse nor Docling is chosen", () => {
+    const docling = config({ pdf_parser: "docling", max_pages: 0 });
+    expect(settleHiddenFields(docling, t)).toBe(docling);
+    expect(settleHiddenFields(config({ pdf_parser: "pymupdf", max_pages: 0 }), t).max_pages).toBe(
+      1000,
+    );
+  });
+
+  it("carries a changed language list and table mode in an override, not the connection", () => {
+    const base = config({ pdf_parser: "docling", parser_connection_id: "c-1" });
+    const override = ingestionOverride(base, {
+      ...base,
+      docling_ocr_languages: ["de"],
+      docling_table_mode: "fast",
+    });
+
+    expect(override).toEqual({ docling_ocr_languages: ["de"], docling_table_mode: "fast" });
+  });
+
+  it("compares language lists by content, not by identity", () => {
+    const a = config({ docling_ocr_languages: ["de", "en"] });
+    expect(sameIngestion(a, config({ docling_ocr_languages: ["de", "en"] }))).toBe(true);
+    expect(sameIngestion(a, config({ docling_ocr_languages: ["en", "de"] }))).toBe(false);
+    expect(ingestionOverride(a, config({ docling_ocr_languages: ["de", "en"] }))).toEqual({});
+  });
+});
+
+describe("the OCR switch under a parser that ignores it", () => {
+  it("is turned off when LlamaParse is chosen", () => {
+    const settled = settleHiddenFields(
+      { ...DEFAULT_INGESTION_CONFIG, pdf_parser: "llamaparse", ocr: true },
+      t,
+    );
+    expect(settled.ocr).toBe(false);
+  });
+
+  it("is kept where the parser reads it", () => {
+    for (const parser of ["pymupdf", "liteparse", "docling"] as const) {
+      const settled = settleHiddenFields(
+        { ...DEFAULT_INGESTION_CONFIG, pdf_parser: parser, ocr: true },
+        t,
+      );
+      expect(settled.ocr).toBe(true);
+    }
+  });
+});
+
+describe("PyMuPDF header and footer removal", () => {
+  it("is on by default, as in the API", () => {
+    expect(DEFAULT_INGESTION_CONFIG.pymupdf_remove_headers_footers).toBe(true);
+  });
+
+  it("switched off, is a change an override carries", () => {
+    const off = config({ pymupdf_remove_headers_footers: false });
+
+    expect(ingestionOverride(DEFAULT_INGESTION_CONFIG, off)).toEqual({
+      pymupdf_remove_headers_footers: false,
+    });
+    expect(sameIngestion(DEFAULT_INGESTION_CONFIG, off)).toBe(false);
+  });
+});
+
+describe("LiteParse header and footer removal", () => {
+  it("is on by default, as in the API, and switched off is a change an override carries", () => {
+    const off = config({ liteparse_remove_headers_footers: false });
+
+    expect(DEFAULT_INGESTION_CONFIG.liteparse_remove_headers_footers).toBe(true);
+    expect(ingestionOverride(DEFAULT_INGESTION_CONFIG, off)).toEqual({
+      liteparse_remove_headers_footers: false,
+    });
+  });
+});
+
+describe("PyMuPDF output format and minimum picture size", () => {
+  it("starts with the API's defaults", () => {
+    expect(DEFAULT_INGESTION_CONFIG.pymupdf_output_format).toBe("markdown");
+    expect(DEFAULT_INGESTION_CONFIG.image_description.min_image_area_percent).toBe(0.5);
+  });
+
+  it("carries a changed output format and a changed minimum into an override", () => {
+    expect(
+      ingestionOverride(DEFAULT_INGESTION_CONFIG, config({ pymupdf_output_format: "text" })),
+    ).toEqual({ pymupdf_output_format: "text" });
+    expect(
+      ingestionOverride(
+        DEFAULT_INGESTION_CONFIG,
+        config({
+          image_description: {
+            ...DEFAULT_INGESTION_CONFIG.image_description,
+            min_image_area_percent: 2,
+          },
+        }),
+      ),
+    ).toEqual({ image_description: { min_image_area_percent: 2 } });
+  });
+
+  it("sees both as changes", () => {
+    expect(sameIngestion(DEFAULT_INGESTION_CONFIG, config({ pymupdf_output_format: "text" }))).toBe(
+      false,
+    );
+    expect(
+      sameIngestion(
+        DEFAULT_INGESTION_CONFIG,
+        config({
+          image_description: {
+            ...DEFAULT_INGESTION_CONFIG.image_description,
+            min_image_area_percent: 0,
+          },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("starts the maximum at 90 and refuses one not above the minimum", () => {
+    expect(DEFAULT_INGESTION_CONFIG.image_description.max_image_area_percent).toBe(90);
+    const sizes = (min_image_area_percent: number, max_image_area_percent: number) =>
+      ingestionProblems(
+        config({
+          describe_images: true,
+          image_description: {
+            ...DEFAULT_INGESTION_CONFIG.image_description,
+            min_image_area_percent,
+            max_image_area_percent,
+          },
+        }),
+        t,
+      );
+    expect(sizes(5, 5)).toHaveProperty("max_image_area_percent");
+    expect(sizes(0.5, 101)).toHaveProperty("max_image_area_percent");
+    expect(sizes(0.5, 100)).not.toHaveProperty("max_image_area_percent");
+  });
+
+  it("carries a changed maximum in an override and compares it", () => {
+    const edited = config({
+      image_description: {
+        ...DEFAULT_INGESTION_CONFIG.image_description,
+        max_image_area_percent: 100,
+      },
+    });
+    expect(ingestionOverride(DEFAULT_INGESTION_CONFIG, edited)).toEqual({
+      image_description: { max_image_area_percent: 100 },
+    });
+    expect(sameIngestion(DEFAULT_INGESTION_CONFIG, edited)).toBe(false);
+  });
+
+  it.each([-1, 100.5, Number.NaN])("refuses a minimum of %s", (min_image_area_percent) => {
+    const problems = ingestionProblems(
+      config({
+        describe_images: true,
+        image_description: {
+          ...DEFAULT_INGESTION_CONFIG.image_description,
+          min_image_area_percent,
+        },
+      }),
+      t,
+    );
+    expect(problems).toHaveProperty("min_image_area_percent");
+  });
+
+  it.each([0, 0.5, 99])(
+    "accepts a minimum of %s below a maximum of 100",
+    (min_image_area_percent) => {
+      expect(
+        ingestionProblems(
+          config({
+            image_description: {
+              ...DEFAULT_INGESTION_CONFIG.image_description,
+              min_image_area_percent,
+              max_image_area_percent: 100,
+            },
+          }),
+          t,
+        ),
+      ).toEqual({});
+    },
+  );
+
+  it("settles a refused minimum when it is no longer shown", () => {
+    const refused = {
+      ...DEFAULT_INGESTION_CONFIG.image_description,
+      min_image_area_percent: 500,
+    };
+    for (const changes of [
+      { describe_images: false },
+      { describe_images: true, pdf_parser: "llamaparse" as const },
+    ]) {
+      const settled = settleHiddenFields(config({ ...changes, image_description: refused }), t);
+      expect(settled.image_description.min_image_area_percent).toBe(0.5);
+    }
+  });
+
+  it("leaves a refused minimum alone while PyMuPDF shows it", () => {
+    const settled = settleHiddenFields(
+      config({
+        describe_images: true,
+        image_description: {
+          ...DEFAULT_INGESTION_CONFIG.image_description,
+          min_image_area_percent: 500,
+        },
+      }),
+      t,
+    );
+    expect(settled.image_description.min_image_area_percent).toBe(500);
+  });
+
+  it("routes a server refusal to the input", () => {
+    expect(INGESTION_FORM_FIELDS).toContain("min_image_area_percent");
+    expect(INGESTION_FORM_FIELDS).toContain("pymupdf_output_format");
+  });
+});
+
+describe("settling a hidden minimum picture size", () => {
+  it.each([
+    ["pymupdf", "min_image_area_percent", false],
+    ["liteparse", "min_image_area_percent", false],
+    ["docling", "min_image_area_percent", false],
+    ["llamaparse", "min_image_area_percent", true],
+  ] as const)(
+    "settles a refused minimum under %s only when hidden",
+    (pdf_parser, field, hidden) => {
+      const settled = settleHiddenFields(
+        config({
+          pdf_parser,
+          describe_images: true,
+          image_description: { ...DEFAULT_INGESTION_CONFIG.image_description, [field]: 500 },
+        }),
+        t,
+      );
+      expect(settled.image_description[field]).toBe(hidden ? 0.5 : 500);
+    },
+  );
+});
+
+describe("a choice's hint", () => {
+  it("is the translated hint of a known choice, and nothing for one this build does not know", () => {
+    expect(hintOf(PYMUPDF_OUTPUT_FORMATS, "text", t)).toBe(t("pymupdfFormatTextHint"));
+    expect(hintOf(PYMUPDF_OUTPUT_FORMATS, "html", t)).toBe("");
+  });
+});
+
+describe("the connected parsers", () => {
+  it("are the three that convert through a connection", () => {
+    expect(PDF_PARSERS.map((choice) => choice.value).filter(isConnectedParser)).toEqual([
+      "docling",
+      "openai_vision",
+      "markdown_http",
+    ]);
+  });
+
+  it("forget a connection when another connected parser is chosen", () => {
+    const docling = config({ pdf_parser: "docling", parser_connection_id: "d-1" });
+
+    expect(chooseParser(docling, "openai_vision", t).parser_connection_id).toBeNull();
+    // Leaving for a parser with no connection keeps it, so coming back finds it.
+    expect(chooseParser(docling, "pymupdf", t).parser_connection_id).toBe("d-1");
+    expect(chooseParser(docling, "docling", t).parser_connection_id).toBe("d-1");
+  });
+
+  it("refuse a page prompt longer than the API takes, and drop it once hidden", () => {
+    const long = "x".repeat(4001);
+    const vision = config({ pdf_parser: "openai_vision", vision_prompt: long });
+
+    expect(ingestionProblems(vision, t)).toHaveProperty("vision_prompt");
+    expect(chooseParser(vision, "pymupdf", t).vision_prompt).toBeNull();
+  });
+
+  it("never carry the connection or the page prompt into an upload's override", () => {
+    const base = config({ pdf_parser: "openai_vision", parser_connection_id: "v-1" });
+
+    expect(
+      ingestionOverride(base, { ...base, parser_connection_id: "v-2", vision_prompt: "Read it" }),
+    ).toEqual({});
+  });
+
+  it("keep the render resolution for a vision model and the OCR language for a Markdown server", () => {
+    const dpi = config({ pdf_parser: "openai_vision", liteparse_dpi: 1 });
+    const language = config({ pdf_parser: "markdown_http", ocr: true, ocr_language: "pl" });
+
+    expect(settleHiddenFields(dpi, t).liteparse_dpi).toBe(1);
+    expect(settleHiddenFields(language, t).ocr_language).toBe("pl");
+    expect(settleHiddenFields({ ...language, ocr: false }, t).ocr_language).toBe("eng");
   });
 });

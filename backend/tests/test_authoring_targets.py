@@ -50,7 +50,7 @@ ANSWERS = {
         "new_skills",
         "skill_problems",
     },
-    SkillProblem: {"skill", "problem", "evidence", "criteria"},
+    SkillProblem: {"skill", "problem", "skill_line", "evidence", "criteria"},
     NewSkillChange: {"name", "description", "content", "rationale", "evidence"},
     VerifyReport: {"findings", "instructions", "tools", "fields"},
     FieldChange: {"path", "op", "value", "rationale", "expected_effect", "evidence"},
@@ -131,7 +131,15 @@ def test_a_hunk_changes_instructions_a_tool_one_allowed_field_or_a_skill_body_on
         "kind IN ('instructions', 'tool_override', 'spec_field', 'create_skill', "
         "'skill_body', 'skill_description')"
     )
-    assert set(ToolOverride.model_fields) == {"name", "description"}
+    # A tool change proposes prompt surface only; who sees the tool's calls is not in it.
+    assert set(ToolChange.model_fields) == {
+        "capability_id",
+        "tool_id",
+        "name",
+        "description",
+        "rationale",
+        "evidence",
+    }
     assert {op.value for op in FieldOp} == {"set", "add", "remove"}
 
 
@@ -148,7 +156,9 @@ def test_it_improves_an_agent_a_skill_or_a_context_file_and_nothing_else():
 def test_a_context_file_change_carries_only_the_file_s_description_and_body():
     """Whatever else a context file holds - its name, mode, visibility, whether it is
     on - is not something a proposal can hold, so applying one cannot change it."""
-    bookkeeping = {"id", "organization_id", "created_at", "updated_at"}
+    # The library revision records which bundled release was proposed; it is
+    # assigned by the installer, never supplied by the authoring model.
+    bookkeeping = {"id", "organization_id", "created_at", "updated_at", "library_revision"}
     shared = set(ContextProposal.__table__.columns.keys()) & set(
         ContextFile.__table__.columns.keys()
     )
@@ -186,6 +196,7 @@ def test_a_configuration_is_a_target_only_where_the_capability_opts_in():
         "knowledge",
         "media",
         "planning",
+        "run_limits",
         "system_reminders",
         "thinking",
         "tool_output_limits",
@@ -204,7 +215,7 @@ def test_a_configuration_is_a_target_only_where_the_capability_opts_in():
             "add",
             {"id": "web_fetch", "config": {"allowed_domains": ["example.com"]}},
         )
-        == "not_a_target"
+        == "reaches_network"
     )
     assert authoring_fields.standing_refusal("capabilities/web_fetch/config", "set", {}, {}) == (
         "not_a_target"
@@ -230,7 +241,8 @@ def test_subagents_are_never_added_or_reconfigured():
         "not_a_target"
     )
     assert (
-        authoring_fields.stage(spec, "capabilities", "add", {"id": "subagents"}) == "not_a_target"
+        authoring_fields.stage(spec, "capabilities", "add", {"id": "subagents"})
+        == "reaches_network"
     )
     assert authoring_fields.standing_refusal("capabilities/subagents/config", "set", {}, {}) == (
         "not_a_target"

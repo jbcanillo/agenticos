@@ -8,6 +8,7 @@ import { TriggerFormDialog } from "./trigger-form-dialog";
 import { apiClient } from "@/lib/api-client";
 import { useAuthStore } from "@/stores";
 import type { TriggerTemplate } from "@/types/trigger-templates";
+import { routineAccessFixture } from "@/test-utils/routine-access";
 
 vi.mock("@/lib/api-client", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api-client")>("@/lib/api-client");
@@ -45,17 +46,8 @@ const WEEKLY: TriggerTemplate = {
 
 function serve(templates: TriggerTemplate[] = [DAILY, WEEKLY]) {
   vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
-    if (path.endsWith("/sources"))
-      return {
-        current: true,
-        review_token: "sources",
-        version_id: "v1",
-        resources: [],
-        accounts: [],
-        unavailable_sources: [],
-      };
-    if (path.endsWith("/action-consents"))
-      return { can_waive: true, review_token: "actions", items: [] };
+    if (path === "/me/permissions") return { permissions: [] };
+    if (path.endsWith("/access")) return routineAccessFixture();
     if (path === "/trigger-templates") return { items: templates, total: templates.length };
     if (path === "/agents") {
       return { items: [{ id: "a1", name: "Analyst", status: "published" }], total: 1 };
@@ -74,8 +66,7 @@ beforeEach(() => {
 async function open() {
   render(<TriggerFormDialog agentId="a1" open onOpenChange={vi.fn()} />, { wrapper });
   const dialog = within(await screen.findByRole("dialog"));
-  // Past the configure step - the templates live with the message they prefill.
-  await userEvent.click(dialog.getByRole("button", { name: "Continue" }));
+  await userEvent.click(dialog.getByText("Advanced options"));
   return dialog;
 }
 
@@ -92,15 +83,14 @@ describe("New-schedule template picker", () => {
 
     await user.click(dialog.getByRole("button", { name: "Start from a template" }));
     await user.click(await screen.findByRole("button", { name: /Daily standup/ }));
-    await user.click(dialog.getByRole("button", { name: "Continue" }));
     // The schedule step's interval builder reads the template's cadence: one day.
     expect(dialog.getByLabelText<HTMLInputElement>("Run every").value).toBe("1");
 
     await user.click(dialog.getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith("/agents/a1/triggers", {
-      review_before_activation: true,
-      is_active: false,
+      chat_mode: "shared",
+      runs_as_creator: true,
       prompt: "Summarise what happened overnight.",
       name: "Daily standup",
       trigger_type: "schedule",
@@ -126,12 +116,11 @@ describe("New-schedule template picker", () => {
     await user.click(await screen.findByRole("button", { name: /Daily standup/ }));
     await user.click(dialog.getByRole("button", { name: "Start from a template" }));
     await user.click(screen.getByRole("button", { name: /Weekly report/ }));
-    await user.click(dialog.getByRole("button", { name: "Continue" }));
     await user.click(dialog.getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith("/agents/a1/triggers", {
-      review_before_activation: true,
-      is_active: false,
+      chat_mode: "shared",
+      runs_as_creator: true,
       prompt: "Write this week's report.",
       name: "Weekly report",
       trigger_type: "schedule",
@@ -159,8 +148,6 @@ describe("New-schedule template picker", () => {
     );
     const dialog = within(await screen.findByRole("dialog"));
 
-    await user.click(dialog.getByRole("button", { name: "Continue" }));
-    await user.click(dialog.getByRole("button", { name: "Continue" }));
     await user.click(dialog.getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith(
@@ -185,10 +172,9 @@ describe("New-schedule template picker", () => {
     const dialog = within(await screen.findByRole("dialog"));
 
     await user.type(dialog.getByLabelText("Name"), "Board update");
-    await user.click(dialog.getByRole("button", { name: "Continue" }));
+    await user.click(dialog.getByText("Advanced options"));
     await user.click(dialog.getByRole("button", { name: "Start from a template" }));
     await user.click(await screen.findByRole("button", { name: /Weekly report/ }));
-    await user.click(dialog.getByRole("button", { name: "Continue" }));
     await user.click(dialog.getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith(
@@ -204,17 +190,16 @@ describe("New-schedule template picker", () => {
     await user.click(dialog.getByRole("button", { name: "Start from a template" }));
     await user.click(await screen.findByRole("button", { name: /Daily standup/ }));
     // The task step can advance once a template fills the prompt.
-    expect(dialog.getByRole("button", { name: "Continue" })).toBeEnabled();
+    expect(dialog.getByRole("button", { name: "Create" })).toBeEnabled();
 
     await user.click(dialog.getByRole("button", { name: "Start from a template" }));
     await user.click(screen.getByRole("button", { name: /Start from scratch/ }));
     // Back to a blank message, so there is nothing to continue with yet.
-    expect(dialog.getByRole("button", { name: "Continue" })).toBeDisabled();
+    expect(dialog.getByRole("button", { name: "Create" })).toBeDisabled();
     expect(dialog.getByRole("button", { name: "Start from a template" })).toHaveTextContent(
       "Start from a template",
     );
     // The name the template wrote goes with it.
-    await user.click(dialog.getByRole("button", { name: "Back" }));
     expect(dialog.getByLabelText<HTMLInputElement>("Name").value).toBe("");
   });
 

@@ -11,7 +11,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.agents.mcp_oauth import OAuthError
-from app.api.deps import CurrentUser, McpConnectionSvc, OptionalCurrentUser, key_needs
+from app.api.deps import (
+    Auth,
+    CurrentUser,
+    McpConnectionSvc,
+    McpPolicyOrg,
+    OptionalCurrentUser,
+    key_needs,
+)
 from app.api.public_api import PUBLIC
 from app.core.exceptions import NotFoundError
 from app.core.permissions import Perm
@@ -58,9 +65,12 @@ async def create_mcp_connection(
     data: McpConnectionCreate,
     service: McpConnectionSvc,
     user: CurrentUser,
+    organization_id: McpPolicyOrg,
 ) -> Any:
     """Add an MCP server connection. The URL is SSRF-validated."""
-    db_connection = await service.create(user_id=user.id, data=data)
+    db_connection = await service.create(
+        user_id=user.id, organization_id=organization_id, data=data
+    )
     return McpConnectionRead.from_model(db_connection)
 
 
@@ -70,9 +80,12 @@ async def update_mcp_connection(
     data: McpConnectionUpdate,
     service: McpConnectionSvc,
     user: CurrentUser,
+    organization_id: McpPolicyOrg,
 ) -> Any:
     """Patch a connection. `auth_token: ""` clears the stored token."""
-    db_connection = await service.update(user_id=user.id, connection_id=connection_id, data=data)
+    db_connection = await service.update(
+        user_id=user.id, organization_id=organization_id, connection_id=connection_id, data=data
+    )
     return McpConnectionRead.from_model(db_connection)
 
 
@@ -88,27 +101,26 @@ async def delete_mcp_connection(
 
 
 @router.post("/probe", response_model=McpSignInProbeResult)
-async def probe_mcp_sign_in(
-    data: McpSignInProbe, service: McpConnectionSvc, user: CurrentUser
-) -> Any:
+async def probe_mcp_sign_in(data: McpSignInProbe, service: McpConnectionSvc, ctx: Auth) -> Any:
     """Whether a server added by its address supports OAuth sign-in (#2073).
 
     Runs the discovery a sign-in would, registering nothing. A server that answers
     with no OAuth metadata is `sign_in: false` - a token or no credential, then.
     """
-    return await service.probe_sign_in(data.url)
+    return await service.probe_sign_in(data.url, ctx)
 
 
 @router.post("/oauth/start", response_model=McpOAuthStartResult)
 async def start_mcp_oauth(
     data: McpOAuthStart,
     service: McpConnectionSvc,
-    user: CurrentUser,
+    ctx: Auth,
 ) -> Any:
     """Begin the OAuth flow; returns the provider consent URL to redirect to."""
     try:
         authorization_url = await service.oauth_start(
-            user_id=user.id,
+            user_id=ctx.subject_id,
+            ctx=ctx,
             name=data.name,
             url=data.url,
             catalog_key=data.catalog_key,
@@ -159,9 +171,12 @@ async def test_mcp_connection(
     connection_id: UUID,
     service: McpConnectionSvc,
     user: CurrentUser,
+    organization_id: McpPolicyOrg,
 ) -> Any:
     """Probe the server and return its tool list; persists last_status."""
-    _connection, tools, error = await service.test(user_id=user.id, connection_id=connection_id)
+    _connection, tools, error = await service.test(
+        user_id=user.id, organization_id=organization_id, connection_id=connection_id
+    )
     return McpConnectionTestResult(
         ok=error is None,
         error=error,

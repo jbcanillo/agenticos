@@ -31,7 +31,11 @@ class ProjectCreate(AudienceChoice):
     )
     backend: Literal["auto", "service", "state"] = Field(
         default="auto",
-        description="Automatic sandbox selection, a service container, or stored files without a shell",
+        description=(
+            "Automatic pins the organization's default sandbox at creation, "
+            "falling back to stored files if none is configured. "
+            "Use state for files only or service to require a container."
+        ),
     )
     sandbox_connection_id: UUID | None = Field(
         default=None, description="The organization's sandbox connection; omitted uses its default"
@@ -115,6 +119,10 @@ class ProjectRead(BaseSchema):
     )
     shared_groups: list[str] = Field(default_factory=list)
     can_use: bool = Field(default=False, description="Whether the caller may chat and add files")
+    can_edit_task_board: bool | None = Field(
+        default=None,
+        description="Whether the caller has task board edit access through the role or a grant. Null in project lists.",
+    )
     can_edit: bool = Field(
         default=False, description="Whether the caller may change, share or delete it"
     )
@@ -147,3 +155,26 @@ class ProjectFileEdit(BaseSchema):
     model_config = {"str_strip_whitespace": False}
     content: str = Field(max_length=1_048_576)
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+ProjectExecutionStatus = Literal[
+    "ready",
+    "transport_unchecked",
+    "files_only",
+    "private_workspace_required",
+    "docker_required",
+    "mounts_disabled",
+    "connection_unavailable",
+    "gateway_unavailable",
+    "new_conversation_required",
+]
+
+
+class ProjectExecutionReadiness(BaseSchema):
+    """Safe configuration and transport status; each operation still reauthorizes its lease.
+
+    No connection address, agent spec, host path or credential is disclosed.
+    """
+
+    status: ProjectExecutionStatus
+    result_directory: Literal["PROJECT_DIR"] = "PROJECT_DIR"

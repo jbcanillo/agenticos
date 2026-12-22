@@ -34,7 +34,7 @@ describe("the composer's attachment row", () => {
       </AttachmentRow>,
     );
 
-    expect(screen.getByText("20 files")).toBeVisible();
+    expect(screen.getByRole("group", { name: "20 files" })).toBeVisible();
   });
 
   it("counts one file as one file", () => {
@@ -44,7 +44,7 @@ describe("the composer's attachment row", () => {
       </AttachmentRow>,
     );
 
-    expect(screen.getByText("1 file")).toBeVisible();
+    expect(screen.getByRole("group", { name: "1 file" })).toBeVisible();
   });
 
   it("offers no arrows when everything already fits", () => {
@@ -60,6 +60,32 @@ describe("the composer's attachment row", () => {
     );
 
     expect(screen.queryByRole("button", { name: "Later attachments" })).toBeNull();
+  });
+
+  it("measures fixed-width cards when their count changes, not on every keystroke", () => {
+    const width = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(224);
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(390);
+    const { rerender } = render(
+      <AttachmentRow count={1}>
+        <span>uploading</span>
+      </AttachmentRow>,
+    );
+    width.mockClear();
+    rerender(
+      <AttachmentRow count={1}>
+        <span>report.csv</span>
+      </AttachmentRow>,
+    );
+    expect(width).not.toHaveBeenCalled();
+
+    width.mockReturnValue(456);
+    rerender(
+      <AttachmentRow count={2}>
+        <span>report.csv</span>
+        <span>notes.txt</span>
+      </AttachmentRow>,
+    );
+    expect(screen.getByRole("button", { name: "Later attachments" })).toBeVisible();
   });
 
   it("offers arrows once there is more than fits, and pages by a card", async () => {

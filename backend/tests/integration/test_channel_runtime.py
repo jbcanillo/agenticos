@@ -149,7 +149,7 @@ async def test_steering_consumes_only_the_same_senders_unstarted_messages(db: As
     assert [item.id for item in additions] == [first_id]
     assert first_id is not None
     run_id = uuid4()
-    await jobs.finish_channel_addition(db, job_id=first_id, run_id=run_id)
+    await jobs.finish_run_addition(db, job_id=first_id, run_id=run_id)
     assert not await jobs.queued_channel_additions(
         db, organization_id=organization_id, concurrency_key="thread", sender="alice"
     )
@@ -238,8 +238,9 @@ async def test_consumed_native_receipts_survive_compaction(db: AsyncSession) -> 
     assert not await ConversationService(db).model_history(conversation.id, limit=200)
 
 
+@pytest.mark.parametrize("kind", ["process-channel-message", "process-channel-press"])
 async def test_erasure_removes_durable_messages_from_the_linked_native_sender(
-    db: AsyncSession,
+    db: AsyncSession, kind: str
 ) -> None:
     from sqlalchemy import select
 
@@ -251,13 +252,13 @@ async def test_erasure_removes_durable_messages_from_the_linked_native_sender(
     await db.flush()
     db.add(ChannelIdentity(platform="mattermost", platform_user_id="alice", user_id=user.id))
     own = BackgroundJob(
-        kind="process-channel-message",
+        kind=kind,
         pool="agent",
         max_attempts=1,
         payload={"platform": "mattermost", "platform_user_id": "alice", "text": "private words"},
     )
     other = BackgroundJob(
-        kind="process-channel-message",
+        kind=kind,
         pool="agent",
         max_attempts=1,
         payload={"platform": "mattermost", "platform_user_id": "bob", "text": "other words"},

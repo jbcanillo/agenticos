@@ -10,7 +10,7 @@ import { useDesktopSmoothScroll } from "@/hooks/use-desktop-smooth-scroll";
 import { notificationSummary } from "@/lib/notification-summary";
 import { useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 
 import { useAssistantSignals } from "@/hooks/use-assistant-signals";
 import { useShellEvent } from "@/hooks/use-desktop";
@@ -68,6 +68,7 @@ export function DesktopBridge() {
 function Bridge({ shell }: { shell: ShellInfo }) {
   const t = useTranslations("desktop.notifications");
   const tNotifications = useTranslations("notifications");
+  const locale = useLocale();
   const tStop = useTranslations("improvement.stop");
   const router = useRouter();
   const { can } = usePermissions();
@@ -75,8 +76,11 @@ function Bridge({ shell }: { shell: ShellInfo }) {
   const sendNotice = delivery.send;
   const canDecide = can(Perm.approvalsDecide);
   const { pendingApprovals } = useAssistantSignals();
-  const unread = useUnreadNotificationCount();
-  const { approvals, decide } = useApprovals({ enabled: canDecide });
+  // Both keep polling while the window is hidden: closing it to the tray hides
+  // the page, and a query that waits for the page to show again would notify
+  // nothing until the person had already opened the app (#62).
+  const unread = useUnreadNotificationCount(true, true);
+  const { approvals, decide } = useApprovals({ enabled: canDecide, refetchInBackground: true });
   const requestIntent = useComposerIntentStore((state) => state.request);
   const openShared = useOpenShared();
   // The newest inbox page, re-read whenever the unread count moves.
@@ -155,13 +159,13 @@ function Bridge({ shell }: { shell: ShellInfo }) {
         {
           kind: "inbox",
           title: row.agent?.name ?? t("inboxTitle"),
-          body: notificationSummary(row, tNotifications, tStop),
+          body: notificationSummary(row, tNotifications, tStop, locale),
           path: notificationPath(row),
         },
         row.event_type,
       ).catch((error: unknown) => reportShellFailure("could not notify", error));
     }
-  }, [inbox, t, tNotifications, tStop, sendNotice]);
+  }, [inbox, t, tNotifications, tStop, sendNotice, locale]);
 
   useShellEvent("desktop:question", (value) => {
     if (

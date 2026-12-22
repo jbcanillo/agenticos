@@ -15,7 +15,7 @@ import type { Permission } from "@/types/permissions";
  * `chat-model-picker.test.tsx` covers what the control does with the hooks
  * stubbed out; this covers the one thing a stubbed hook cannot answer - whether
  * the permission the API enforces is the permission this component reads. The
- * form creates an organization-wide model profile, which is `connections:manage`,
+ * form creates an organization-wide model profile, which is `models:manage`,
  * and opening a conversation is not (#419).
  */
 
@@ -28,7 +28,7 @@ vi.mock("@/lib/api-client", async () => {
 });
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
-/** A model somebody with `connections:manage` already registered for the org. */
+/** A model somebody with `models:manage` already registered for the org. */
 const PROFILE = {
   id: "p-1",
   label: "Team gpt-5",
@@ -63,6 +63,14 @@ const SECRETS = {
       hint: "1234",
       purpose: "openai",
     },
+    {
+      id: "s-research",
+      name: "Research account",
+      description: null,
+      kind: "api_key",
+      hint: "5678",
+      purpose: "openai",
+    },
   ],
   total: 1,
 };
@@ -82,7 +90,7 @@ function serve(permissions: Permission[]) {
     // Readable on `agents:view`, so it is populated for both callers below.
     if (path === "/providers/model-profiles") return { items: [PROFILE], total: 1 };
     if (path === "/providers/catalog") return { items: [], total: 0 };
-    if (path === "/providers/openai/models") return { items: [], total: 0, source: null };
+    if (path.startsWith("/providers/openai/models")) return { items: [], total: 0, source: "live" };
     if (path === "/secrets") return SECRETS;
     if (path === "/secrets/kinds") return { items: [], total: 0 };
     if (path === "/secrets/purposes") return PURPOSES;
@@ -125,14 +133,63 @@ beforeEach(() => {
 });
 
 describe("who may move this conversation onto another model", () => {
-  it("offers the whole form to a caller holding connections:manage", async () => {
-    await mount([Perm.agentsView, Perm.connectionsManage]);
+  it("refreshes the legacy form catalog using the selected provider and Vault key", async () => {
+    await mount([Perm.agentsView, Perm.modelsManage, Perm.secretsView]);
+    await userEvent.click(screen.getByRole("button", { name: "Change model" }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Provider" }));
+    await userEvent.click(screen.getByRole("option", { name: /OpenAI/ }));
+    await userEvent.click(await screen.findByRole("combobox", { name: "Key" }));
+    await userEvent.click(screen.getByRole("option", { name: /Research account/ }));
+    await userEvent.click(screen.getByLabelText("Model"));
+    await userEvent.click(await screen.findByRole("button", { name: "Refresh models" }));
+    await waitFor(() =>
+      expect(apiClient.get).toHaveBeenCalledWith(
+        "/providers/openai/models?secret_id=s-research&refresh=true",
+      ),
+    );
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed legacy refresh and retries without changing the chosen model", async () => {
+    const onChange = await mount([Perm.agentsView, Perm.modelsManage, Perm.secretsView]);
+    await userEvent.click(screen.getByRole("button", { name: "Change model" }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Provider" }));
+    await userEvent.click(screen.getByRole("option", { name: /OpenAI/ }));
+    await userEvent.click(screen.getByLabelText("Model"));
+    await userEvent.type(screen.getByPlaceholderText("Search models…"), "gpt-5");
+    await userEvent.click(screen.getByText("not in the list"));
+    const get = vi.mocked(apiClient.get).getMockImplementation();
+    if (!get) throw new Error("Expected provider fixture");
+    let failed = true;
+    vi.mocked(apiClient.get).mockImplementation(async (path) => {
+      if (path.includes("refresh=true") && failed) throw new Error("provider offline");
+      return get(path);
+    });
+    await userEvent.click(screen.getByLabelText("Model"));
+    await userEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+    // The model list is a modal popover: the rest of the form, the failure
+    // included, is hidden from assistive technology until the list closes.
+    await userEvent.keyboard("{Escape}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("catalog could not be refreshed");
+    expect(screen.getByLabelText("Model")).toHaveTextContent("gpt-5");
+    expect(onChange).not.toHaveBeenCalled();
+    failed = false;
+    await userEvent.click(screen.getByLabelText("Model"));
+    await userEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert", { hidden: true })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByLabelText("Model")).toHaveTextContent("gpt-5");
+  });
+
+  it("offers the whole form to a caller holding models:manage", async () => {
+    await mount([Perm.agentsView, Perm.modelsManage]);
     await userEvent.click(screen.getByRole("button", { name: "Change model" }));
 
     expect(screen.getByRole("combobox", { name: "Provider" })).toBeInTheDocument();
     expect(screen.getByLabelText("Model")).toBeInTheDocument();
     expect(submit()).toBeInTheDocument();
-    expect(screen.queryByText(/permission you do not hold/)).toBeNull();
+    expect(screen.queryByText(/can manage this organization’s models/)).toBeNull();
   });
 
   it("offers none of the fields without, but still says what it runs on", async () => {
@@ -143,7 +200,7 @@ describe("who may move this conversation onto another model", () => {
     expect(screen.queryByRole("combobox", { name: "Provider" })).toBeNull();
     expect(screen.queryByLabelText("Model")).toBeNull();
     expect(submit()).toBeNull();
-    expect(screen.getByText(/permission you do not hold/)).toBeInTheDocument();
+    expect(screen.getByText(/can manage this organization’s models/)).toBeInTheDocument();
     // Reading which model the conversation runs on is agents:view, not the
     // permission being refused - so the model is shown even here.
     expect(screen.getByText("Claude Sonnet")).toBeInTheDocument();
@@ -156,7 +213,7 @@ describe("who may move this conversation onto another model", () => {
     // gate must not have turned a read into a write: a provider and model that
     // match an existing profile select it, and `POST /providers/model-profiles`
     // is never sent.
-    const onChange = await mount([Perm.agentsView, Perm.connectionsManage]);
+    const onChange = await mount([Perm.agentsView, Perm.modelsManage]);
     await userEvent.click(screen.getByRole("button", { name: "Change model" }));
 
     await userEvent.click(screen.getByRole("combobox", { name: "Provider" }));
@@ -168,5 +225,157 @@ describe("who may move this conversation onto another model", () => {
 
     expect(onChange).toHaveBeenCalledWith("p-1");
     expect(apiClient.post).not.toHaveBeenCalled();
+  });
+});
+
+it("opens the requested setup catalog without choosing or creating a model", async () => {
+  serve([Perm.modelsManage]);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const changed = vi.fn();
+  render(
+    <QueryClientProvider client={client}>
+      <ChatModelPicker
+        presentation="library"
+        defaultProviderId="openai"
+        value={null}
+        agentModel={null}
+        onChange={changed}
+      />
+    </QueryClientProvider>,
+  );
+  const provider = await screen.findByRole("button", { name: "OpenAI" });
+  expect(provider).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() => expect(apiClient.get).toHaveBeenCalledWith("/providers/openai/models"));
+  expect(changed).not.toHaveBeenCalled();
+  expect(apiClient.post).not.toHaveBeenCalled();
+});
+
+describe("a Stav.ai model keeps the conversation's region (#3526)", () => {
+  /** The agent runs on an EEA only Stav.ai profile. */
+  const STAV_PROFILE = {
+    id: "p-stav",
+    label: "Stav · deepseek",
+    provider: "stav",
+    model: "deepseek-ai/deepseek-v4-flash-0731",
+    secret_id: "s-stav",
+    region: "eea",
+    api: "chat",
+    params: {},
+    fallback_profile_ids: [],
+  };
+
+  function serveStav() {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === "/me/permissions")
+        return {
+          organization_id: "org-1",
+          role: "operator",
+          is_app_admin: false,
+          permissions: [Perm.agentsView, Perm.modelsManage, Perm.secretsView].map((permission) => ({
+            permission,
+            scope: "all",
+          })),
+        };
+      if (path === "/providers/model-profiles") return { items: [STAV_PROFILE], total: 1 };
+      if (path === "/providers/catalog")
+        return {
+          items: [
+            {
+              id: "stav",
+              name: "Stav.ai",
+              supports_base_url: true,
+              requires_base_url: false,
+              apis: ["chat", "responses"],
+              native_api: "chat",
+              regions: ["eu", "eea", "global"],
+              api_from_model: true,
+            },
+          ],
+          total: 1,
+        };
+      if (path.startsWith("/providers/stav/models"))
+        return {
+          items: [{ id: "mistralai/mistral-small-4", name: "Mistral Small 4" }],
+          total: 1,
+          source: "live",
+        };
+      if (path === "/secrets")
+        return {
+          items: [
+            {
+              id: "s-stav",
+              name: "Stav",
+              description: null,
+              kind: "api_key",
+              hint: "1234",
+              purpose: "stav",
+            },
+          ],
+          total: 1,
+        };
+      if (path === "/secrets/kinds") return { items: [], total: 0 };
+      if (path === "/secrets/purposes")
+        return {
+          items: [
+            {
+              id: "stav",
+              label: "Stav.ai",
+              category: "model_provider",
+              kind: "api_key",
+              help_url: null,
+              description: "",
+            },
+          ],
+          total: 1,
+        };
+      throw new Error(`unexpected GET ${path}`);
+    });
+  }
+
+  it("lists and creates in the current profile's region", async () => {
+    serveStav();
+    vi.mocked(apiClient.post).mockResolvedValue({
+      ...STAV_PROFILE,
+      id: "p-new",
+      model: "mistralai/mistral-small-4",
+      chat_capable: true,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <ChatModelPicker
+          value={null}
+          agentModel={{
+            profile_id: "p-stav",
+            provider: "stav",
+            model: STAV_PROFILE.model,
+            label: STAV_PROFILE.label,
+          }}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Change model" }));
+
+    await waitFor(() =>
+      expect(apiClient.get).toHaveBeenCalledWith(
+        "/providers/stav/models?region=eea&secret_id=s-stav",
+      ),
+    );
+
+    await userEvent.click(screen.getByLabelText("Model"));
+    await userEvent.click(await screen.findByRole("option", { name: /Mistral Small 4/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Run on this model" }));
+
+    await waitFor(() =>
+      expect(apiClient.post).toHaveBeenCalledWith(
+        "/providers/model-profiles",
+        expect.objectContaining({ provider: "stav", region: "eea" }),
+      ),
+    );
   });
 });

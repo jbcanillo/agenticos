@@ -22,6 +22,7 @@ from app.api.deps import (
     InvitationStagingSvc,
     InvitationSvc,
     PathOrgAuth,
+    RecentSignInUnlessKey,
     enforce_auth_limit,
     require_in_path_org,
 )
@@ -39,6 +40,7 @@ from app.schemas.organization import (
     InvitationStageRequest,
     InviteLinkCreate,
     ReceivedInvitation,
+    StagedInvitationPreview,
 )
 
 org_router = APIRouter(dependencies=[PUBLIC])
@@ -51,7 +53,10 @@ token_router = APIRouter()
     status_code=status.HTTP_201_CREATED,
     # An invitation assigns a role, so it needs what a role change needs: a key
     # narrowed to membership work must not invite an Admin.
-    dependencies=[Depends(require_in_path_org(Perm.MEMBERS_MANAGE, Perm.ROLES_MANAGE))],
+    dependencies=[
+        Depends(require_in_path_org(Perm.MEMBERS_MANAGE, Perm.ROLES_MANAGE)),
+        RecentSignInUnlessKey,
+    ],
 )
 async def create_invitation(
     org_id: UUID,
@@ -70,13 +75,15 @@ async def create_invitation(
     nobody (#1484).
     """
     invite, delivered = await service.invite(
-        org_id, data.email, data.role, requester_id=ctx.subject_id
+        org_id, data.email, data.role, ctx, custom_role_id=data.custom_role_id
     )
     return InvitationCreated(
         id=invite.id,
         organization_id=invite.organization_id,
         email=invite.email,
         role=invite.role,
+        custom_role_id=invite.custom_role_id,
+        custom_role_name=invite.custom_role.name if invite.custom_role else None,
         status=invite.status,
         invitation_token=invite.token,
         email_delivered=delivered,
@@ -91,7 +98,10 @@ async def create_invitation(
     status_code=status.HTTP_201_CREATED,
     # An invitation assigns a role, so it needs what a role change needs: a key
     # narrowed to membership work must not invite an Admin.
-    dependencies=[Depends(require_in_path_org(Perm.MEMBERS_MANAGE, Perm.ROLES_MANAGE))],
+    dependencies=[
+        Depends(require_in_path_org(Perm.MEMBERS_MANAGE, Perm.ROLES_MANAGE)),
+        RecentSignInUnlessKey,
+    ],
 )
 async def create_invite_link(
     org_id: UUID,
@@ -108,7 +118,8 @@ async def create_invite_link(
     invite = await service.create_link(
         org_id,
         data.role,
-        requester_id=ctx.subject_id,
+        ctx,
+        custom_role_id=data.custom_role_id,
         max_uses=data.max_uses,
         email_domain=data.email_domain,
     )
@@ -117,6 +128,8 @@ async def create_invite_link(
         organization_id=invite.organization_id,
         email=None,
         role=invite.role,
+        custom_role_id=invite.custom_role_id,
+        custom_role_name=invite.custom_role.name if invite.custom_role else None,
         status=invite.status,
         max_uses=invite.max_uses,
         used_count=invite.used_count,
@@ -144,15 +157,15 @@ async def list_invitations(
 
     Without the tokens. Revoking from this list goes through the id below.
     """
-    invites = await service.list_for_org(
-        org_id, ctx.subject_id, status=status_filter, skip=skip, limit=limit
-    )
+    invites = await service.list_for_org(org_id, ctx, status=status_filter, skip=skip, limit=limit)
     items = [
         InvitationRead(
             id=inv.id,
             organization_id=inv.organization_id,
             email=inv.email,
             role=inv.role,
+            custom_role_id=inv.custom_role_id,
+            custom_role_name=inv.custom_role.name if inv.custom_role else None,
             status=inv.status,
             max_uses=inv.max_uses,
             used_count=inv.used_count,
@@ -184,7 +197,7 @@ async def revoke_invitation_by_id(
     reason to put a live credential in a URL, where it reaches server logs and
     browser history. An invitation belonging to another organization answers 404.
     """
-    await service.revoke_by_id(org_id, invitation_id, requester_id=ctx.subject_id)
+    await service.revoke_by_id(org_id, invitation_id, ctx)
 
 
 @token_router.get("/invitations/received", response_model=list[ReceivedInvitation])
@@ -264,6 +277,26 @@ async def stage_invitation(
     return InvitationStaged(handle=handle)
 
 
+@token_router.get("/invitations/staged", response_model=StagedInvitationPreview)
+async def preview_staged_invitation(
+    request: Request,
+    service: InvitationSvc,
+    staging: InvitationStagingSvc,
+    handle: Annotated[str, Header(alias="X-Invitation-Handle")],
+) -> Any:
+    """Describe the invitation a staged handle stands for, without consuming it.
+
+    Public like the staging it follows: the sign-in and sign-up pages read it to
+    name the organization. The handle is peeked, so the acceptance after sign-in still
+    redeems it. An unknown, expired or spent handle is a 404 that names nothing.
+    """
+    await enforce_auth_limit(request, surface="invitation_preview")
+    token = await staging.peek(handle)
+    if token is None:
+        raise NotFoundError(message="Invitation not found or no longer valid")
+    return await service.preview(token)
+
+
 @token_router.post("/invitations/staged/accept", response_model=InvitationAccepted)
 async def accept_staged_invitation(
     request: Request,
@@ -276,17 +309,25 @@ async def accept_staged_invitation(
 
     The other half of the exchange, once the round trip is over. The handle
     arrives in a header the caller's server layer copies from the `httpOnly`
-    cookie; redeeming it is single-use, so a replayed or expired handle is a 404
-    that reveals nothing, the same as a forged one. The token it yields never
-    leaves the server - it goes straight into `accept`, which makes the same
-    membership decision a direct accept would. Rate limited per IP alongside the
-    staging endpoint it completes.
+    cookie; an unknown, expired or spent handle is a 404 that reveals nothing,
+    the same as a forged one. The token it stands for never leaves the server -
+    it goes straight into `accept`, which makes the same membership decision a
+    direct accept would. Rate limited per IP alongside the staging endpoint it
+    completes.
+
+    The handle is spent by the acceptance, not before it. A refusal that leaves
+    the invitation open - another account signed in, no free seat - keeps it, so
+    signing in as the invited address or retrying once a seat frees up still has
+    the invitation to close. Spending it first lost the invitation on exactly the
+    refusals a person can fix. A replay after success finds it gone, and two
+    acceptances racing are serialized by the row lock in `accept`.
     """
     await enforce_auth_limit(request, surface="invitation_accept_staged")
-    token = await staging.redeem(handle)
+    token = await staging.peek(handle)
     if token is None:
         raise NotFoundError(message="Invitation not found or already used")
     invite = await service.accept(token, accepting_user_id=user.id)
+    await staging.redeem(handle)
     return InvitationAccepted(organization_id=invite.organization_id)
 
 
@@ -310,6 +351,7 @@ async def accept_invitation(
 )
 async def revoke_invitation(
     token: str,
+    request: Request,
     service: InvitationSvc,
     user: CurrentUser,
 ) -> None:
@@ -319,4 +361,8 @@ async def revoke_invitation(
     arrives by email, and they know neither its id nor the organization it is
     for. Administrators revoke by id above.
     """
-    await service.revoke(token, requester_id=user.id)
+    await service.revoke(
+        token,
+        requester_id=user.id,
+        mfa_verified=getattr(request.state, "mfa_verified", False) is True,
+    )

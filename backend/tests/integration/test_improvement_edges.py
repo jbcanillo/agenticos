@@ -28,10 +28,10 @@ from app.db.models.notification import Notification
 from app.repositories import authoring_repo, improvement_repo, knowledge_gap_repo
 from app.schemas.improvement import (
     ImprovementContinue,
-    ImprovementFinish,
     ImprovementSelection,
     ImprovementStart,
 )
+from app.services.authz import PrincipalService
 from app.services.improvement_pipeline import ImprovementPipelineService, KnowledgePlan
 from tests.integration.test_authoring import _environment as _environment
 from tests.integration.test_authoring import _rated, _setup
@@ -47,6 +47,7 @@ from tests.integration.test_improvement_pipeline import (
     _ready_proposal,
     _started,
     _until_child,
+    reviewed,
 )
 from tests.integration.test_improvement_rounds import _round
 from tests.integration.test_knowledge_gaps import _knowledge_base
@@ -118,7 +119,7 @@ async def test_a_knowledge_step_owned_by_another_tenant_fails_the_session(
         await service.advance(read.id, ctx.organization_id)
         failed = await service.read(ctx, agent.id, read.id)
     assert (failed.status, failed.stage) == ("failed", "classifying")
-    assert failed.error == "Knowledge step not found"
+    assert (failed.error, failed.error_code) == ("Knowledge step not found", "not_found")
 
 
 async def test_a_classifier_still_making_progress_keeps_the_session_waiting(
@@ -193,7 +194,7 @@ async def test_finishing_a_round_without_a_recorded_selection_accepts_only_pendi
     iteration.included_hunk_ids = None
     await db.flush()
     result = await ImprovementPipelineService(db).finish(
-        ctx, agent.id, ready.id, ImprovementFinish(confirmed=True)
+        ctx, agent.id, ready.id, await reviewed(db, ctx, agent.id, ready.id)
     )
     assert result.session.status == "accepted"
     assert dropped.status == HunkStatus.DISMISSED.value
@@ -439,7 +440,7 @@ async def test_review_without_access_marks_only_the_reviewed_round_of_a_cancelle
     await improvement_repo.create_iteration(
         db, organization_id=ctx.organization_id, run_id=ready.id, number=2
     )
-    with patch("app.services.improvement_pipeline.job_context", new=AsyncMock(return_value=None)):
+    with patch.object(PrincipalService, "for_job", new=AsyncMock(return_value=None)):
         await service.recompute_after_review(ctx, [check_id])
     current = await service.read(ctx, agent.id, ready.id)
     assert (current.status, current.stop_reason) == ("cancelled", None)

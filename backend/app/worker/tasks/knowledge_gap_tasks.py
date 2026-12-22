@@ -27,7 +27,7 @@ from app.db.session import get_worker_connection, get_worker_db_context
 from app.repositories import improvement_repo, ingestion_spend_repo
 from app.services import change_feed
 from app.services import improvement_states as rules
-from app.services.api_key import job_context
+from app.services.authz import PrincipalService
 from app.services.improvement_pipeline import ImprovementPipelineService
 from app.services.knowledge_gaps import CLASSIFY_BATCH, CLASSIFY_PER_REQUEST, KnowledgeGapService
 from app.worker.jobs import ClassifyGaps, DraftTopic
@@ -121,13 +121,12 @@ async def _classify(job: ClassifyGaps, kb_id: UUID) -> int:
     for _ in range(CLASSIFY_PER_REQUEST // CLASSIFY_BATCH):
         try:
             async with get_worker_db_context() as db:
-                service = KnowledgeGapService(db)
-                ctx = await service.acting_as(
-                    organization_id=job.organization_id, user_id=job.user_id
+                read, found = await KnowledgeGapService(db).classify_direct_batch(
+                    organization_id=job.organization_id,
+                    user_id=job.user_id,
+                    knowledge_base_id=kb_id,
+                    message_ids=job.message_ids,
                 )
-                if ctx is None:
-                    break
-                read, found = await service.classify_batch(ctx, kb_id, message_ids=job.message_ids)
         except Exception:
             logger.exception(
                 "knowledge_gaps_check_stopped", extra={"knowledge_base_id": str(kb_id)}
@@ -166,15 +165,14 @@ async def draft_knowledge_gap(job: DraftTopic) -> bool:
     await change_feed.connect_in_worker()
     try:
         async with get_worker_db_context() as db:
-            ctx = await job_context(
-                db,
+            ctx = await PrincipalService(db).for_job(
                 organization_id=job.organization_id,
                 user_id=job.user_id,
                 api_key_id=job.api_key_id,
             )
             if ctx is None:
                 return False
-            await KnowledgeGapService(db).draft(ctx, job.topic_id)
+            await KnowledgeGapService(db).draft(ctx, job.topic_id, quoted_usd=job.quoted_usd)
         return True
     finally:
         await change_feed.publish_knowledge_gaps_grouped(job.organization_id)
@@ -198,6 +196,7 @@ class _SessionSources:
     ctx: AuthContext
     knowledge_base_ids: list[UUID]
     message_ids: list[UUID]
+    eval_run_ids: list[UUID]
     run_ids: list[UUID]
 
 
@@ -208,21 +207,21 @@ async def _session_sources(db: AsyncSession, job: ClassifyGaps) -> _SessionSourc
     )
     if run is None or run.stage != ImprovementStage.CLASSIFYING:
         raise BadRequestError(message="The improvement knowledge step is no longer current")
-    ctx = await job_context(
-        db,
+    ctx = await PrincipalService(db).for_job(
         organization_id=job.organization_id,
         user_id=run.created_by_user_id,
         api_key_id=run.created_by_api_key_id,
     )
     if ctx is None:
         raise AuthorizationError(message="The improvement requester is no longer a member")
-    ids, messages, runs = await ImprovementPipelineService(db).knowledge_sources(ctx, run)
+    sources = await ImprovementPipelineService(db).knowledge_sources(ctx, run)
     # Payloads name a snapshot, never additional authority or new evidence.
     return _SessionSources(
         ctx,
-        [kb_id for kb_id in ids if kb_id in job.knowledge_base_ids],
-        [message_id for message_id in messages if message_id in (job.message_ids or [])],
-        runs,
+        [kb_id for kb_id in sources.knowledge_base_ids if kb_id in job.knowledge_base_ids],
+        [message_id for message_id in sources.message_ids if message_id in (job.message_ids or [])],
+        [run_id for run_id in sources.eval_run_ids if run_id in (job.eval_run_ids or [])],
+        sources.source_run_ids,
     )
 
 
@@ -237,6 +236,7 @@ async def _session_affords(db: AsyncSession, job: ClassifyGaps, source: _Session
         source.knowledge_base_ids,
         source.message_ids,
         source_run_ids=source.run_ids,
+        eval_run_ids=source.eval_run_ids,
     )
     spent = await improvement_repo.spent(db, run.id, organization_id=job.organization_id)
     pipeline = ImprovementPipelineService(db)
@@ -271,12 +271,15 @@ async def _classify_session(job: ClassifyGaps) -> int:
         for _ in range(CLASSIFY_PER_REQUEST // CLASSIFY_BATCH):
             async with get_worker_db_context() as db:
                 current = await _session_sources(db, job)
-                if kb_id not in current.knowledge_base_ids or not current.message_ids:
+                if kb_id not in current.knowledge_base_ids or not (
+                    current.message_ids or current.eval_run_ids
+                ):
                     break
                 read, found = await KnowledgeGapService(db).classify_batch(
                     current.ctx,
                     kb_id,
                     message_ids=current.message_ids,
+                    eval_run_ids=current.eval_run_ids,
                     improvement_run_id=job.improvement_run_id,
                 )
             misses += found

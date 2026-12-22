@@ -1,5 +1,6 @@
 import { BackgroundIcon } from "@/components/icons/product-icons";
 import {
+  Compass,
   FlaskConical,
   MessagesSquare,
   Activity,
@@ -9,6 +10,7 @@ import {
   LayoutDashboard,
   Network,
   Plug,
+  Settings,
   ShieldCheck,
   UsersRound,
   type LucideIcon,
@@ -88,12 +90,27 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { labelKey: "dashboard", href: ROUTES.DASHBOARD, icon: LayoutDashboard },
       { labelKey: "chat", href: ROUTES.CHAT, icon: MessageSquare },
+      { labelKey: "explore", href: ROUTES.EXPLORE, icon: Compass },
       {
         labelKey: "inbox",
         href: ROUTES.INBOX,
         icon: Inbox,
         dataTour: "nav-inbox",
         count: "inbox",
+      },
+    ],
+  },
+  {
+    labelKey: "projects",
+    domain: "use",
+    items: [
+      {
+        labelKey: "allProjects",
+        href: ROUTES.PROJECTS,
+        icon: FolderKanban,
+        permission: Perm.projectsView,
+        dataTour: "nav-projects",
+        exact: true,
       },
     ],
   },
@@ -122,6 +139,12 @@ export const NAV_GROUPS: NavGroup[] = [
         permission: Perm.agentsView,
       },
       {
+        labelKey: "eventSources",
+        href: ROUTES.EVENT_SOURCES,
+        icon: Plug,
+        permission: Perm.eventSourcesView,
+      },
+      {
         labelKey: "datasets",
         href: ROUTES.DATASETS,
         icon: FlaskConical,
@@ -132,20 +155,6 @@ export const NAV_GROUPS: NavGroup[] = [
         href: ROUTES.ARTIFACTS,
         icon: PanelsTopLeft,
         permission: Perm.artifactsView,
-      },
-    ],
-  },
-  {
-    labelKey: "projects",
-    domain: "use",
-    items: [
-      {
-        labelKey: "allProjects",
-        href: ROUTES.PROJECTS,
-        icon: FolderKanban,
-        permission: Perm.projectsView,
-        dataTour: "nav-projects",
-        exact: true,
       },
     ],
   },
@@ -197,7 +206,6 @@ export const NAV_GROUPS: NavGroup[] = [
         labelKey: "mcpServers",
         href: ROUTES.MCP_SERVERS,
         icon: Plug,
-        permission: Perm.agentsView,
       },
       {
         // A chat platform an organization is reachable on. Beside the MCP
@@ -256,6 +264,18 @@ export const NAV_GROUPS: NavGroup[] = [
     domain: "admin",
     adminOnly: true,
     items: [{ labelKey: "adminOverview", href: ROUTES.ADMIN, icon: ShieldCheck, tabbed: true }],
+  },
+];
+
+export const SETTINGS_NAVIGATION_ENTRY = "settings";
+
+/** Search Settings belongs to the role and deployment editors, outside the sidebar. */
+export const CONFIGURABLE_NAVIGATION_GROUPS: NavGroup[] = [
+  ...NAV_GROUPS.filter((group) => !group.adminOnly && !group.switcherOnly),
+  {
+    labelKey: "search",
+    domain: "use",
+    items: [{ labelKey: SETTINGS_NAVIGATION_ENTRY, href: ROUTES.SETTINGS_PROFILE, icon: Settings }],
   },
 ];
 
@@ -319,4 +339,24 @@ export function navSectionFor(
     }
   }
   return null;
+}
+
+/** Presentation first, permissions last. Identity/admin switcher entries stay reachable. */
+export function presentedNavigation(
+  groups: readonly NavGroup[],
+  allowed: readonly string[] | null,
+): NavGroup[] {
+  if (allowed === null) return [...groups];
+  const selected = new Set(allowed);
+  return groups
+    .map((group) => {
+      if (group.adminOnly || group.switcherOnly) return group;
+      const items = group.items.filter((item) => selected.has(item.labelKey));
+      return {
+        ...group,
+        items,
+        collapsible: group.collapsible && (items.length === group.items.length || items.length > 1),
+      };
+    })
+    .filter((group) => group.items.length > 0);
 }

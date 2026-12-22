@@ -19,7 +19,9 @@ export {
   useRevertCodingChanges,
 } from "./use-coding-changes";
 export { useConversationWorkspace } from "./use-conversation-workspace";
+export { useConversationEnvironments } from "./use-conversation-environments";
 export { useConversationSearch, useConversations } from "./use-conversations";
+export { useWaitingChatQuestions } from "./use-waiting-chat-questions";
 export { useConversationShares } from "./use-conversation-shares";
 export { useOrganizations, useOrganizationList, preferredOrg } from "./use-organizations";
 export { useActiveOrganizationRecovery } from "./use-active-organization";
@@ -35,15 +37,27 @@ export { useNotificationInbox, useUnreadNotificationCount } from "./use-notifica
 export { useDashboardLayout } from "./use-dashboard-layout";
 export { useDashboardPresets } from "./use-dashboard-presets";
 export { useReusableIntegrations } from "./use-reusable-integrations";
-export { useLocalServices } from "./use-local-services";
+export { useServiceConnections } from "./use-service-connections";
 export { useExternalAgents } from "./use-external-agents";
 export { useMcpConnections } from "./use-mcp-connections";
 export { useOrgMcpConnections, useOrgMcpToolCalls } from "./use-org-mcp-connections";
 export { useUsableMcpConnections } from "./use-usable-mcp-connections";
 export { useMcpToolServers } from "./use-mcp-tool-servers";
 export { useMyMemory } from "./use-my-memory";
+export {
+  useMemoryObjectMerges,
+  useMemoryObjectBackfill,
+  useMemoryInboxRule,
+  useMemoryInboxDecisions,
+} from "./use-memory-operations";
 export { useMyClaims } from "./use-my-claims";
-export { usePermissions, useRoleCatalog, useAssignableRoles } from "./use-permissions";
+export {
+  usePermissions,
+  useRoleCatalog,
+  useAssignableRoles,
+  useRoleLabel,
+} from "./use-permissions";
+export { useCustomRoleMutations } from "./use-custom-roles";
 export { useRetention } from "./use-retention";
 export {
   useAddDepartments,
@@ -70,6 +84,7 @@ export {
   VERSIONS_PAGE_SIZE,
   useCapabilityCatalog,
   useAddToAgent,
+  useAgentCallers,
   useDelegationTree,
   usePromptVariables,
 } from "./use-agents";
@@ -98,7 +113,7 @@ export {
 } from "./use-model-providers";
 export { useDeploymentSettings } from "./use-deployment-settings";
 export { useBrandingNotice } from "./use-branding-notice";
-export { useTables, useTable, useAllTables, useTableRecord } from "./use-tables";
+export { useTables, useTable, useAllTables, useTableRecord, useTableTemplates } from "./use-tables";
 export { useTableRecords } from "./use-table-records";
 export { useTableRecordCount, useTableRecordPages } from "./use-table-record-pages";
 export { useTableViews, useTableDefaultView } from "./use-table-views";
@@ -150,6 +165,7 @@ export { useAllWorkspaceFiles, useWorkspaceFiles } from "./use-sandbox-workspace
 export { useFileActions, useFileBytes, useFileText } from "./use-file-content";
 export { useSkillChanges } from "./use-skill-changes";
 export { useSkill, useSkillResource, useSkills } from "./use-skills";
+export { useSkillSections } from "./use-skill-sections";
 export {
   useSkillAgents,
   useSkillForks,
@@ -160,8 +176,10 @@ export {
 export { useSharing } from "./use-sharing";
 export { useEmbeds } from "./use-embeds";
 export { useChannelBots } from "./use-channel-bots";
+export { useBindingRequests, useChannelBindingRequests } from "./use-binding-requests";
+export { useWhatsAppCustomers } from "./use-whatsapp-customers";
 export { useAgentEnvironments } from "./use-agent-environments";
-export { useExposures } from "./use-exposures";
+export { useBotBindings, useExposures } from "./use-exposures";
 export { usePollWhileIngesting, type IngestingDocument } from "./use-poll-while-ingesting";
 export { useResizablePanel, type ResizablePanel } from "./use-resizable-panel";
 export {
@@ -175,7 +193,15 @@ export {
 export { useWorkflowActions } from "./use-workflow-actions";
 export { useWorkflowTables, useWorkflowTable } from "./use-workflow-tables";
 export { useWorkflowTableDrift } from "./use-workflow-table-drift";
-export { useCausingRun, useRunHistory, useWorkflowRun, useWorkflowRuns } from "./use-workflow-runs";
+export {
+  useCancelWorkflowRun,
+  useCausingRun,
+  useReusedOrigins,
+  useRunHistory,
+  useWorkflowRun,
+  useWorkflowRuns,
+} from "./use-workflow-runs";
+export { useWaitingWorkflowQuestions } from "./use-waiting-workflow-questions";
 export { useWorkflowChatRun, useWorkflowRunQuestions } from "./use-workflow-questions";
 export { useWorkflowApprovalHistory, useWorkflowApprovals } from "./use-workflow-approvals";
 export { useWorkflowExposure } from "./use-workflow-exposure";
@@ -203,11 +229,12 @@ export { useReleaseUpdate } from "./use-release-update";
 
 export { useCurrentRelease } from "./use-current-release";
 
-export { useRoutineActions } from "./use-routine-actions";
+export { useRoutineAccess } from "./use-routine-access";
 
 export { useNotificationRoutes } from "./use-notification-routes";
 
 export { useRoutineLocalWork } from "./use-routine-local-work";
+export { useRoutinesReadiness } from "./use-routine-readiness";
 
 export { useWikiGraph } from "./use-wiki-graph";
 
@@ -215,4 +242,9 @@ export { useDurableTasks } from "./use-durable-tasks";
 
 export { useCodingAccounts } from "./use-coding-accounts";
 
+export * from "./use-event-sources";
+
 export { usePersonalModelKeys } from "./use-personal-model-keys";
+
+export { useMuseAccount } from "./use-muse-account";
+export { useSubscriptionAccounts } from "./use-subscription-accounts";

@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { authoringRequest } from "@/test-utils/authoring";
 import type { AuthoringRequest } from "@/types/authoring";
-import { DescribeWithArchitect } from "./describe-with-architect";
+import { DescribeWithAgenticOS } from "./describe-with-agenticos";
 import { ImproveContextButton } from "./improve-skill-button";
 import { ContextCheckButton } from "./skill-check-button";
 
@@ -13,12 +13,6 @@ vi.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
 const state = vi.hoisted(() => ({
   runsView: true,
   latest: null as AuthoringRequest | null,
-  assistant: { can_use: true, status: "ready", agent_id: "architect", name: "Architect" } as {
-    can_use: boolean;
-    status: string;
-    agent_id: string | null;
-    name: string;
-  } | null,
   ask: vi.fn(),
 }));
 vi.mock("@/hooks/use-permissions", () => ({
@@ -30,11 +24,7 @@ vi.mock("@/hooks/use-model-providers", () => ({
 vi.mock("@/components/agents/model-profile-picker", () => ({
   ModelProfilePicker: () => <p>Model selection</p>,
 }));
-vi.mock("@/hooks/use-assistant", () => ({ useAssistant: () => ({ assistant: state.assistant }) }));
-vi.mock("@/stores/architect-ask-store", () => ({
-  useArchitectAskStore: (select: (value: { ask: (text: string) => void }) => unknown) =>
-    select({ ask: state.ask }),
-}));
+vi.mock("@/hooks/use-ask-agenticos", () => ({ useAskAgenticOS: () => state.ask }));
 vi.mock("@/hooks/use-eval-suites", () => ({ useAgentEvalSuites: () => ({ suites: [] }) }));
 vi.mock("@/hooks/use-eval-runs", () => ({
   useEveryDataset: () => ({ datasets: [{ id: "ds-1", name: "Refund cases" }] }),
@@ -66,7 +56,6 @@ vi.mock("@/hooks/use-authoring", () => {
 beforeEach(() => {
   state.runsView = true;
   state.latest = null;
-  state.assistant = { can_use: true, status: "ready", agent_id: "architect", name: "Architect" };
   state.ask = vi.fn();
 });
 
@@ -77,8 +66,19 @@ describe("the assistant's Improve button", () => {
     expect(screen.getByRole("button", { name: "Reading the runs…" })).toBeDisabled();
     second.unmount();
     state.latest = authoringRequest({ status: "failed", error: "No runs opened it" });
-    render(<ImproveContextButton contextId="context-1" />);
+    const third = render(<ImproveContextButton contextId="context-1" />);
     expect(screen.getByRole("alert")).toHaveTextContent("No runs opened it");
+    third.unmount();
+    state.latest = authoringRequest({
+      status: "failed",
+      error: "Lost the right to edit it.",
+      error_code: "no_edit_context",
+    });
+    render(<ImproveContextButton contextId="context-1" />);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Whoever started this may no longer edit the context file.",
+    );
+    expect(screen.queryByText("Technical details")).not.toBeInTheDocument();
   });
 
   it("says when what it proposed is what the skill already says", () => {
@@ -123,6 +123,11 @@ describe("the context file buttons", () => {
     expect(button).toHaveAttribute("title", expect.stringMatching(/Save your changes first/));
   });
 
+  it("hold the check of a change that cannot be applied", () => {
+    render(<ContextCheckButton contextId="ctx-1" proposalId="change-1" agents={[]} disabled />);
+    expect(screen.getByRole("button", { name: "Check with evals" })).toBeDisabled();
+  });
+
   it("check a context file change only on an agent bound to the file", async () => {
     render(
       <ContextCheckButton
@@ -146,33 +151,21 @@ describe("the context file buttons", () => {
   });
 });
 
-describe("DescribeWithArchitect", () => {
-  it("hands the description to the Architect and closes the dialog", async () => {
+describe("DescribeWithAgenticOS", () => {
+  it("opens a new AgenticOS chat with the request written for the person to send", async () => {
     const onAsked = vi.fn();
-    render(<DescribeWithArchitect onAsked={onAsked} />);
-    const send = screen.getByRole("button", { name: "Describe it to the Architect" });
-    expect(send).toBeDisabled();
-    await userEvent.type(screen.getByRole("textbox"), "A refund helper");
-    await userEvent.click(send);
-    expect(state.ask).toHaveBeenCalledWith("Draft an agent for me: A refund helper");
-    expect(onAsked).toHaveBeenCalled();
+    render(<DescribeWithAgenticOS onAsked={onAsked} />);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Create with AgenticOS" }));
+    expect(state.ask).toHaveBeenCalledExactlyOnceWith(
+      "Help me build a new agent. Ask me what it should do.",
+    );
+    expect(onAsked).toHaveBeenCalledOnce();
   });
 
-  it("is absent while the Architect is unavailable", () => {
-    state.assistant = null;
-    const second = render(<DescribeWithArchitect onAsked={vi.fn()} />);
-    expect(second.container).toBeEmptyDOMElement();
-  });
-
-  it("is absent while the Architect has no model to answer with", () => {
-    // A description sent to an Architect that cannot answer is lost with the dialog.
-    state.assistant = {
-      can_use: true,
-      status: "needs_model",
-      agent_id: "architect",
-      name: "Architect",
-    };
-    const { container } = render(<DescribeWithArchitect onAsked={vi.fn()} />);
+  it("is absent for somebody who may not run agents", () => {
+    state.runsView = false;
+    const { container } = render(<DescribeWithAgenticOS onAsked={vi.fn()} />);
     expect(container).toBeEmptyDOMElement();
   });
 });

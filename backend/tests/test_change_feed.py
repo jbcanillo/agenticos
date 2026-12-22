@@ -15,7 +15,7 @@ from app.api.public_api import PUBLIC
 from app.api.routes.v1.change_events import change_events
 from app.clients.redis import RedisClient
 from app.core.config import settings
-from app.core.permissions import AuthContext, OrgRoleName
+from app.core.permissions import AuthContext, OrgRoleName, Perm
 from app.schemas.change_event import ChangeEvent
 from app.services import change_feed
 from app.services.change_feed import ChangeFeedMiddleware, ChangeOrigin, change_for
@@ -45,6 +45,24 @@ def redis() -> Any:
 
 
 class TestWhatIsAChange:
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("POST", "{app}/workspace"),
+            ("PUT", "{app}/draft"),
+            ("POST", "{app}/comments"),
+            ("POST", "slides/import"),
+            ("POST", "documents/export"),
+        ],
+    )
+    def test_workspace_traffic_does_not_invalidate_readers(self, method: str, path: str) -> None:
+        app = str(uuid.uuid4())
+        assert _change(method, "/apps/" + path.format(app=app), {"artifact_id": app}) is None
+
+    def test_publishing_a_draft_still_notifies_readers(self) -> None:
+        app = str(uuid.uuid4())
+        assert _change("POST", f"/apps/{app}/draft/publish", {"artifact_id": app}) is not None
+
     def test_running_or_validating_an_agent_changes_nothing(self) -> None:
         agent_id = str(uuid.uuid4())
 
@@ -144,6 +162,18 @@ class TestWhatIsAChange:
 
         assert changed is not None
         assert (changed.resource, changed.action) == ("organization", "updated")
+
+    @pytest.mark.parametrize("method", ["POST", "PATCH", "DELETE"])
+    def test_role_changes_refresh_the_organization_without_naming_a_role(self, method: str) -> None:
+        role_id = uuid.uuid4()
+        path = "/roles/custom"
+        params = {}
+        if method != "POST":
+            path += f"/{role_id}"
+            params["role_id"] = str(role_id)
+        changed = _change(method, path, params, body=f'{{"id":"{role_id}"}}'.encode())
+        assert changed is not None
+        assert (changed.resource, changed.action, changed.id) == ("organization", "updated", None)
 
     def test_a_member_and_the_organization_are_told_apart(self) -> None:
         org_id, user_id = str(uuid.uuid4()), str(uuid.uuid4())
@@ -693,3 +723,41 @@ async def test_conversation_announcements_wait_for_commit(redis: Any) -> None:
     await drain()
     event = ChangeEvent.model_validate_json(redis.raw.publish.await_args.args[1])
     assert (event.resource, event.id, event.organization_id) == ("conversation", conversation, org)
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("resource", ["member", "group"])
+async def test_directory_revocation_reaches_a_limited_reader_without_directory_details(
+    resource: str,
+) -> None:
+    ctx = AuthContext(
+        organization_id=ORIGIN.organization_id,
+        user_id=uuid.uuid4(),
+        role=OrgRoleName.VIEWER,
+        key_scopes=frozenset({Perm.EVENT_SOURCES_VIEW}),
+    )
+    event = ChangeEvent.model_validate(
+        {
+            "organization_id": ORIGIN.organization_id,
+            "resource": resource,
+            "id": uuid.uuid4(),
+            "action": "deleted",
+            "surface": "console",
+            "actor_user_id": ORIGIN.actor_user_id,
+            "actor_name": "Private directory actor",
+        }
+    )
+    assert await change_feed.visible(MagicMock(), ctx, event)
+    heard = change_feed.as_heard(ctx, event)
+    assert (heard.resource, heard.id, heard.action) == ("organization", None, "updated")
+    assert heard.actor_user_id is None and heard.actor_name is None
+    assert event.id is not None and str(event.id) not in heard.model_dump_json()
+    foreign = event.model_copy(update={"organization_id": uuid.uuid4()})
+    assert not await change_feed.visible(MagicMock(), ctx, foreign)
+
+
+def test_listening_for_a_source_sample_is_not_an_access_change() -> None:
+    source_id = uuid.uuid4()
+    assert (
+        _change("POST", f"/event-sources/{source_id}/listen", {"source_id": str(source_id)}) is None
+    )

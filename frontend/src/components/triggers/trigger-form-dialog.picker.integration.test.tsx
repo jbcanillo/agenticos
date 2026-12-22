@@ -1,12 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TriggerFormDialog } from "./trigger-form-dialog";
 import { apiClient } from "@/lib/api-client";
-import { useAgentSelectionStore } from "@/stores";
+import { useAgentSelectionStore, useAuthStore } from "@/stores";
+import { routineAccessFixture } from "@/test-utils/routine-access";
 
 vi.mock("@/lib/api-client", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api-client")>("@/lib/api-client");
@@ -38,17 +39,7 @@ function agent(id: string, name: string, status = "published", can_run = true) {
 
 function serve() {
   vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
-    if (path.endsWith("/sources"))
-      return {
-        current: true,
-        review_token: "sources",
-        version_id: "v1",
-        resources: ["Skill instructions"],
-        accounts: [],
-        unavailable_sources: [],
-      };
-    if (path.endsWith("/action-consents"))
-      return { can_waive: true, review_token: "actions", items: [] };
+    if (path.endsWith("/access")) return routineAccessFixture();
     if (path === "/me/permissions") return { permissions: [] };
     if (path === "/agents") {
       return {
@@ -68,6 +59,7 @@ function serve() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useAuthStore.setState({ sessionOwnerId: "creator" });
   useAgentSelectionStore.getState().setDefault(null);
   serve();
 });
@@ -125,9 +117,7 @@ describe("TriggerFormDialog with no agent in context", () => {
     fireEvent.change(within(dialog).getByLabelText("Ends at (device time)"), {
       target: { value: "2099-01-01T12:00" },
     });
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Do it");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith(
@@ -142,34 +132,71 @@ describe("TriggerFormDialog with no agent in context", () => {
     // The caller learns the routine exists - a suggestion is taken only then.
     expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: "t-1" }));
   });
+
+  it("drops the Teams conversation picked for one agent when another is picked (#3854)", async () => {
+    const user = userEvent.setup();
+    const answer = vi.mocked(apiClient.get).getMockImplementation();
+    vi.mocked(apiClient.get).mockImplementation(async (path: string, options?: unknown) => {
+      if (path === "/channels/teams-conversations") {
+        const agentId = (options as { params?: { agent_id?: string } } | undefined)?.params
+          ?.agent_id;
+        return {
+          items:
+            agentId === "a1"
+              ? [
+                  {
+                    id: "conv-1",
+                    bot_id: "b1",
+                    name: "Releases",
+                    conversation_type: "channel",
+                    last_activity_at: "2026-12-01T00:00:00Z",
+                  },
+                ]
+              : [],
+        };
+      }
+      return answer?.(path, options as never);
+    });
+    vi.mocked(apiClient.post).mockResolvedValue({
+      id: "t-2",
+      agent_id: "a2",
+      trigger_type: "schedule",
+    });
+    render(<TriggerFormDialog agentId={null} open onOpenChange={vi.fn()} />, { wrapper });
+
+    const dialog = await screen.findByRole("dialog");
+    await user.click(
+      await within(dialog).findByRole("combobox", { name: "Also post the answer to Teams" }),
+    );
+    await user.click(await screen.findByRole("option", { name: /Releases/ }));
+    await user.click(within(dialog).getByRole("combobox", { name: "Agent" }));
+    await user.click(await screen.findByRole("option", { name: /Nightly/ }));
+    await user.type(within(dialog).getByLabelText("Message"), "Do it");
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalled());
+    expect(apiClient.post).toHaveBeenCalledWith(
+      "/agents/a2/triggers",
+      expect.not.objectContaining({ teams_conversation_id: expect.anything() }),
+    );
+  });
 });
 
-it("delivers a routine proposed in a chat back to that exact chat", async () => {
+it("defaults a routine proposed in a chat to shared history", async () => {
   const user = userEvent.setup();
   vi.mocked(apiClient.post).mockResolvedValue({
     id: "t-chat",
     agent_id: "a1",
     trigger_type: "schedule",
   });
-  render(
-    <TriggerFormDialog
-      agentId="a1"
-      originConversationId="source-chat"
-      open
-      onOpenChange={vi.fn()}
-    />,
-    { wrapper },
-  );
+  render(<TriggerFormDialog agentId="a1" open onOpenChange={vi.fn()} />, { wrapper });
   const dialog = await screen.findByRole("dialog");
-  await user.click(within(dialog).getByRole("button", { name: "Continue" }));
   await user.type(within(dialog).getByLabelText("Message"), "Report here");
-  await user.click(within(dialog).getByRole("button", { name: "Continue" }));
   await user.click(within(dialog).getByRole("button", { name: "Create" }));
   expect(apiClient.post).toHaveBeenCalledWith(
     "/agents/a1/triggers",
     expect.objectContaining({
-      answer_to: "conversation",
-      delivery_conversation_id: "source-chat",
+      chat_mode: "shared",
     }),
   );
 });
@@ -179,72 +206,53 @@ it("creates a quiet Inbox routine with working chats instead of a report destina
   vi.mocked(apiClient.post).mockResolvedValue({ id: "t-inbox", trigger_type: "schedule" });
   render(<TriggerFormDialog agentId="a1" open onOpenChange={vi.fn()} />, { wrapper });
   const dialog = await screen.findByRole("dialog");
-  await user.click(within(dialog).getByRole("combobox", { name: "When to bring results" }));
-  await user.click(
-    await screen.findByRole("option", { name: "Only when something needs attention" }),
-  );
-  expect(within(dialog).queryByRole("combobox", { name: "Where the answer goes" })).toBeNull();
-  await user.click(within(dialog).getByRole("button", { name: "Continue" }));
+  expect(within(dialog).queryByRole("combobox", { name: "When to bring results" })).toBeNull();
   await user.type(
     within(dialog).getByLabelText("Message"),
     "Check new mail and prepare drafts without sending.",
   );
-  await user.click(within(dialog).getByRole("button", { name: "Continue" }));
   await user.click(within(dialog).getByRole("button", { name: "Create" }));
   expect(apiClient.post).toHaveBeenCalledWith(
     "/agents/a1/triggers",
-    expect.objectContaining({ result_mode: "inbox" }),
+    expect.objectContaining({
+      prompt: "Check new mail and prepare drafts without sending.",
+    }),
   );
 });
 
-it("creates paused and saves reviewed sources and actions before enabling", async () => {
+it("creates paused and saves the reviewed access before enabling", async () => {
   const user = userEvent.setup();
   const closed = vi.fn();
   const normal = vi.mocked(apiClient.get).getMockImplementation()!;
-  vi.mocked(apiClient.get).mockImplementation(async (path, options) => {
-    if (path.endsWith("/sources"))
-      return {
-        current: false,
-        review_token: "exact-sources",
-        version_id: "v1",
-        resources: ["Glossary skill"],
-        accounts: [],
-        unavailable_sources: [],
-      };
-    if (path.endsWith("/action-consents"))
-      return {
-        can_waive: true,
-        review_token: "exact-actions",
-        items: [
-          {
-            capability_id: "sandbox",
-            tool_id: "execute",
-            name: "execute",
-            consented: false,
-            waivable: true,
-          },
-        ],
-      };
-    return normal(path, options);
+  const review = routineAccessFixture({
+    current: false,
+    review_reason: "setup",
+    review_token: "exact",
+    sources: [{ kind: "skill", id: "s1", name: "Glossary skill" }],
+    tools: [
+      {
+        capability_id: "sandbox",
+        capability_name: "Sandbox",
+        tool_id: "execute",
+        name: "execute",
+        effect: true,
+        agent: "free",
+        setting: "allow",
+        // Not reviewed yet: nothing runs until the review is saved.
+        effective: null,
+      },
+    ],
   });
+  vi.mocked(apiClient.get).mockImplementation(async (path, options) =>
+    path.endsWith("/access") ? review : normal(path, options),
+  );
   vi.mocked(apiClient.post).mockResolvedValue({
     id: "new",
     agent_id: "a1",
     trigger_type: "schedule",
     is_active: false,
   });
-  vi.mocked(apiClient.put).mockImplementation(async (path) =>
-    path.endsWith("/sources")
-      ? {
-          current: true,
-          review_token: "exact-sources",
-          version_id: "v1",
-          resources: ["Glossary skill"],
-          accounts: [],
-          unavailable_sources: [],
-        }
-      : { can_waive: true, review_token: "exact-actions", items: [] },
-  );
+  vi.mocked(apiClient.put).mockResolvedValue({ ...review, current: true, review_reason: null });
   vi.mocked(apiClient.patch).mockResolvedValue({
     id: "new",
     agent_id: "a1",
@@ -253,27 +261,160 @@ it("creates paused and saves reviewed sources and actions before enabling", asyn
   });
   render(<TriggerFormDialog agentId="a1" open onOpenChange={closed} />, { wrapper });
   let dialog = within(await screen.findByRole("dialog"));
-  await user.click(dialog.getByRole("button", { name: "Continue" }));
+  await user.click(dialog.getByText("Advanced options"));
+  await user.click(dialog.getByRole("checkbox", { name: /Review access before enabling/ }));
   await user.type(dialog.getByLabelText("Message"), "Check the glossary");
-  await user.click(dialog.getByRole("button", { name: "Continue" }));
   await user.click(dialog.getByRole("button", { name: "Create" }));
-  dialog = within(await screen.findByRole("dialog", { name: "Review routine access" }));
-  expect(await dialog.findByText("Glossary skill")).toBeVisible();
+  dialog = within(await screen.findByRole("dialog", { name: "Routine access" }));
   expect(closed).not.toHaveBeenCalled();
   expect(apiClient.patch).not.toHaveBeenCalled();
   expect(apiClient.post).toHaveBeenCalledWith(
     "/agents/a1/triggers",
-    expect.objectContaining({ is_active: false }),
+    expect.objectContaining({ is_active: false, review_before_activation: true }),
   );
-  await user.click(await dialog.findByRole("checkbox", { name: "execute" }));
-  await user.click(dialog.getByRole("button", { name: "Enable routine" }));
-  expect(apiClient.put).toHaveBeenNthCalledWith(1, "/agents/a1/triggers/new/sources", {
-    review_token: "exact-sources",
+  await user.click(
+    within(await dialog.findByRole("radiogroup", { name: "execute" })).getByRole("radio", {
+      name: "Ask first",
+    }),
+  );
+  await user.click(dialog.getByRole("tab", { name: "Sources" }));
+  expect(await dialog.findByText("Glossary skill", { exact: false })).toBeInTheDocument();
+  await user.click(dialog.getByRole("button", { name: "Save and enable" }));
+  await waitFor(() =>
+    expect(apiClient.patch).toHaveBeenCalledWith("/agents/a1/triggers/new", { is_active: true }),
+  );
+  expect(apiClient.put).toHaveBeenCalledWith("/agents/a1/triggers/new/access", {
+    review_token: "exact",
+    mode: "reviewed",
+    tools: [{ capability_id: "sandbox", tool_id: "execute", setting: "ask" }],
+    delegates: "ask",
   });
-  expect(apiClient.put).toHaveBeenNthCalledWith(2, "/agents/a1/triggers/new/action-consents", {
-    actions: [{ capability_id: "sandbox", tool_id: "execute" }],
-    review_token: "exact-actions",
-  });
-  expect(apiClient.patch).toHaveBeenCalledWith("/agents/a1/triggers/new", { is_active: true });
   expect(closed).toHaveBeenCalledWith(false);
+});
+
+it("creates with agent source access without a mandatory approval modal", async () => {
+  const user = userEvent.setup();
+  const closed = vi.fn();
+  vi.mocked(apiClient.post).mockResolvedValue({
+    id: "new",
+    agent_id: "a1",
+    trigger_type: "schedule",
+    is_active: true,
+  });
+  render(<TriggerFormDialog agentId="a1" open onOpenChange={closed} />, { wrapper });
+  const dialog = within(await screen.findByRole("dialog"));
+  await user.type(dialog.getByLabelText("Message"), "Check the glossary");
+  await user.click(dialog.getByRole("button", { name: "Create" }));
+  await waitFor(() => expect(closed).toHaveBeenCalledWith(false));
+  const request = vi.mocked(apiClient.post).mock.calls[0]?.[1];
+  // The access mode and approvals are the review's, never the form's.
+  expect(request).not.toHaveProperty("source_mode");
+  expect(request).not.toHaveProperty("action_mode");
+  expect(request).not.toHaveProperty("is_active");
+  expect(request).not.toHaveProperty("review_before_activation");
+  expect(screen.queryByRole("dialog", { name: "Routine access" })).not.toBeInTheDocument();
+  expect(apiClient.put).not.toHaveBeenCalled();
+});
+
+it.each([
+  { signedIn: true, permission: true, impersonated: false, enabled: true },
+  { signedIn: true, permission: false, impersonated: false, enabled: true },
+  { signedIn: false, permission: true, impersonated: false, enabled: false },
+  { signedIn: true, permission: true, impersonated: true, enabled: false },
+])(
+  "defaults creator access to the signed-in person independent of role permissions: %j",
+  async ({ signedIn, permission, impersonated, enabled }) => {
+    const previous = useAuthStore.getState().user;
+    useAuthStore.setState({
+      user: signedIn
+        ? {
+            id: "owner",
+            email: "owner@example.com",
+            is_active: true,
+            created_at: "2026-11-21T00:00:00Z",
+            impersonation: impersonated
+              ? {
+                  session_id: "session",
+                  impersonator: { id: "admin", email: "admin@example.com" },
+                  expires_at: "2026-11-22T00:00:00Z",
+                }
+              : null,
+          }
+        : null,
+    });
+    const normal = vi.mocked(apiClient.get).getMockImplementation()!;
+    vi.mocked(apiClient.get).mockImplementation(async (path, options) =>
+      path === "/me/permissions"
+        ? {
+            role: permission ? "owner" : "viewer",
+            permissions: permission ? [{ permission: "personal:consent", scope: "all" }] : [],
+          }
+        : normal(path, options),
+    );
+    const user = userEvent.setup();
+    const view = render(<TriggerFormDialog agentId="a1" open onOpenChange={vi.fn()} />, {
+      wrapper,
+    });
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.click(dialog.getByText("Advanced options"));
+    const identity = dialog.getByRole("checkbox", {
+      name: /Run as me|Runs as the person who made it/,
+    });
+    await waitFor(() =>
+      enabled ? expect(identity).toBeChecked() : expect(identity).not.toBeChecked(),
+    );
+    if (enabled) {
+      expect(
+        dialog.getByText("Runs as you. Your permissions and required approvals still apply."),
+      ).toBeVisible();
+      expect(identity).toBeEnabled();
+      await user.click(identity);
+      expect(identity).not.toBeChecked();
+      await user.click(identity);
+      expect(identity).toBeChecked();
+      await user.click(identity);
+      expect(identity).not.toBeChecked();
+      await user.click(dialog.getByText("Advanced options"));
+      await user.click(dialog.getByText("Advanced options"));
+      expect(dialog.getByRole("checkbox", { name: /Run as me/ })).not.toBeChecked();
+    } else expect(identity).toBeDisabled();
+    view.unmount();
+    useAuthStore.setState({ user: previous });
+  },
+);
+
+it("has no tool approvals choice in the form", async () => {
+  const user = userEvent.setup();
+  const view = render(<TriggerFormDialog agentId="a1" open onOpenChange={vi.fn()} />, { wrapper });
+  const dialog = within(await screen.findByRole("dialog"));
+  await user.click(dialog.getByText("Advanced options"));
+  expect(dialog.queryByRole("combobox", { name: "Tool approvals" })).toBeNull();
+  expect(dialog.getByRole("checkbox", { name: /Review access before enabling/ })).toBeVisible();
+  view.unmount();
+});
+
+it("creates a chat-only schedule on default/latest without configuration queries", async () => {
+  vi.mocked(apiClient.post).mockResolvedValue({
+    id: "t-chat-only",
+    agent_id: "a1",
+    trigger_type: "schedule",
+  });
+  render(<TriggerFormDialog agentId="a1" open onOpenChange={vi.fn()} />, { wrapper });
+  const dialog = await screen.findByRole("dialog");
+  await userEvent.type(
+    within(dialog).getByLabelText("Message"),
+    "Report using the published agent",
+  );
+  await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+  await waitFor(() =>
+    expect(apiClient.post).toHaveBeenCalledWith(
+      "/agents/a1/triggers",
+      expect.objectContaining({ environment_id: null }),
+    ),
+  );
+  expect(
+    vi
+      .mocked(apiClient.get)
+      .mock.calls.some(([url]) => /\/(environments|versions)(?:\?|$)/.test(url)),
+  ).toBe(false);
 });

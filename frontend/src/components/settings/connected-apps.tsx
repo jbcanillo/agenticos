@@ -2,8 +2,10 @@
 
 import { useState } from "react";
 import { PlugZap } from "lucide-react";
+import { useAuthStore } from "@/stores";
 import { useLocale, useTranslations } from "next-intl";
 
+import { SectionCard } from "@/components/settings/settings-section";
 import { EmptyState, ErrorState } from "@/components/states";
 import { Button, ConfirmDialog, DataTable, type Column } from "@/components/ui";
 import { useConnectedApps, usePermissions } from "@/hooks";
@@ -22,6 +24,7 @@ export function ConnectedApps() {
   const locale = useLocale();
   const { can } = usePermissions();
   const { apps, isLoading, error, refetch, disconnect } = useConnectedApps();
+  const userId = useAuthStore((state) => state.user?.id);
   const [leaving, setLeaving] = useState<ConnectedApp | null>(null);
 
   const columns: Column<ConnectedApp>[] = [
@@ -40,7 +43,7 @@ export function ConnectedApps() {
       ),
       hideBelow: "md",
     },
-    ...(can(Perm.apiKeysManage)
+    ...(can(Perm.apiKeysView)
       ? [
           {
             key: "user",
@@ -62,52 +65,54 @@ export function ConnectedApps() {
       key: "actions",
       header: "",
       align: "right",
-      cell: (app) => (
-        <Button size="sm" variant="outline" onClick={() => setLeaving(app)}>
-          {t("disconnect")}
-        </Button>
-      ),
+      // One's own application, or anybody's with `api_keys:revoke`.
+      cell: (app) =>
+        app.user_id === userId || can(Perm.apiKeysRevoke) ? (
+          <Button size="sm" variant="outline" onClick={() => setLeaving(app)}>
+            {t("disconnect")}
+          </Button>
+        ) : null,
     },
   ];
 
   return (
-    <section
-      className="border-border bg-card flex min-h-0 flex-1 flex-col rounded-xl border"
-      data-tour="connected-apps"
-    >
-      <header className="border-border border-b px-5 py-4">
-        <h2 className="text-foreground text-sm font-semibold">{t("connectedTitle")}</h2>
-        <p className="text-muted-foreground mt-1 text-xs">{t("connectedWhy")}</p>
-      </header>
+    <div className="flex min-h-0 flex-1 flex-col" data-tour="connected-apps">
       {/* Nothing connected is the usual state, and the card says so in a line
           rather than inside a table frame inside the card - a box in a box with
           a screen of empty space under the instructions above it. */}
-      {!isLoading && !error && apps.length === 0 ? (
-        <EmptyState
-          icon={PlugZap}
-          title={t("emptyTitle")}
-          description={t("emptyWhy")}
-          className="flex-1 border-0 bg-transparent py-8"
+      <SectionCard
+        framed
+        title={t("connectedTitle")}
+        description={t("connectedWhy")}
+        className="flex min-h-0 flex-1 flex-col"
+        contentClassName="flex min-h-0 flex-1 flex-col"
+      >
+        <DataTable
+          fillHeight
+          clientPagination
+          className="rounded-none border-0"
+          columns={columns}
+          rows={apps}
+          getRowKey={(app) => app.id}
+          loading={isLoading}
+          empty={
+            <EmptyState
+              icon={PlugZap}
+              title={t("emptyTitle")}
+              description={t("emptyWhy")}
+              className="border-0 bg-transparent py-8"
+            />
+          }
+          error={
+            error ? (
+              <ErrorState
+                title={t("couldNotLoad")}
+                cta={{ label: tc("retry"), onClick: () => void refetch() }}
+              />
+            ) : undefined
+          }
         />
-      ) : (
-        <div className="px-5 py-5">
-          <DataTable
-            className="rounded-none border-0"
-            columns={columns}
-            rows={apps}
-            getRowKey={(app) => app.id}
-            loading={isLoading}
-            error={
-              error ? (
-                <ErrorState
-                  title={t("couldNotLoad")}
-                  cta={{ label: tc("retry"), onClick: () => void refetch() }}
-                />
-              ) : undefined
-            }
-          />
-        </div>
-      )}
+      </SectionCard>
       {leaving && (
         <ConfirmDialog
           open
@@ -123,6 +128,6 @@ export function ConnectedApps() {
           }}
         />
       )}
-    </section>
+    </div>
   );
 }

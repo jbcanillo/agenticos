@@ -58,10 +58,10 @@ const COLORS = {
 
 // all sizes are a fraction of the size prop
 const ICON = 0.56;
-const BADGE = 0.38;
+const BADGE = 0.42;
 const DOT = 0.22;
-const FONT = 0.21;
-const PAD = 0.09;
+const FONT = 0.25;
+const PAD = 0.1;
 // how far out the badge sits, 1 puts it right on the edge
 const ORBIT = 0.9;
 
@@ -234,6 +234,7 @@ function CountBadge({
   color,
   dot,
   reduced,
+  className,
 }: {
   total: number;
   max: number;
@@ -241,6 +242,7 @@ function CountBadge({
   color: keyof typeof COLORS;
   dot: boolean;
   reduced: boolean;
+  className?: string;
 }) {
   const { side, inset } = badgeMetrics(size, dot);
   const clamped = total > max;
@@ -257,6 +259,7 @@ function CountBadge({
           className={cn(
             "pointer-events-none absolute z-10 grid place-items-center rounded-full",
             COLORS[color],
+            className,
           )}
           style={{
             top: inset,
@@ -266,9 +269,9 @@ function CountBadge({
             paddingInline: dot ? 0 : size * PAD,
             fontSize: size * FONT,
           }}
-          initial={{ scale: 0, opacity: 0 }}
-          animate={{ scale: 1, opacity: 1 }}
-          exit={{ scale: 0, opacity: 0 }}
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
           transition={reduced ? FADE : ENTER_SPRING}
         >
           {!dot && (
@@ -323,6 +326,11 @@ export type BellGlyphProps = Omit<
   size?: number;
   color?: keyof typeof COLORS;
   asChild?: boolean;
+  /**
+   * Extra classes for the badge - a ring in the colour of the surface behind
+   * the bell, so the badge reads as cut out of the glyph rather than stuck on it.
+   */
+  badgeClassName?: string;
   children?: ReactNode;
   /**
    * What a screen reader hears. The glyph and the badge are both `aria-hidden`
@@ -339,6 +347,7 @@ export function BellGlyph({
   size = 48,
   color = "brand",
   asChild = false,
+  badgeClassName,
   className,
   style,
   children,
@@ -358,6 +367,7 @@ export function BellGlyph({
       color={color}
       dot={variant === "dot"}
       reduced={reduced}
+      className={badgeClassName}
     />
   );
 
@@ -386,7 +396,7 @@ export function BellGlyph({
       // - it does not own the element - and keeps the hidden span instead.
       aria-label={label}
       className={cn(
-        "focus-visible:ring-ring relative grid place-items-center rounded-full transition-transform outline-none focus-visible:ring-2 active:scale-90 motion-reduce:active:scale-100",
+        "focus-visible:ring-ring relative grid place-items-center rounded-full outline-none focus-visible:ring-2",
         SURFACE,
         GLYPH,
         className,

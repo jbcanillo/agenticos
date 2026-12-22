@@ -29,6 +29,7 @@ from app.agents.capabilities.mirage import catalog
 from app.agents.prompt_variables import SYSTEM_VARIABLES
 from app.agents.spec import AgentSpec
 from app.api.deps import (
+    AgentPresenceSvc,
     AgentRegistrySvc,
     AgentRunnerSvc,
     ApiRunSvc,
@@ -39,11 +40,13 @@ from app.api.deps import (
     KnowledgeReachSvc,
     MentionSvc,
     MLSvc,
+    PortabilitySvc,
     PrefersAsync,
     SandboxConnectionSvc,
     limit_agent_run,
     limit_dictation,
     require,
+    require_any,
 )
 from app.api.public_api import INTERNAL, PUBLIC
 from app.api.routes.v1._stored_bytes import stored_image_response
@@ -56,16 +59,20 @@ from app.db.models.agent_run import RunSurface
 from app.schemas.agent import (
     AgentA2ARequest,
     AgentAvatarColorRequest,
+    AgentCallerList,
+    AgentCard,
     AgentCeiling,
     AgentClone,
     AgentCreate,
     AgentDetail,
+    AgentDraftDiscard,
     AgentDraftRevision,
     AgentDraftUpdate,
     AgentKnowledgeReach,
     AgentList,
     AgentMetadataRequest,
     AgentPublish,
+    AgentPublished,
     AgentRead,
     AgentRollback,
     AgentRunRequest,
@@ -75,6 +82,7 @@ from app.schemas.agent import (
     AgentVersionDetail,
     AgentVersionList,
     AgentVersionRead,
+    ApplyShippedAgentUpdate,
     CapabilityCatalog,
     CapabilityCatalogEntry,
     CapabilityEnabled,
@@ -88,20 +96,92 @@ from app.schemas.agent import (
     PromptVariableCatalog,
     PromptVariableRead,
     RunRequestRead,
+    ShippedAgentUpdate,
     SpecialistPromote,
     SystemAgentCreate,
     TemplateInstallRequest,
     TemplateInstallResult,
 )
+from app.schemas.agent_presence import AgentPinUpdate, AgentPresenceList
 from app.schemas.mention import MentionableList
 from app.schemas.mirage import MirageBackendList, MirageBackendRead
 from app.schemas.ml import DictationRead, DictationStatusRead
+from app.schemas.resource_bundle import (
+    BundleDestinationList,
+    BundleDestinationQuery,
+    BundleDocumentCreate,
+    BundleDownloadCreate,
+    BundleImportCreate,
+    BundleImportRead,
+    BundlePreview,
+)
 from app.services import agent_templates, mcp_listing, transcription
 from app.services.attachments import load_attached_files
 from app.services.capability_contracts import tool_contracts
-from app.services.platform_mcp import platform_tool_catalog
+from app.services.platform_mcp import agent_platform_tool_catalog
+from app.services.shipped_agents import ShippedAgentService
 
 router = APIRouter(dependencies=[PUBLIC])
+
+
+@router.get(
+    "/import-destinations",
+    response_model=BundleDestinationList,
+    dependencies=[
+        Depends(require_any(Perm.AGENTS_CREATE, Perm.WORKFLOWS_CREATE, Perm.PROJECTS_CREATE))
+    ],
+)
+async def list_import_destinations(
+    query: Annotated[BundleDestinationQuery, Query()], service: PortabilitySvc, ctx: Auth
+) -> Any:
+    """Browse accessible destination names; import checks access again when applying."""
+    return await service.destinations(ctx, query)
+
+
+@router.post(
+    "/import-preview",
+    response_model=BundlePreview,
+    dependencies=[Depends(require(Perm.AGENTS_CREATE))],
+)
+async def preview_agent_import(
+    data: BundleDocumentCreate, service: PortabilitySvc, ctx: Auth
+) -> Any:
+    """Review a YAML/JSON configuration and resolve accessible destination candidates."""
+    return await service.preview_document(ctx, data.text)
+
+
+@router.post(
+    "/import",
+    response_model=BundleImportRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require(Perm.AGENTS_CREATE))],
+)
+async def import_agent_bundle(data: BundleImportCreate, service: PortabilitySvc, ctx: Auth) -> Any:
+    """Create the reviewed private drafts; repeat the same operation ID to replay its receipt."""
+    return await service.import_agent(ctx, data)
+
+
+@router.get("/{agent_id}/export-preview", response_model=BundlePreview)
+async def preview_agent_export(
+    agent_id: UUID, service: PortabilitySvc, ctx: Auth, published: bool = False
+) -> Any:
+    """List the selected version's accessible dependencies before choosing what to download."""
+    return await service.export_agent(ctx, agent_id, metadata_only=True, published=published)
+
+
+@router.post("/{agent_id}/export", response_class=Response)
+async def download_agent_bundle(
+    agent_id: UUID, data: BundleDownloadCreate, service: PortabilitySvc, ctx: Auth
+) -> Any:
+    """Download selected definitions, excluding keys, OAuth grants and activation."""
+    content = await service.download_agent(ctx, agent_id, data)
+    return Response(
+        content=content,
+        media_type="application/json" if data.file_format == "json" else "application/yaml",
+        headers={
+            "Content-Disposition": f'attachment; filename="agent-{agent_id}.{data.file_format}"'
+        },
+    )
 
 
 @router.get(
@@ -199,7 +279,7 @@ async def list_agent_templates(service: AgentRegistrySvc, ctx: Auth) -> Any:
     "/templates/install",
     response_model=TemplateInstallResult,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require(Perm.AGENTS_EDIT))],
+    dependencies=[Depends(require(Perm.AGENTS_CREATE))],
 )
 async def install_agent_template(
     data: TemplateInstallRequest, service: AgentRegistrySvc, ctx: Auth
@@ -219,8 +299,8 @@ async def install_agent_template(
     response_model=McpCatalog,
     dependencies=[Depends(require(Perm.AGENTS_VIEW))],
 )
-async def list_mcp_catalog(db: DBSession) -> Any:
-    """The whole curated catalog, unpaged, plus what the mirror reaches.
+async def list_mcp_catalog(db: DBSession, ctx: Auth) -> Any:
+    """The caller's curated catalog and metadata for accessible saved bindings.
 
     Unpaged on purpose and not the browsable list: a caller resolving a
     *connection* to the entry it points at needs every entry to compare against,
@@ -228,13 +308,15 @@ async def list_mcp_catalog(db: DBSession) -> Any:
 
     Hand-curated rather than mirrored: each entry is a small promise that the
     auth flow works and the description is honest. `registry_total` says how many
-    the mirror holds beside them, so a count line can say what searching reaches.
+    the reader's filtered mirror holds beside them. Entries retained only to resolve
+    existing bindings have `gallery_visible=false` and are not offered for discovery.
     """
-    items = [McpCatalogEntry(**vars(server)) for server in await mcp_listing.curated(db)]
+    catalog = await mcp_listing.catalog_for_reader(db, ctx)
+    items = [McpCatalogEntry(**vars(server)) for server in catalog.items]
     return McpCatalog(
         items=items,
         total=len(items),
-        registry_total=await mcp_listing.mirror_size(db),
+        registry_total=catalog.registry_total,
     )
 
 
@@ -258,8 +340,11 @@ async def list_platform_mcp_tools() -> Any:
             writes=tool.writes,
             ungated=tool.ungated,
             always_asks=tool.always_asks,
+            waivable=tool.waivable,
+            default_approval_free=tool.default_approval_free,
+            conditional_approval=tool.conditional_approval,
         )
-        for tool in platform_tool_catalog()
+        for tool in agent_platform_tool_catalog()
     ]
     return PlatformMcpToolList(items=items, total=len(items))
 
@@ -316,6 +401,35 @@ async def list_mcp_servers(
     )
 
 
+@router.get(
+    "/presence",
+    response_model=AgentPresenceList,
+    openapi_extra=INTERNAL,
+    dependencies=[Depends(require(Perm.AGENTS_VIEW))],
+)
+async def list_agent_presence(service: AgentPresenceSvc, ctx: Auth) -> Any:
+    """The caller's agents and what each is doing for them now.
+
+    Busy, waiting, stopped and unopened-result agents first, then pinned, then
+    recently used. Only the caller's own runs count; an agent they can no longer
+    see is left out.
+    """
+    return await service.for_person(ctx)
+
+
+@router.put(
+    "/{agent_id}/pin",
+    status_code=status.HTTP_204_NO_CONTENT,
+    openapi_extra=INTERNAL,
+    response_model=None,
+)
+async def pin_agent(
+    agent_id: UUID, body: AgentPinUpdate, service: AgentPresenceSvc, ctx: Auth
+) -> None:
+    """Pin or unpin an agent in the caller's own chat sidebar. Idempotent."""
+    await service.set_pin(ctx, agent_id, pinned=body.pinned)
+
+
 @router.get("", response_model=AgentList, dependencies=[Depends(require(Perm.AGENTS_VIEW))])
 async def list_agents(
     service: AgentRegistrySvc,
@@ -338,6 +452,9 @@ async def list_agents(
         list[str], Query(description="Keep agents in any of these categories")
     ] = [],  # noqa: B006
     tag: Annotated[list[str], Query(description="Keep agents carrying any of these tags")] = [],  # noqa: B006
+    project_id: UUID | None = Query(
+        None, description="Only resources linked to this accessible project"
+    ),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
 ) -> Any:
@@ -354,6 +471,7 @@ async def list_agents(
         kind=kind,
         categories=category,
         tags=tag,
+        **({"project_id": project_id} if project_id is not None else {}),
         skip=skip,
         limit=limit,
     )
@@ -366,7 +484,7 @@ async def list_agents(
 @router.get(
     "/ceiling",
     response_model=AgentCeiling,
-    dependencies=[Depends(require(Perm.AGENTS_EDIT))],
+    dependencies=[Depends(require(Perm.AGENTS_CREATE))],
 )
 async def get_agent_ceiling(service: AgentRegistrySvc, ctx: Auth) -> Any:
     """The deployment's agents-per-organization limit, and whether a create would hit it.
@@ -385,7 +503,7 @@ async def get_agent_ceiling(service: AgentRegistrySvc, ctx: Auth) -> Any:
     "",
     response_model=AgentRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require(Perm.AGENTS_EDIT))],
+    dependencies=[Depends(require(Perm.AGENTS_CREATE))],
 )
 async def create_agent(data: AgentCreate, service: AgentRegistrySvc, ctx: Auth) -> Any:
     """Create an agent in draft. It cannot run until published."""
@@ -405,7 +523,7 @@ async def create_agent(data: AgentCreate, service: AgentRegistrySvc, ctx: Auth) 
     "/system",
     response_model=AgentRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require(Perm.AGENTS_EDIT))],
+    dependencies=[Depends(require(Perm.AGENTS_CREATE))],
 )
 async def create_system_agent(data: SystemAgentCreate, service: EvalHelperSvc, ctx: Auth) -> Any:
     """Create a system agent of the organization's own - today, a judge.
@@ -421,7 +539,7 @@ async def create_system_agent(data: SystemAgentCreate, service: EvalHelperSvc, c
     "/promote",
     response_model=AgentRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require(Perm.AGENTS_EDIT))],
+    dependencies=[Depends(require(Perm.AGENTS_CREATE))],
 )
 async def promote_specialist(data: SpecialistPromote, service: AgentRegistrySvc, ctx: Auth) -> Any:
     """Promote a specialist into a draft agent the caller owns.
@@ -446,6 +564,13 @@ async def get_knowledge_reach(agent_id: UUID, service: KnowledgeReachSvc, ctx: A
     return await service.for_agent(ctx, agent_id)
 
 
+@router.get("/{agent_id}/chat-mentions", response_model=MentionableList)
+async def list_chat_mentions(agent_id: UUID, service: MentionSvc, ctx: Auth) -> Any:
+    """Safe public identities for a chat picker, without inspecting agent bindings."""
+    items = await service.chat_available(ctx, agent_id)
+    return MentionableList(items=items, total=len(items))
+
+
 @router.get("/{agent_id}/mentionables", response_model=MentionableList)
 async def list_mentionables(
     agent_id: UUID,
@@ -461,25 +586,37 @@ async def list_mentionables(
     to, and its knowledge bases, skills and context files - nothing the agent
     could not already reach, and nothing the caller could not use.
     """
-    items = await service.available(ctx, agent_id, draft=draft)
+    items = await service.configuration_available(ctx, agent_id, draft=draft)
     return MentionableList(items=items, total=len(items))
+
+
+@router.get("/{agent_id}/card", response_model=AgentCard)
+async def get_agent_card(agent_id: UUID, service: AgentRegistrySvc, ctx: Auth) -> Any:
+    """Public discovery metadata and chat starters, without instructions or bindings."""
+    return await service.card(ctx, agent_id)
 
 
 @router.get("/{agent_id}", response_model=AgentDetail)
 async def get_agent(agent_id: UUID, service: AgentRegistrySvc, ctx: Auth) -> Any:
     """One agent with the spec currently being edited."""
     agent = await service.get(ctx, agent_id)
-    # `model_validate` reads the row's columns and parses `draft_spec` (JSONB) into
-    # `AgentSpec` off the schema field, so this route names only the one value the
-    # row does not carry: `can_run`, `can_edit` and `can_publish` are this caller's,
-    # not the agent's.
-    return AgentDetail.model_validate(agent).model_copy(
-        update={
-            "can_run": await service.may_run(ctx, agent),
-            "can_edit": await service.may_edit(ctx, agent),
-            "can_publish": await service.may_publish(ctx, agent),
-        }
-    )
+    return await service.detail_for(ctx, agent)
+
+
+@router.get("/{agent_id}/shipped-update", response_model=ShippedAgentUpdate, openapi_extra=INTERNAL)
+async def review_shipped_update(agent_id: UUID, db: DBSession, ctx: Auth) -> Any:
+    """Preview which fields the built-in defaults replace."""
+    return await ShippedAgentService(db).review_update(ctx, agent_id)
+
+
+@router.post(
+    "/{agent_id}/shipped-update", status_code=204, response_model=None, openapi_extra=INTERNAL
+)
+async def apply_shipped_update(
+    agent_id: UUID, data: ApplyShippedAgentUpdate, db: DBSession, ctx: Auth
+) -> Any:
+    """Apply the exact revision the caller reviewed."""
+    await ShippedAgentService(db).apply_update(ctx, agent_id, data.expected_revision)
 
 
 @router.get("/{agent_id}/draft-revision", response_model=AgentDraftRevision)
@@ -511,6 +648,28 @@ async def save_draft(
 
 
 @router.post(
+    "/{agent_id}/draft/discard",
+    response_model=AgentDetail,
+)
+async def discard_draft(
+    agent_id: UUID, data: AgentDraftDiscard, service: AgentRegistrySvc, ctx: Auth
+) -> Any:
+    """Reset the draft to the latest published spec without creating a version.
+
+    Requires edit and view access. Returns 409 without writing if the draft revision or
+    the latest published version changed since confirmation. Returns the restored draft
+    with the caller's effective permissions, like the agent detail endpoint.
+    """
+    agent = await service.discard_draft(
+        ctx,
+        agent_id,
+        expected_revision=data.expected_revision,
+        expected_version_id=data.expected_version_id,
+    )
+    return await service.detail_for(ctx, agent)
+
+
+@router.post(
     "/{agent_id}/validate",
     status_code=status.HTTP_204_NO_CONTENT,
     response_model=None,
@@ -529,13 +688,34 @@ async def validate_draft(agent_id: UUID, service: AgentRegistrySvc, ctx: Auth) -
 
 @router.post(
     "/{agent_id}/publish",
-    response_model=AgentVersionRead,
+    response_model=AgentPublished,
 )
 async def publish_agent(
     agent_id: UUID, data: AgentPublish, service: AgentRegistrySvc, ctx: Auth
 ) -> Any:
-    """Validate the draft and freeze it as the version that runs."""
-    return await service.publish(ctx, agent_id, note=data.note)
+    """Validate the draft and freeze it as the version that runs.
+
+    `update_callers` moves the named agents that delegate to this one onto the
+    new version in the same transaction; `callers_updated` lists their new
+    versions.
+    """
+    return await service.publish_with_callers(
+        ctx, agent_id, note=data.note, update_callers=data.update_callers
+    )
+
+
+@router.get(
+    "/{agent_id}/callers",
+    response_model=AgentCallerList,
+)
+async def list_agent_callers(agent_id: UUID, service: AgentRegistrySvc, ctx: Auth) -> Any:
+    """The agents whose published version pins this one as a delegate.
+
+    Each says which version it pins, whether that is behind this agent's current
+    version, and whether you may republish it - which is what `update_callers`
+    on publish needs.
+    """
+    return await service.callers(ctx, agent_id)
 
 
 @router.post(
@@ -956,11 +1136,24 @@ async def run_agent(
     minutes does not hold a connection - or a proxy's read timeout - open. Only
     then is `Idempotency-Key` honoured; a synchronous call carrying one is refused
     rather than letting the caller believe a retry is safe when it is not.
+
+    With `steer: true`, a text follow-up can join the asynchronous run currently
+    working on the same conversation, agent and environment under the same
+    credential. Its poll receipt then reads `steered` and identifies the run.
+    If there is no match or no further model request takes the correction,
+    the worker handles it as a separate turn.
     """
     if respond_async and data.draft:
         raise refused_field(
             "draft", "A draft is tried synchronously - leave out Prefer: respond-async"
         )
+    if data.steer:
+        if not respond_async:
+            raise refused_field("steer", "Steering requires Prefer: respond-async")
+        if data.conversation_id is None:
+            raise refused_field("conversation_id", "Steering requires an existing conversation_id")
+        if data.file_ids:
+            raise refused_field("file_ids", "Steering takes text only; send files in a normal turn")
     if respond_async:
         queued = await api_runs.queue(ctx, agent_id, data, idempotency_key=idempotency_key)
         return JSONResponse(
@@ -999,6 +1192,7 @@ async def run_agent(
         conversation_id=conversation_id,
         message_history=history,
         environment_id=data.environment_id,
+        project_execution_target=data.project_execution_target,
         attachments=attachments,
         structured=structured,
         reports_failure=True,
@@ -1013,6 +1207,7 @@ async def run_agent(
         status=run.status,
         cost_usd=run.cost_usd,
         cost_is_partial=run.cost_is_partial,
+        partial_reason=run.partial_reason,
         input_tokens=run.input_tokens,
         output_tokens=run.output_tokens,
         cache_read_tokens=run.cache_read_tokens,

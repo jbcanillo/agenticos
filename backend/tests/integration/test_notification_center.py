@@ -8,13 +8,17 @@ built on real SQL (`ON CONFLICT`, a forced `IntegrityError`, `resolve_access`
 against a real grant-less row) that a mocked repository cannot exercise.
 """
 
+import dataclasses
 import uuid
 from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import AuthContext
+from app.db.models.agent import Agent
+from app.db.models.agent_run import AgentRun, ApprovalStatus, RunStatus, RunSurface, ToolApproval
 from app.db.models.announcement import Announcement
 from app.db.models.artifact import Artifact
 from app.db.models.knowledge_base import KnowledgeBase
@@ -23,9 +27,15 @@ from app.db.models.notification_delivery import NotificationDelivery
 from app.db.models.notification_preference import NotificationChannelPreference
 from app.db.models.organization import Organization, OrganizationMember
 from app.db.models.user import User
+from app.db.models.virtual_table import VirtualTable
 from app.repositories import notification as notification_repo
 from app.services import notification_center
-from app.services.notification_center import NotificationCenterService
+from app.services.notification_center import (
+    APPROVABLE_BY,
+    APPROVABLE_CALLS,
+    NotificationCenterService,
+    PreferenceItem,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -68,10 +78,58 @@ async def _member(db, org: Organization, *, role: str) -> User:
     return user
 
 
+async def _preference_rows(db, user_id: uuid.UUID) -> list[NotificationChannelPreference]:
+    result = await db.execute(
+        select(NotificationChannelPreference).where(
+            NotificationChannelPreference.user_id == user_id
+        )
+    )
+    return list(result.scalars().all())
+
+
 def _ctx(user: User, org: Organization, *, role: str) -> AuthContext:
     return AuthContext(
         user_id=user.id, organization_id=org.id, role=role, is_app_admin=user.is_app_admin
     )
+
+
+async def _own_platform_call(db, org: Organization, person: User) -> ToolApproval:
+    """A run of `person`'s parked on their own platform call that always asks."""
+    agent = Agent(
+        id=uuid.uuid4(),
+        organization_id=org.id,
+        slug=f"architect-{uuid.uuid4().hex[:8]}",
+        name="Architect",
+        draft_spec={},
+    )
+    db.add(agent)
+    await db.flush()
+    run = AgentRun(
+        id=uuid.uuid4(),
+        organization_id=org.id,
+        agent_id=agent.id,
+        user_id=person.id,
+        status=RunStatus.AWAITING_APPROVAL.value,
+        surface=RunSurface.WEB.value,
+        started_at=datetime.now(UTC),
+    )
+    db.add(run)
+    await db.flush()
+    approval = ToolApproval(
+        id=uuid.uuid4(),
+        organization_id=org.id,
+        run_id=run.id,
+        agent_id=agent.id,
+        tool_id="agenticos_accept_improvement",
+        platform_call=True,
+        tool_args={},
+        status=ApprovalStatus.PENDING.value,
+        always_asks=True,
+        created_at=datetime.now(UTC),
+    )
+    db.add(approval)
+    await db.flush()
+    return approval
 
 
 class TestWriteDedup:
@@ -954,6 +1012,37 @@ class TestReadGateApprovalDegrade:
         # stored, decider-flavoured summary asking them to act.
         assert non_decider_gate.summary_override == "jarvis's run is held, waiting on an approval"
 
+    @pytest.mark.security
+    async def test_the_runs_person_keeps_the_link_only_while_their_own_call_waits(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        person = await _member(db, org, role="builder")  # no APPROVALS_DECIDE
+        call = await _own_platform_call(db, org, person)
+        service = NotificationCenterService(db)
+        await service.write(
+            recipients=[person.id],
+            event_type=NotificationEventType.APPROVAL_REQUESTED,
+            occurrence_id="approval-own",
+            summary="Architect is waiting on your approval",
+            context_url="/chat?id=c",
+            render_context={
+                "agent_name": "Architect",
+                APPROVABLE_BY: str(person.id),
+                APPROVABLE_CALLS: [str(call.id)],
+            },
+            organization_id=org.id,
+        )
+        reader = _ctx(person, org, role="builder")
+
+        rows, gates, _ = await service.list_inbox(reader, after=None, limit=10)
+        assert gates[rows[0].id].strip_context_url is False
+        assert gates[rows[0].id].summary_override is None
+
+        call.status = ApprovalStatus.APPROVED.value
+        await db.flush()
+        rows, gates, _ = await service.list_inbox(reader, after=None, limit=10)
+        assert gates[rows[0].id].strip_context_url is True
+
 
 class TestReadGateOrgAdminOrAppAdmin:
     async def test_an_org_scoped_security_event_excludes_a_plain_member(self, db):
@@ -1104,6 +1193,151 @@ class TestReadGateRunsView:
             _ctx(cannot_view, org, role="viewer"), after=None, limit=10
         )
         assert hidden_rows == []
+
+
+class TestReadGateChannelsManage:
+    async def _write(self, service, org, recipients):
+        await service.write(
+            recipients=recipients,
+            event_type=NotificationEventType.CHANNEL_BINDING_REQUESTED,
+            occurrence_id="request-1",
+            summary="Bea asked to bind Support to Front desk.",
+            organization_id=org.id,
+        )
+
+    @pytest.mark.security
+    async def test_a_request_is_shown_to_those_who_hold_channels_manage_only(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        admin = await _member(db, org, role="admin")
+        builder = await _member(db, org, role="builder")
+        service = NotificationCenterService(db)
+        await self._write(service, org, [admin.id, builder.id])
+
+        shown, _, _ = await service.list_inbox(_ctx(admin, org, role="admin"), after=None, limit=10)
+        hidden, _, _ = await service.list_inbox(
+            _ctx(builder, org, role="builder"), after=None, limit=10
+        )
+
+        assert len(shown) == 1
+        assert hidden == []
+        assert (await service.unread_count(_ctx(builder, org, role="builder"))).count == 0
+
+    @pytest.mark.security
+    async def test_somebody_who_lost_the_permission_since_is_no_longer_shown_the_row(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        admin = await _member(db, org, role="admin")
+        service = NotificationCenterService(db)
+        await self._write(service, org, [admin.id])
+
+        demoted, _, _ = await service.list_inbox(
+            _ctx(admin, org, role="builder"), after=None, limit=10
+        )
+
+        assert demoted == []
+
+    async def test_the_answer_to_the_requester_is_shown_whatever_their_role(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        builder = await _member(db, org, role="builder")
+        service = NotificationCenterService(db)
+        await service.write(
+            recipients=[builder.id],
+            event_type=NotificationEventType.CHANNEL_BINDING_DECIDED,
+            occurrence_id="request-1",
+            summary="Your request was approved.",
+            organization_id=org.id,
+        )
+
+        shown, _, _ = await service.list_inbox(
+            _ctx(builder, org, role="builder"), after=None, limit=10
+        )
+
+        assert len(shown) == 1
+
+
+class TestReadGateMembersManage:
+    @pytest.mark.security
+    async def test_a_report_is_shown_to_those_who_hold_members_manage_only(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        admin = await _member(db, org, role="admin")
+        member = await _member(db, org, role="member")
+        service = NotificationCenterService(db)
+        await service.write(
+            recipients=[admin.id, member.id],
+            event_type=NotificationEventType.CONTENT_REPORTED,
+            occurrence_id="report-1",
+            summary="Bea reported an agent's answer as offensive.",
+            organization_id=org.id,
+        )
+
+        shown, _, _ = await service.list_inbox(_ctx(admin, org, role="admin"), after=None, limit=10)
+        hidden, _, _ = await service.list_inbox(
+            _ctx(member, org, role="member"), after=None, limit=10
+        )
+
+        assert len(shown) == 1
+        assert hidden == []
+
+
+class TestReadGateTablesView:
+    async def test_cells_to_review_are_shown_only_while_the_table_opens(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        member = await _member(db, org, role="member")
+        table = VirtualTable(
+            organization_id=org.id, owner_user_id=owner.id, name="Leads", visibility="private"
+        )
+        db.add(table)
+        await db.flush()
+        service = NotificationCenterService(db)
+        for occurrence, table_id in (("cells-1", str(table.id)), ("cells-2", "not-a-table")):
+            await service.write(
+                recipients=[owner.id, member.id],
+                event_type=NotificationEventType.TABLE_CELLS_REVIEW,
+                occurrence_id=occurrence,
+                summary="2 cells of 'Size' in 'Leads' need your review.",
+                render_context={"table_id": table_id},
+                organization_id=org.id,
+            )
+
+        shown, _, _ = await service.list_inbox(_ctx(owner, org, role="owner"), after=None, limit=10)
+        hidden, _, _ = await service.list_inbox(
+            _ctx(member, org, role="member"), after=None, limit=10
+        )
+
+        assert [item.occurrence_id for item in shown] == ["cells-1"]
+        assert hidden == []
+
+    async def test_a_comment_mention_is_shown_only_while_its_table_opens(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        table = VirtualTable(
+            organization_id=org.id, owner_user_id=owner.id, name="Leads", visibility="private"
+        )
+        db.add(table)
+        await db.flush()
+        service = NotificationCenterService(db)
+        for occurrence, table_id in (("comment-1", str(table.id)), ("comment-2", "not-a-table")):
+            await service.write(
+                recipients=[owner.id],
+                event_type=NotificationEventType.MENTIONED,
+                occurrence_id=occurrence,
+                summary="Ada mentioned you in a comment on 'Acme'.",
+                render_context={
+                    "wording": "comment_mentioned",
+                    "resource_kind": "table_record",
+                    "resource_id": str(uuid.uuid4()),
+                    "table_id": table_id,
+                },
+                organization_id=org.id,
+            )
+
+        shown, _, _ = await service.list_inbox(_ctx(owner, org, role="owner"), after=None, limit=10)
+
+        assert [item.occurrence_id for item in shown] == ["comment-1"]
 
 
 class TestReadGateCollectionsView:
@@ -2625,6 +2859,169 @@ class TestPreferences:
         assert len(written) == 1
         assert written[0].in_app_visible is False
 
+    async def test_bulk_update_overwrites_existing_rows_and_inserts_new_ones(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        service = NotificationCenterService(db)
+        ctx = _ctx(owner, org, role="owner")
+        await service.update_preference(
+            ctx,
+            event_type=NotificationEventType.RUN_FAILED,
+            channel=NotificationChannel.EMAIL,
+            enabled=False,
+        )
+
+        result = await service.update_preferences(
+            ctx,
+            [
+                PreferenceItem(NotificationEventType.RUN_FAILED, NotificationChannel.EMAIL, True),
+                PreferenceItem(
+                    NotificationEventType.RUN_COMPLETED, NotificationChannel.EMAIL, False
+                ),
+                PreferenceItem(
+                    NotificationEventType.RUN_COMPLETED, NotificationChannel.PUSH, False
+                ),
+            ],
+        )
+
+        by_pair = {(i.event_type, i.channel): i.enabled for i in result}
+        assert by_pair[(NotificationEventType.RUN_FAILED, NotificationChannel.EMAIL)] is True
+        assert by_pair[(NotificationEventType.RUN_COMPLETED, NotificationChannel.EMAIL)] is False
+        assert by_pair[(NotificationEventType.RUN_COMPLETED, NotificationChannel.PUSH)] is False
+        rows = await _preference_rows(db, owner.id)
+        assert len(rows) == 3
+
+    async def test_a_restore_call_leaves_exactly_the_given_values(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        service = NotificationCenterService(db)
+        ctx = _ctx(owner, org, role="owner")
+        email = NotificationChannel.EMAIL
+        pairs = [
+            (NotificationEventType.RUN_COMPLETED, True),
+            (NotificationEventType.RUN_FAILED, False),
+            (NotificationEventType.INGESTION_FAILED, True),
+        ]
+        await service.update_preferences(ctx, [PreferenceItem(e, email, False) for e, _ in pairs])
+
+        await service.update_preferences(ctx, [PreferenceItem(e, email, v) for e, v in pairs])
+
+        rows = await _preference_rows(db, owner.id)
+        assert {(r.event_type, r.enabled) for r in rows} == {(e.value, v) for e, v in pairs}
+
+    async def test_bulk_update_stamps_updated_at_on_overwritten_rows(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        service = NotificationCenterService(db)
+        ctx = _ctx(owner, org, role="owner")
+        item = PreferenceItem(NotificationEventType.RUN_FAILED, NotificationChannel.EMAIL, False)
+        await service.update_preferences(ctx, [item])
+        old = datetime(2020, 1, 1, tzinfo=UTC)
+        await db.execute(
+            update(NotificationChannelPreference)
+            .where(NotificationChannelPreference.user_id == owner.id)
+            .values(updated_at=old)
+        )
+
+        await service.update_preferences(
+            ctx,
+            [PreferenceItem(NotificationEventType.RUN_FAILED, NotificationChannel.EMAIL, True)],
+        )
+
+        [row] = await _preference_rows(db, owner.id)
+        await db.refresh(row)
+        assert row.enabled is True
+        assert row.updated_at > old
+
+    async def test_bulk_refusal_writes_nothing(self, db):
+        from app.core.exceptions import BadRequestError
+
+        owner = await _user(db)
+        org = await _org(db, owner)
+        service = NotificationCenterService(db)
+        ctx = _ctx(owner, org, role="owner")
+
+        for bad in (
+            PreferenceItem(NotificationEventType.BUDGET_EXCEEDED, NotificationChannel.EMAIL, False),
+            PreferenceItem(NotificationEventType.SECURITY_EVENT, NotificationChannel.IN_APP, False),
+        ):
+            with pytest.raises(BadRequestError):
+                await service.update_preferences(
+                    ctx,
+                    [
+                        PreferenceItem(
+                            NotificationEventType.RUN_COMPLETED, NotificationChannel.EMAIL, False
+                        ),
+                        bad,
+                    ],
+                )
+        run_completed_email = PreferenceItem(
+            NotificationEventType.RUN_COMPLETED, NotificationChannel.EMAIL, False
+        )
+        with pytest.raises(BadRequestError):
+            await service.update_preferences(ctx, [run_completed_email, run_completed_email])
+        assert await _preference_rows(db, owner.id) == []
+
+    async def test_a_mandatory_event_still_delivers_after_email_is_off_everywhere(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        admin = await _member(db, org, role="admin")
+        service = NotificationCenterService(db)
+        before = {
+            column: getattr(admin, column)
+            for column in ("notify_budget_alerts", "notify_approval_requests")
+            if hasattr(admin, column)
+        }
+        listed = await service.list_preferences(_ctx(admin, org, role="admin"))
+        await service.update_preferences(
+            _ctx(admin, org, role="admin"),
+            [
+                PreferenceItem(i.event_type, i.channel, False)
+                for i in listed
+                if i.channel is NotificationChannel.EMAIL
+            ],
+        )
+
+        [notification] = await service.write(
+            recipients=[admin.id],
+            event_type=NotificationEventType.SECURITY_EVENT,
+            occurrence_id="audit-bulk",
+            summary="A secret was rotated",
+            organization_id=org.id,
+        )
+
+        deliveries = (
+            (
+                await db.execute(
+                    select(NotificationDelivery).where(
+                        NotificationDelivery.notification_id == notification.id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [d.channel for d in deliveries] == ["email"]
+        await db.refresh(admin)
+        assert before
+        assert {column: getattr(admin, column) for column in before} == before
+
+    async def test_bulk_update_leaves_another_users_rows_alone(self, db):
+        owner = await _user(db)
+        org = await _org(db, owner)
+        other = await _member(db, org, role="member")
+        service = NotificationCenterService(db)
+        item = PreferenceItem(NotificationEventType.RUN_FAILED, NotificationChannel.EMAIL, False)
+        await service.update_preferences(_ctx(other, org, role="member"), [item])
+
+        await service.update_preferences(
+            _ctx(owner, org, role="owner"),
+            [PreferenceItem(NotificationEventType.RUN_FAILED, NotificationChannel.EMAIL, True)],
+        )
+
+        [theirs] = await _preference_rows(db, other.id)
+        assert theirs.enabled is False
+
 
 @pytest.mark.security
 async def test_routine_policy_database_errors_propagate_without_a_savepoint(db, monkeypatch):
@@ -2651,3 +3048,53 @@ async def test_routine_policy_database_errors_propagate_without_a_savepoint(db, 
             render_context={"routine_origin_id": str(uuid.uuid4())},
             use_savepoint=False,
         )
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(
+    "change",
+    [
+        "other_person",
+        "unbound",
+        "not_always",
+        "other_tenant",
+        "key",
+        "publisher",
+        "malformed_calls",
+        "calls_not_a_list",
+    ],
+)
+async def test_an_own_call_notice_rechecks_the_current_call_and_person(
+    db: AsyncSession, change: str
+) -> None:
+    owner = await _user(db)
+    org = await _org(db, owner)
+    person = await _member(db, org, role="member")
+    call = await _own_platform_call(db, org, person)
+    reader = _ctx(person, org, role="member")
+    notice = Notification(
+        organization_id=org.id,
+        render_context={APPROVABLE_BY: str(person.id), APPROVABLE_CALLS: [str(call.id)]},
+    )
+    service = NotificationCenterService(db)
+    assert await service.answers_own_call(reader, notice)
+    if change == "other_person":
+        run = await db.get(AgentRun, call.run_id)
+        assert run is not None
+        run.user_id = owner.id
+    elif change == "unbound":
+        call.platform_call = False
+    elif change == "not_always":
+        call.always_asks = False
+    elif change == "other_tenant":
+        notice.organization_id = uuid.uuid4()
+    elif change == "key":
+        reader = dataclasses.replace(reader, api_key_id=uuid.uuid4())
+    elif change == "malformed_calls":
+        notice.render_context = {APPROVABLE_BY: str(person.id), APPROVABLE_CALLS: "not-a-list"}
+    elif change == "calls_not_a_list":
+        notice.render_context = {APPROVABLE_BY: str(person.id), APPROVABLE_CALLS: 7}
+    else:
+        reader = dataclasses.replace(reader, subject_is_publisher_fallback=True)
+    await db.flush()
+    assert not await service.answers_own_call(reader, notice)

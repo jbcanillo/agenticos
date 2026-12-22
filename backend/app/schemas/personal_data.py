@@ -7,10 +7,20 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from app.schemas.personal_model_key import PersonalModelKeyRead
-from app.schemas.routine_actions import RoutineConsent
+from app.schemas.personal_model_key import PersonalModelGenerationRead, PersonalModelKeyRead
 from app.schemas.routine_sources import RoutineSourcePolicy
 from app.schemas.telephony import PhoneContactConfig
+
+
+class ChatGPTRegistrationRead(BaseModel):
+    """Owner's public registration metadata, without security intent or grants."""
+
+    model_config = ConfigDict(from_attributes=True)
+    organization_id: UUID
+    host_id: UUID
+    client_id: str | None
+    created_at: datetime
+    updated_at: datetime | None
 
 
 class RoutineAnswerExport(BaseModel):
@@ -35,6 +45,7 @@ class RoutineDeviceWaitExport(BaseModel):
     device_id: UUID
     status: Literal["waiting", "started", "cancelled", "expired", "failed"]
     event_context: str | None
+    event_source_id: UUID | None = None
     reason: str | None
     admission_failures: int
     created_at: datetime
@@ -57,7 +68,6 @@ class RoutineSourceExport(BaseModel):
     id: UUID
     organization_id: UUID
     approved_sources: RoutineSourcePolicy | None
-    action_consents: list[RoutineConsent] = Field(default_factory=list)
 
 
 class ProjectTrackingExport(BaseModel):
@@ -255,13 +265,20 @@ class PersonalDataExport(BaseModel):
         description=(
             "What the agents did to answer those turns, with the arguments sent and "
             "what came back - a transcript without them says an agent did something "
-            "and not what."
+            "and not what. A call the agent's author hid is left out, or carries "
+            "`[REDACTED]` for its result, as the chat showed it."
         )
     )
     memberships: list[dict[str, Any]] = Field(
         description="Which organizations they belong to, as what, and since when."
     )
     ratings: list[dict[str, Any]] = Field(description="Answers they marked good or bad.")
+    reactions: list[dict[str, Any]] = Field(
+        default_factory=list, description="The emoji they put on chat messages."
+    )
+    run_outcomes: list[dict[str, Any]] = Field(
+        default_factory=list, description="Outcomes they reported for runs after the runs ended."
+    )
     case_verdicts: list[dict[str, Any]] = Field(
         description="Eval scores they passed or failed by hand, with the note they left."
     )
@@ -285,7 +302,7 @@ class PersonalDataExport(BaseModel):
         )
     )
     channel_identities: list[dict[str, Any]] = Field(
-        description="The Slack, Telegram and Mattermost accounts they linked."
+        description="The Slack, Telegram, Mattermost, Teams, Discord and WhatsApp accounts they linked."
     )
     slash_commands: list[dict[str, Any]] = Field(description="Shortcuts they saved.")
     dashboard_layouts: list[dict[str, Any]] = Field(description="How they arranged their console.")
@@ -301,8 +318,16 @@ class PersonalDataExport(BaseModel):
     notification_routes: list[dict[str, Any]] = Field(
         default_factory=list, description="Their explicit private notification destinations."
     )
+    chatgpt_registrations: list[ChatGPTRegistrationRead] = Field(
+        default_factory=list,
+        description="Official ChatGPT application registration metadata; no grants or security generation.",
+    )
     personal_model_keys: list[PersonalModelKeyRead] = Field(
         default_factory=list, description="Personal LLM connection metadata; never API keys."
+    )
+    personal_model_generations: list[PersonalModelGenerationRead] = Field(
+        default_factory=list,
+        description="Connection security metadata retained after disconnection; no grant or authorization generation.",
     )
     coding_accounts: list[dict[str, Any]] = Field(
         default_factory=list,
@@ -319,6 +344,10 @@ class PersonalDataExport(BaseModel):
             "The API keys they issued: name, prefix, permissions and dates. "
             "Never the key or its hash."
         )
+    )
+    personal_work_context: list[dict[str, JsonValue]] = Field(
+        default_factory=list,
+        description="Private derived work checkpoints whose sources remain readable.",
     )
     suggestions: list[dict[str, Any]] = Field(
         description=(
@@ -366,6 +395,20 @@ class PersonalDataPurge(BaseModel):
     case_copies: int = Field(
         description="Eval attempts and scores of those revisions, cleared of what they recorded."
     )
+    search_variants: int = Field(
+        default=0,
+        description="Improve search variants written over a dataset holding those revisions, "
+        "cleared of their text.",
+    )
+    search_winners: int = Field(
+        default=0,
+        description="Edits and checked text an Improve search brought over from such a dataset, "
+        "cleared of their text.",
+    )
+    attempt_notes: int = Field(
+        default=0,
+        description="Notes on the attempts of Improve sessions they started or last continued.",
+    )
     history_turns: int = Field(
         description="Cases asked by somebody else whose earlier turns held theirs, now replaced."
     )
@@ -389,4 +432,9 @@ class PersonalDataPurge(BaseModel):
     )
     case_proposals: int = Field(
         description="Proposed dataset cases drafted from their conversations, deleted undecided.",
+    )
+    table_authorship: int = Field(
+        default=0,
+        description="Table records, record changes and comments that named them as the writer "
+        "or among the people a comment named, now a former member's.",
     )

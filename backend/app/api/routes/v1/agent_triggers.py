@@ -35,6 +35,8 @@ from app.schemas.agent_trigger import (
     TriggerDispatchRead,
     TriggerFilteredEventRead,
     TriggerList,
+    TriggerPromptPreview,
+    TriggerPromptPreviewRequest,
     TriggerRead,
     TriggerUpdate,
 )
@@ -43,8 +45,8 @@ from app.schemas.portal import (
     PortalTargetList,
     PortalTargetRead,
 )
-from app.schemas.routine_actions import RoutineActionOptions, RoutineActions
-from app.schemas.routine_sources import RoutineSourceConsent, RoutineSourceReview
+from app.schemas.routine_access import RoutineAccessReview, RoutineAccessUpdate
+from app.schemas.routine_readiness import TriggerReadinessList, TriggerReadinessRequest
 from app.schemas.trigger_template import TriggerTemplateList, TriggerTemplateRead
 from app.services import trigger_templates
 
@@ -135,6 +137,24 @@ async def list_org_triggers(
     return TriggerList(items=items, total=total)
 
 
+@org_router.post(
+    "/triggers/readiness",
+    response_model=TriggerReadinessList,
+    dependencies=[PUBLIC, Depends(require(Perm.AGENTS_VIEW))],
+)
+async def org_trigger_readiness(
+    body: TriggerReadinessRequest, ctx: Auth, service: AgentTriggerSvc
+) -> Any:
+    """What would stop each routine's next activation, as bounded reason codes.
+
+    A read, sent as a POST because it names up to 100 routines - every row one
+    screen shows. Each is evaluated as its creator with the checks a fire makes,
+    a paused routine as well. A routine the caller cannot see is left out of
+    `items`; no answer names a source, account or credential.
+    """
+    return TriggerReadinessList(items=await service.readiness(ctx, body.trigger_ids))
+
+
 @router.get("/{agent_id}/triggers", response_model=TriggerList, dependencies=[PUBLIC])
 async def list_triggers(agent_id: UUID, ctx: Auth, service: AgentTriggerSvc) -> Any:
     """Every schedule on this agent."""
@@ -158,6 +178,14 @@ async def create_trigger(
     a relay for. Every other read uses `TriggerRead`, which has no such field.
     """
     return await service.create(ctx, agent_id, data)
+
+
+@router.post("/{agent_id}/triggers/preview-event-prompt", response_model=TriggerPromptPreview)
+async def preview_event_prompt(
+    agent_id: UUID, data: TriggerPromptPreviewRequest, ctx: Auth, service: AgentTriggerSvc
+) -> Any:
+    """Render inline event references against a caller-supplied JSON sample."""
+    return await service.preview_event_prompt(ctx, agent_id, data)
 
 
 @router.post(
@@ -258,48 +286,48 @@ async def delete_trigger(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get(
-    "/{agent_id}/triggers/{trigger_id}/action-consents", response_model=RoutineActionOptions
-)
-async def routine_action_options(
+@router.get("/{agent_id}/triggers/{trigger_id}/access", response_model=RoutineAccessReview)
+async def routine_access(
     agent_id: UUID, trigger_id: UUID, ctx: Auth, service: AgentTriggerSvc
 ) -> Any:
-    """Review the published routine's actions and version-bound standing consent."""
-    return await service.action_options(ctx, agent_id, trigger_id)
+    """The routine's access review: the sources it may reach and a setting for each tool.
 
-
-@router.put(
-    "/{agent_id}/triggers/{trigger_id}/action-consents", response_model=RoutineActionOptions
-)
-async def replace_routine_action_consents(
-    agent_id: UUID, trigger_id: UUID, data: RoutineActions, ctx: Auth, service: AgentTriggerSvc
-) -> Any:
-    """Replace the owner's explicit action exceptions, or revoke them with an empty list.
-
-    Console session only: an API key or an agent cannot grant standing consent.
-    Agent- and connection-required approvals remain required.
+    Lists every tool the routine's agent version gives it, reads included, with
+    the agent's own setting, the routine's reviewed setting and what the caller
+    may choose. The routine's creator only, in a console session or through a
+    key they issued with `personal:consent`.
     """
-    return await service.set_action_consents(ctx, agent_id, trigger_id, data)
+    return await service.access(ctx, agent_id, trigger_id)
 
 
-@router.get("/{agent_id}/triggers/{trigger_id}/sources", response_model=RoutineSourceReview)
-async def routine_source_options(
-    agent_id: UUID, trigger_id: UUID, ctx: Auth, service: AgentTriggerSvc
-) -> Any:
-    """Review the exact published sources and physical accounts of a routine."""
-    return await service.source_options(ctx, agent_id, trigger_id)
-
-
-@router.put("/{agent_id}/triggers/{trigger_id}/sources", response_model=RoutineSourceReview)
-async def replace_routine_sources(
+@router.put("/{agent_id}/triggers/{trigger_id}/access", response_model=RoutineAccessReview)
+async def replace_routine_access(
     agent_id: UUID,
     trigger_id: UUID,
-    data: RoutineSourceConsent,
+    data: RoutineAccessUpdate,
     ctx: Auth,
     service: AgentTriggerSvc,
 ) -> Any:
-    """Accept a freshly reviewed source ceiling. Only the console owner may consent."""
-    return await service.set_source_consents(ctx, agent_id, trigger_id, data)
+    """Save the routine's access review, replacing the previous one.
+
+    Send the `review_token` from GET: a changed source, tool or routine is
+    refused with 409 rather than reviewed unseen. A tool left out takes its
+    mode's default: in `reviewed` a read runs and a tool that changes something
+    asks; under `trust_agent` the agent decides.
+
+    - `allow` runs a tool without asking only where the agent lets it run freely;
+      on a tool that changes something it needs `approvals:decide` and the
+      organization's standing consent setting.
+    - `mode: trust_agent` follows the agent's future access without a new review.
+      It needs `approvals:decide`, the organization's `routines_may_trust_agent`
+      and a schedule routine; the creator's personal accounts are still reviewed.
+
+    The routine's creator only, in a console session or through a key they
+    issued with `personal:consent`; `allow` on a tool that changes something,
+    `delegates: allow` and `trust_agent` need the console session. Saving does
+    not enable a paused routine.
+    """
+    return await service.set_access(ctx, agent_id, trigger_id, data)
 
 
 @router.get(

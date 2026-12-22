@@ -21,13 +21,19 @@ serves whichever one a query happened to order first.
 """
 
 import uuid
+from datetime import datetime
+from typing import Literal
 
-from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, String, Text
+from pydantic import JsonValue
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import text
 
 from app.db.base import Base, TimestampMixin
+
+DEFAULT_FILE_TOTAL_MB = 3072
+DEFAULT_SINGLE_FILE_MB = 100
 
 SIGNUP_CONSTRAINT = "deployment_settings_singleton_key"
 """The unique constraint the singleton upsert conflicts on.
@@ -42,7 +48,22 @@ class DeploymentSettings(Base, TimestampMixin):
     """The one row holding this installation's identity and access policy."""
 
     __tablename__ = "deployment_settings"
-    __table_args__ = (CheckConstraint("singleton", name="singleton_true"),)
+    __table_args__ = (
+        CheckConstraint("singleton", name="singleton_true"),
+        CheckConstraint(
+            "onboarding_current_step IS NULL OR onboarding_current_step = 'admin.deployment'",
+            name="onboarding_step",
+        ),
+        CheckConstraint(
+            "(default_organization_role = 'custom') = "
+            "(default_organization_custom_role_id IS NOT NULL)",
+            name="default_custom_role",
+        ),
+    )
+
+    onboarding_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    onboarding_current_step: Mapped[Literal["admin.deployment"] | None] = mapped_column(String(64))
+    onboarding_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
@@ -50,6 +71,22 @@ class DeploymentSettings(Base, TimestampMixin):
         Boolean, nullable=False, unique=True, default=True, server_default=text("true")
     )
     """Always true. The unique constraint on it is what makes this table a singleton."""
+
+    currency_settings: Mapped[dict[str, object] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
+    onboarding_reminders_available: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    announcement_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    maintenance_planned_end_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    chat_home_available: Mapped[dict[str, bool | None] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
 
     app_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     tagline: Mapped[str | None] = mapped_column(String(160), nullable=True)
@@ -123,6 +160,11 @@ class DeploymentSettings(Base, TimestampMixin):
     counts, because it is one.
     """
 
+    max_single_file_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_project_files_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_chat_files_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_knowledge_base_files_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     max_agents_per_organization: Mapped[int | None] = mapped_column(Integer, nullable=True)
     """How many agents one organization may hold, or null for no ceiling.
 
@@ -132,10 +174,34 @@ class DeploymentSettings(Base, TimestampMixin):
     with it.
     """
 
+    console_availability: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
+    chat_costs_available: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    """Deployment disclosure ceiling; null retains chat cost visibility."""
+
+    require_mfa: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    password_sign_in_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    """Local passwords and email sign-in links; directory sign-in is independent."""
+
     signup_mode: Mapped[str] = mapped_column(
         String(16), nullable=False, default="open", server_default=text("'open'")
     )
     """`open`, `invite_only` or `closed`. See `app/services/signup_policy.py`."""
+
+    email_confirmation_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    """Whether an account must confirm its address before it may use the deployment.
+
+    Off by default. Application administrators are never held to it. See
+    `app/services/email_confirmation.py`.
+    """
 
     personal_organizations: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("true")
@@ -165,6 +231,18 @@ class DeploymentSettings(Base, TimestampMixin):
         String(16), nullable=False, default="member", server_default=text("'member'")
     )
     """The role a new account joins `default_organization_id` with. Never `owner`."""
+
+    default_organization_custom_role_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("custom_roles.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    """The default organization's custom role, set exactly when the role is `custom`.
+
+    RESTRICT, so the role cannot be deleted while new accounts are given it.
+    Changing the default organization returns the role to `member`, since a
+    custom role belongs to one organization.
+    """
 
     allowed_email_domains: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")

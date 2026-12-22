@@ -8,12 +8,13 @@ read is the skills *capability*.
 
 import logging
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal, TypedDict
 from uuid import UUID
 
-from pydantic import StringConstraints, TypeAdapter
+from pydantic import JsonValue, StringConstraints, TypeAdapter
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,7 +30,17 @@ from app.core.exceptions import (
     NotFoundError,
 )
 from app.core.excerpt import excerpt
-from app.core.permissions import AuthContext, Perm
+from app.core.field_errors import refused_field
+from app.core.permissions import AuthContext, Perm, Scope
+from app.core.skill_files import (
+    MAX_SKILL_FILE_BYTES,
+    MAX_SKILL_PACKAGE_BYTES,
+    MAX_SKILL_PACKAGE_FILES,
+    EncodedSkillFile,
+    ResourceEncoding,
+    encode_skill_file,
+    same_skill_metadata,
+)
 from app.db.models.resource_grant import Visibility
 from app.db.models.skill import Skill, SkillResource
 from app.db.models.skill_proposal import ProposalStatus
@@ -44,17 +55,21 @@ from app.repositories import (
     skill_usage_repo,
     skill_version_repo,
 )
-from app.repositories.skill import SkillSort
+from app.repositories.skill import SkillKey, SkillSort
 from app.schemas.agent_run import RunSkillUseRead
+from app.schemas.console_catalogs import catalog_intersection
 from app.schemas.skill import (
     GalleryIndustryRead,
     GalleryInstallResult,
     GallerySkillPreview,
     GallerySkillRead,
+    SkillArrangement,
     SkillGallery,
     SkillList,
     SkillRead,
     SkillResourceUpdate,
+    SkillSection,
+    SkillSections,
     SkillSummary,
     SkillUpdate,
     skill_name_refusal,
@@ -65,7 +80,7 @@ from app.schemas.skill_usage import (
     SkillUsageRead,
     SkillUsageVersion,
 )
-from app.services import skill_library
+from app.services import skill_library, skill_sections
 from app.services.access import (
     AGENT,
     SKILL,
@@ -74,13 +89,17 @@ from app.services.access import (
     resolve_access,
     visible_resource_ids,
 )
+from app.services.authz import PrincipalService
+from app.services.console_catalogs import ConsoleCatalogService
 from app.services.resource_usage import (
+    SkillBindings,
+    agents_drafting_skills,
     agents_serving_skills,
-    agents_using,
     agents_using_skill,
     groups_sharing,
     in_use_by,
     shared_with_group,
+    skill_bindings,
 )
 from app.services.sharing import SharingService
 from app.services.skill_versions import SkillVersionService
@@ -99,10 +118,31 @@ SUGGESTED_CATEGORIES: tuple[str, ...] = catalog.load(
 # What a skill's files may be. They are handed to a model as text, so a format
 # it cannot read is not a smaller feature - it is a file the agent is told
 # about and then cannot use.
-MAX_RESOURCE_BYTES = 512 * 1024
+MAX_RESOURCE_BYTES = MAX_SKILL_FILE_BYTES
+
+MAX_SECTION_CARDS = 240
+"""The most cards one arranged listing carries across all its sections."""
 
 SKILL_BODY_CHARS = 4000
 """How much of one skill's body an agent's improver reads."""
+
+
+UnavailableReason = Literal["deleted", "version_deleted", "fork_deleted"]
+
+
+@dataclass(frozen=True)
+class UnavailableSkill:
+    """A skill an agent binds that a run could not serve, and why.
+
+    `skill` is the organization's row when it still exists - the pinned version
+    or fork is what went - and `None` when the row itself is gone. A row of
+    another organization is reported as deleted with no row: from inside one
+    tenant the two leave the same absence, and naming it would leak it.
+    """
+
+    skill_id: UUID
+    reason: UnavailableReason
+    skill: Skill | None = None
 
 
 def improver_skill_chars(skills: Sequence[Skill], used: Mapping[UUID, set[UUID]]) -> int:
@@ -129,9 +169,46 @@ def _summary(
         file_count=len(skill.resources),
         version=skill.version,
         built_in=skill.name in bundled_names,
+        gallery_industry=skill_library.gallery_industries().get(skill.name),
         architect=skill.name in architect_names,
         excerpt=excerpt(skill.content),
     )
+
+
+def _bundled_names() -> frozenset[str]:
+    """Every name the deployment ships, from the bundled library and from the gallery."""
+    return frozenset(entry.name for entry in skill_library.library()) | frozenset(
+        skill_library.gallery_industries()
+    )
+
+
+class _ListingScope(TypedDict):
+    """The caller's reach, as `skill_repo.list_visible` and `list_visible_keys` take it."""
+
+    organization_id: UUID
+    user_id: UUID
+    view_scope: Scope
+    shared_ids: list[UUID]
+    shared_with_me: bool
+    only_ids: Sequence[UUID] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Arranged:
+    """A filtered listing sorted into sections, and the agents read on the way, if any."""
+
+    keys: list[SkillKey]
+    sections: list[skill_sections.Section]
+    bindings: SkillBindings | None
+
+
+@dataclass(frozen=True, slots=True)
+class SkillUpload:
+    """One file to validate and write, optionally with its imported description."""
+
+    name: str
+    raw: bytes
+    description: str | None = None
 
 
 def _clean_resource_path(raw: str) -> str:
@@ -160,29 +237,12 @@ def _clean_resource_path(raw: str) -> str:
     return name
 
 
-def _decode_text(name: str, raw: bytes) -> str:
-    """The file as text, or a refusal that says which file and why.
-
-    Skills are read by a model, and what it receives is a string. A PDF stored
-    here would be handed over as mojibake - a file the agent is told it has and
-    cannot use, which is worse than not having it.
-    """
-    if len(raw) > MAX_RESOURCE_BYTES:
-        raise BadRequestError(
-            message=f"'{name}' is over {MAX_RESOURCE_BYTES // 1024} KB",
-            details={"name": name},
-        )
+def _encode_resource(name: str, raw: bytes) -> EncodedSkillFile:
+    """Preserve uploaded bytes, with an actionable refusal naming the oversized file."""
     try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise BadRequestError(
-            message=(
-                f"'{name}' is not text. A skill's files are handed to the model as text, so a "
-                "binary one would arrive as noise - keep it somewhere the agent can fetch and "
-                "reference it by URL instead."
-            ),
-            details={"name": name},
-        ) from exc
+        return encode_skill_file(raw)
+    except ValueError as exc:
+        raise BadRequestError(message=str(exc), details={"name": name}) from exc
 
 
 class LibraryRefresh(StrEnum):
@@ -257,7 +317,7 @@ class SkillService:
             AuthorizationError: A caller without `runs:view`.
         """
         skill = await self.get(ctx, skill_id)
-        if not ctx.has(Perm.RUNS_VIEW):
+        if not PrincipalService.holds(ctx, Perm.RUNS_VIEW):
             raise AuthorizationError(
                 message="Skill usage is read off runs, which needs runs:view",
                 details={"permission": Perm.RUNS_VIEW.value},
@@ -270,7 +330,7 @@ class SkillService:
             self.db, [row.agent_id for row in rows], organization_id=ctx.organization_id
         )
         visible = await accessible_ids(
-            self.db, ctx, agents.values(), Perm.AGENTS_VIEW, resource_type=AGENT
+            self.db, ctx, agents.values(), Perm.AGENTS_CONFIGURATION, resource_type=AGENT
         )
         shown = [row for row in rows if row.agent_id in visible]
         hidden = [row for row in rows if row.agent_id not in visible]
@@ -331,6 +391,7 @@ class SkillService:
         search: str | None = None,
         categories: Sequence[str] | None = None,
         group_id: UUID | None = None,
+        section_ids: Sequence[UUID] | None = None,
         sort: SkillSort = "name",
         skip: int = 0,
         limit: int = 50,
@@ -343,12 +404,35 @@ class SkillService:
         :func:`resolve_access` would admit one row at a time. `shared_with_me`
         narrows to what was deliberately shared with the caller - org-visible
         or explicitly granted, and not their own. `group_id` narrows to the
-        skills shared with one group.
+        skills shared with one group, and `section_ids` to one section of an
+        arranged listing, which was itself drawn from that narrowed set.
         """
-        # `None` is `visible_resource_ids` saying the role already reaches every
-        # skill, which is exactly what `see_all` tells the query - so both come
-        # from the one call rather than from the scope being read twice and the
-        # two answers being trusted to agree.
+        scope = await self._listing_scope(
+            ctx, shared_with_me=shared_with_me, group_id=group_id, section_ids=section_ids
+        )
+        return await skill_repo.list_visible(
+            self.db,
+            **scope,
+            search=search,
+            categories=categories,
+            sort=sort,
+            skip=skip,
+            limit=limit,
+        )
+
+    async def _listing_scope(
+        self,
+        ctx: AuthContext,
+        *,
+        shared_with_me: bool,
+        group_id: UUID | None,
+        section_ids: Sequence[UUID] | None = None,
+    ) -> _ListingScope:
+        """Who the listing is for, as the repository's predicate takes it.
+
+        One place for the flat page, the arranged sections and a section's own
+        pages, so the three can never disagree about which rows a caller sees.
+        """
         shared = await visible_resource_ids(
             self.db, ctx, resource_type=SKILL, perm=Perm.SKILLS_VIEW
         )
@@ -364,19 +448,17 @@ class SkillService:
                 subject_user_id=ctx.subject_id,
                 resource_type=SKILL.key,
             )
-        return await skill_repo.list_visible(
-            self.db,
+        return _ListingScope(
             organization_id=ctx.organization_id,
             user_id=ctx.subject_id,
-            see_all=shared is None,
+            view_scope=PrincipalService.scope_for(ctx, Perm.SKILLS_VIEW),
             shared_ids=grant_ids,
             shared_with_me=shared_with_me,
-            only_ids=await shared_with_group(self.db, ctx, resource_type=SKILL, group_id=group_id),
-            search=search,
-            categories=categories,
-            sort=sort,
-            skip=skip,
-            limit=limit,
+            only_ids=(
+                section_ids
+                if section_ids is not None
+                else await shared_with_group(self.db, ctx, resource_type=SKILL, group_id=group_id)
+            ),
         )
 
     async def list_readable(
@@ -387,6 +469,7 @@ class SkillService:
         search: str | None = None,
         categories: Sequence[str] | None = None,
         group_id: UUID | None = None,
+        section: str | None = None,
         sort: SkillSort = "name",
         skip: int = 0,
         limit: int = 50,
@@ -395,14 +478,17 @@ class SkillService:
 
         Three things that are not the page itself travel with it. `total` is the
         count before paging, which a pager needs and a page cannot supply.
-        `categories` is the whole organization's rather than the page's - a
-        filter chip that vanished with the page it filtered would strand
+        `categories` covers every skill the caller may see rather than the page -
+        a filter chip that vanished with the page it filtered would strand
         whoever pressed it. `suggested_categories` is the shipped list, for an
         organization that has not invented its own yet.
 
-        `categories` stays the organization's under `shared_with_me` too: the
+        `categories` stays that whole visible set under `shared_with_me` too: the
         chips describe what can be filtered to, and narrowing them to the
         shared subset would make the filter disappear as soon as it was used.
+
+        `section` pages through one section of :meth:`list_sections` - same
+        filters, same order - so a section's "show all" is an ordinary page.
 
         The listing used to top itself up, copying in any bundled skill the
         organization did not have. That made a deleted one come back on the
@@ -412,56 +498,231 @@ class SkillService:
         re-runs that deliberately; the gallery is where a skill is chosen. None
         of those needs a page that quietly writes rows while it reads.
         """
+        section_ids = None
+        arranged = None
+        if section is not None:
+            arrangement = skill_sections.arrangement_of(section)
+            if arrangement is None:
+                raise refused_field(
+                    "section",
+                    "Name a section the arranged listing returned, such as 'unused' or "
+                    "'origin:org'",
+                )
+            arranged = await self._arrange(
+                ctx,
+                arrangement,
+                shared_with_me=shared_with_me,
+                search=search,
+                categories=categories,
+                group_id=group_id,
+                sort=sort,
+            )
+            section_ids = next(
+                (found.skill_ids for found in arranged.sections if found.key == section), []
+            )
         items, total = await self.list_skills(
             ctx,
             shared_with_me=shared_with_me,
             search=search,
             categories=categories,
             group_id=group_id,
+            section_ids=section_ids,
             sort=sort,
             skip=skip,
             limit=limit,
         )
-        bundled_names = frozenset(entry.name for entry in skill_library.library()) | frozenset(
-            skill.name for industry in skill_library.gallery() for skill in industry.skills
-        )
-        architect_names = skill_library.architect_names()
-        used = await agents_serving_skills(self.db, ctx, skill_ids=[skill.id for skill in items])
-        drafted = await agents_using(
-            self.db, ctx, field="skill_ids", resource_ids=[skill.id for skill in items]
-        )
-        groups = await groups_sharing(
-            self.db, ctx, resource_type=SKILL, resource_ids=[skill.id for skill in items]
-        )
-        editable = await accessible_ids(self.db, ctx, items, Perm.SKILLS_EDIT, resource_type=SKILL)
-        forks = await skill_version_repo.count_active_forks(
-            self.db, organization_id=ctx.organization_id, skill_ids=[skill.id for skill in items]
-        )
         return SkillList(
-            items=[
-                _summary(skill, bundled_names, architect_names).model_copy(
-                    update={
-                        "used_by": used[skill.id],
-                        "drafted_by": [
-                            agent
-                            for agent in drafted[skill.id]
-                            if agent.id not in {serving.id for serving in used[skill.id]}
-                        ],
-                        "shared_groups": groups[skill.id],
-                        "can_edit": skill.id in editable,
-                        "forks": forks[skill.id],
-                    }
-                )
-                for skill in items
-            ],
+            items=await self._summaries(
+                ctx,
+                items,
+                bindings=None
+                if arranged is None
+                else await self._card_bindings(ctx, arranged, [item.id for item in items]),
+            ),
             total=total,
             categories=await self.list_categories(ctx),
             suggested_categories=list(SUGGESTED_CATEGORIES),
         )
 
+    async def list_sections(
+        self,
+        ctx: AuthContext,
+        arrange: SkillArrangement,
+        *,
+        shared_with_me: bool = False,
+        search: str | None = None,
+        categories: Sequence[str] | None = None,
+        group_id: UUID | None = None,
+        sort: SkillSort = "name",
+        per_section: int = 12,
+    ) -> SkillSections:
+        """The skills this caller may see, arranged into sections, each with its first cards.
+
+        Counted over the whole filtered set rather than a page of it, so a
+        section's count is the number its "show all" will page through. The
+        number of queries does not grow with the number of sections: one reads
+        the light columns of every visible skill, one batch reads the agents,
+        and one batch builds the cards every section shows.
+
+        The cards are bounded in all, not only per section: past
+        `MAX_SECTION_CARDS` a section keeps its count and its "show all" and
+        carries no cards, so a library spread over many shelves cannot make one
+        request load every skill it has.
+        """
+        arranged = await self._arrange(
+            ctx,
+            arrange,
+            shared_with_me=shared_with_me,
+            search=search,
+            categories=categories,
+            group_id=group_id,
+            sort=sort,
+        )
+        budget = MAX_SECTION_CARDS
+        cards: dict[str, list[UUID]] = {}
+        for section in arranged.sections:
+            cards[section.key] = section.skill_ids[: min(per_section, budget)]
+            budget -= len(cards[section.key])
+        shown = list(dict.fromkeys(skill_id for ids in cards.values() for skill_id in ids))
+        rows = await skill_repo.get_many(self.db, shown, organization_id=ctx.organization_id)
+        summaries = {
+            summary.id: summary
+            for summary in await self._summaries(
+                ctx,
+                [rows[skill_id] for skill_id in shown if skill_id in rows],
+                bindings=await self._card_bindings(ctx, arranged, shown),
+            )
+        }
+        return SkillSections(
+            arrange=arrange,
+            sections=[
+                SkillSection(
+                    key=section.key,
+                    kind=section.kind,
+                    count=len(section.skill_ids),
+                    agent=section.agent,
+                    industry=section.industry,
+                    category=section.category,
+                    items=[
+                        summaries[skill_id]
+                        for skill_id in cards[section.key]
+                        if skill_id in summaries
+                    ],
+                )
+                for section in arranged.sections
+            ],
+            total=len(arranged.keys),
+            categories=await self.list_categories(ctx),
+            suggested_categories=list(SUGGESTED_CATEGORIES),
+        )
+
+    async def _arrange(
+        self,
+        ctx: AuthContext,
+        arrange: SkillArrangement,
+        *,
+        shared_with_me: bool,
+        search: str | None,
+        categories: Sequence[str] | None,
+        group_id: UUID | None,
+        sort: SkillSort,
+    ) -> _Arranged:
+        """Every skill the filtered listing would page through, sorted into sections.
+
+        Only an arrangement by agent reads the agents of the whole library, and
+        then as id sets; the others read them later for the cards they show.
+        """
+        scope = await self._listing_scope(ctx, shared_with_me=shared_with_me, group_id=group_id)
+        keys = await skill_repo.list_visible_keys(
+            self.db, **scope, search=search, categories=categories, sort=sort
+        )
+        if arrange == "origin":
+            sections = skill_sections.by_origin(
+                keys,
+                bundled_names=_bundled_names(),
+                gallery_industries=skill_library.gallery_industries(),
+            )
+            return _Arranged(keys=keys, sections=sections, bindings=None)
+        if arrange == "category":
+            sections = skill_sections.by_category(keys, suggested=SUGGESTED_CATEGORIES)
+            return _Arranged(keys=keys, sections=sections, bindings=None)
+        bindings = await skill_bindings(self.db, ctx, skill_ids=[key.id for key in keys])
+        sections = skill_sections.by_agent(
+            keys, serving=bindings.serving, drafting=bindings.drafting, agents=bindings.agents
+        )
+        return _Arranged(keys=keys, sections=sections, bindings=bindings)
+
+    async def _card_bindings(
+        self, ctx: AuthContext, arranged: _Arranged, card_ids: Sequence[UUID]
+    ) -> SkillBindings:
+        """The agents behind the cards an arranged listing shows.
+
+        Those the arrangement already read, or else read for these cards alone, so
+        a card says the same "used by" and "drafted by" whatever the arrangement
+        and the agents named stay bounded by the cards. Every served version and
+        live draft of the organization is still parsed once either way.
+        """
+        if arranged.bindings is not None:
+            return arranged.bindings
+        return await skill_bindings(self.db, ctx, skill_ids=card_ids)
+
+    async def _summaries(
+        self,
+        ctx: AuthContext,
+        skills: Sequence[Skill],
+        *,
+        bindings: SkillBindings | None = None,
+    ) -> list[SkillSummary]:
+        """Skills as cards: their agents, departments, forks and whether the caller may edit.
+
+        The arranged listing hands over `bindings` and names agents only for the
+        cards it shows; the plain listing reads its page's agents here, in one
+        batch. Both count what a draft's or a version's inline specialists bind.
+        """
+        ids = [skill.id for skill in skills]
+        if bindings is None:
+            used = await agents_serving_skills(self.db, ctx, skill_ids=ids)
+            drafted = await agents_drafting_skills(self.db, ctx, skill_ids=ids)
+        else:
+            used = {skill_id: bindings.used_by(skill_id) for skill_id in ids}
+            drafted = {skill_id: bindings.drafted_by(skill_id) for skill_id in ids}
+        groups = await groups_sharing(self.db, ctx, resource_type=SKILL, resource_ids=ids)
+        editable = await accessible_ids(self.db, ctx, skills, Perm.SKILLS_EDIT, resource_type=SKILL)
+        forks = await skill_version_repo.count_active_forks(
+            self.db, organization_id=ctx.organization_id, skill_ids=ids
+        )
+        bundled_names = _bundled_names()
+        architect_names = skill_library.architect_names()
+        return [
+            _summary(skill, bundled_names, architect_names).model_copy(
+                update={
+                    "used_by": used[skill.id],
+                    "drafted_by": [
+                        agent
+                        for agent in drafted[skill.id]
+                        if agent.id not in {serving.id for serving in used[skill.id]}
+                    ],
+                    "shared_groups": groups[skill.id],
+                    "can_edit": skill.id in editable,
+                    "forks": forks[skill.id],
+                }
+            )
+            for skill in skills
+        ]
+
     async def list_categories(self, ctx: AuthContext) -> list[str]:
-        """Every distinct category in this organization, for the listing's filter."""
-        return await skill_repo.list_categories(self.db, organization_id=ctx.organization_id)
+        """Every distinct category among the skills this caller may see, for the listing's filter.
+
+        Scoped like the listing itself, so a chip never names a shelf whose
+        skills the caller cannot open - and never leads to an empty page. One
+        choice per shelf: spellings differing only in letter case are one shelf,
+        which the filter matches in any case.
+        """
+        scope = await self._listing_scope(ctx, shared_with_me=False, group_id=None)
+        return skill_sections.fold_categories(
+            await skill_repo.list_categories(self.db, **scope),
+            SUGGESTED_CATEGORIES,
+        )
 
     async def resolve_for_agent(
         self,
@@ -470,6 +731,7 @@ class SkillService:
         *,
         bindings: Sequence[SkillBindingSpec] = (),
         projected: Mapping[UUID, SkillBody] | None = None,
+        unavailable: list[UnavailableSkill] | None = None,
     ) -> list[Skill]:
         """The skills an agent is bound to, each as the version its binding names.
 
@@ -493,11 +755,17 @@ class SkillService:
         same published version than a builder does, with the difference visible
         nowhere.
 
-        A skill deleted after publish is skipped rather than failing
-        the run: the agent is less capable, not broken. Named in the log with the
-        organization, because from inside one tenant a row that was deleted and a
-        row that belongs to another tenant leave the same absence - and the second
-        is a spec somebody should look at rather than a skill somebody removed.
+        A skill deleted after publish, or a pinned version or fork deleted since,
+        is left out rather than failing the run: the agent is less capable, not
+        broken. Each is added to `unavailable`, for the run to tell its model and
+        the person, and named in the log with the organization, because from inside
+        one tenant a row that was deleted and a row that belongs to another tenant
+        leave the same absence - and the second is a spec somebody should look at
+        rather than a skill somebody removed.
+
+        Args:
+            unavailable: Where each bound skill that could not be served is added,
+                for a caller that tells somebody; the rest only need the log line.
         """
         if not skill_ids:
             return []
@@ -512,7 +780,8 @@ class SkillService:
             organization_id=ctx.organization_id,
         )
         pinned = {binding.skill_id: binding for binding in bindings}
-        resolved = []
+        resolved: list[Skill] = []
+        missing: list[UnavailableSkill] = []
         for skill_id in skill_ids:
             body = virtual.get(skill_id)
             skill = (
@@ -532,19 +801,37 @@ class SkillService:
             )
             if skill is None:
                 logger.warning(
-                    "Agent references skill %s which is deleted or not org %s's",
-                    skill_id,
-                    ctx.organization_id,
+                    "bound_skill_unavailable",
+                    extra={
+                        "skill_id": str(skill_id),
+                        "organization_id": str(ctx.organization_id),
+                        "reason": "deleted",
+                    },
                 )
+                missing.append(UnavailableSkill(skill_id=skill_id, reason="deleted"))
                 continue
             binding = pinned.get(skill_id) if body is None else None
             served = skill if binding is None else await self._as_bound(skill, binding)
             if served is None:
-                logger.warning(
-                    "Agent binds skill %s to a version or fork it no longer has", skill_id
+                assert binding is not None, "only a pinned binding can lose what it names"
+                reason: UnavailableReason = (
+                    "version_deleted" if binding.version is not None else "fork_deleted"
                 )
+                logger.warning(
+                    "bound_skill_unavailable",
+                    extra={
+                        "skill_id": str(skill_id),
+                        "organization_id": str(ctx.organization_id),
+                        "reason": reason,
+                        "version": binding.version,
+                        "fork_id": None if binding.fork_id is None else str(binding.fork_id),
+                    },
+                )
+                missing.append(UnavailableSkill(skill_id=skill_id, reason=reason, skill=skill))
                 continue
             resolved.append(served)
+        if unavailable is not None:
+            unavailable.extend(missing)
         return resolved
 
     async def read_by_improver(
@@ -612,10 +899,16 @@ class SkillService:
             name=skill.name,
             description=version.description,
             content=version.content,
+            manifest_metadata=version.manifest_metadata or {},
             version=version.number,
             latest_version_id=version.id,
             resources=[
-                SkillResource(name=name, description=entry["description"], content=files[name])
+                SkillResource(
+                    name=name,
+                    description=entry["description"],
+                    content=files[name],
+                    encoding=entry.get("encoding", "utf8"),
+                )
                 for name, entry in sorted(version.resources.items())
             ],
         )
@@ -628,17 +921,20 @@ class SkillService:
         description: str,
         content: str,
         category: str | None = None,
+        manifest_metadata: dict[str, JsonValue] | None = None,
         visibility: Visibility = Visibility.PRIVATE,
         library_fingerprint: str | None = None,
         group_ids: list[UUID] | None = None,
         user_ids: list[UUID] | None = None,
+        initial_files: Sequence[SkillUpload] = (),
         source: SkillVersionSource | None = SkillVersionSource.CREATED,
         proposal_id: UUID | None = None,
     ) -> Skill:
         """Create a skill and its main v1.
 
-        `source` is what v1 records; `None` leaves v1 to a caller that adds files
-        first, so the skill's first version already carries them.
+        Initial files belong to the creation decision. A creator need not have
+        permission to edit an existing skill. Only library installation defers
+        the first snapshot to copy its own bundled files.
 
         Raises:
             BadRequestError: If the name is not one a model can load the skill
@@ -674,6 +970,7 @@ class SkillService:
             category=category,
             visibility=visibility.value,
             library_fingerprint=library_fingerprint,
+            manifest_metadata=manifest_metadata or {},
         )
         await record_audit(
             self.db,
@@ -692,7 +989,12 @@ class SkillService:
                 group_ids=group_ids or [],
                 user_ids=user_ids or [],
             )
-        if source is not None:
+        if initial_files:
+            assert source is not None, "A skill with initial files needs a version source"
+            await self._write_resources(
+                ctx, skill, initial_files, source=source, proposal_id=proposal_id
+            )
+        elif source is not None:
             await self.versions.record_main(ctx, skill, source=source, proposal_id=proposal_id)
         return skill
 
@@ -717,6 +1019,10 @@ class SkillService:
         text_changed = any(
             field in update_data and update_data[field] != getattr(skill, field)
             for field in ("description", "content")
+        )
+        text_changed = text_changed or (
+            data.manifest_metadata is not None
+            and not same_skill_metadata(data.manifest_metadata, skill.manifest_metadata or {})
         )
         updated = await skill_repo.update(self.db, skill=skill, update_data=update_data)
         if text_changed and source is not None:
@@ -1094,7 +1400,8 @@ class SkillService:
         lands, so a renamed folder in a later release must not offer a second
         copy of a skill somebody is already editing.
         """
-        ids = await skill_repo.ids_by_name(self.db, organization_id=ctx.organization_id)
+        ids = await self._gallery_installed(ctx)
+        allowed = await self._gallery_keys(ctx, ids)
         return SkillGallery(
             industries=[
                 GalleryIndustryRead(
@@ -1109,9 +1416,11 @@ class SkillService:
                             installed_id=ids.get(entry.name),
                         )
                         for entry in industry.skills
+                        if allowed is None or entry.key in allowed
                     ],
                 )
                 for industry in skill_library.gallery()
+                if allowed is None or any(entry.key in allowed for entry in industry.skills)
             ]
         )
 
@@ -1141,14 +1450,39 @@ class SkillService:
             if use.skill_id in visible
         ]
 
-    async def gallery_preview(self, key: str) -> GallerySkillPreview:
+    async def _gallery_installed(self, ctx: AuthContext) -> dict[str, UUID]:
+        shared = await visible_resource_ids(
+            self.db, ctx, resource_type=SKILL, perm=Perm.SKILLS_VIEW
+        )
+        return await skill_repo.ids_by_name(
+            self.db,
+            organization_id=ctx.organization_id,
+            user_id=ctx.subject_id,
+            view_scope=PrincipalService.scope_for(ctx, Perm.SKILLS_VIEW),
+            shared_ids=shared or [],
+        )
+
+    async def _gallery_keys(
+        self, ctx: AuthContext, installed: Mapping[str, UUID]
+    ) -> frozenset[str] | None:
+        policies = await ConsoleCatalogService(self.db).policies(ctx, "skill_gallery")
+        available = {
+            entry.key
+            for industry in skill_library.gallery()
+            for entry in industry.skills
+            if entry.name in installed
+        }
+        return catalog_intersection(policies, available=available)
+
+    async def gallery_preview(self, ctx: AuthContext, key: str) -> GallerySkillPreview:
         """One gallery skill's body and files, read before it is installed.
 
         Raises:
             NotFoundError: No gallery skill has that key.
         """
+        allowed = await self._gallery_keys(ctx, await self._gallery_installed(ctx))
         entry = skill_library.gallery_get(key)
-        if entry is None:
+        if entry is None or (allowed is not None and key not in allowed):
             raise NotFoundError(message="No gallery skill has that key", details={"key": key})
         return GallerySkillPreview(
             key=entry.key,
@@ -1172,6 +1506,7 @@ class SkillService:
         `skipped` and an unrecognised key is `unknown` - and a request that
         installs nothing is still a 200 describing why.
         """
+        allowed = await self._gallery_keys(ctx, await self._gallery_installed(ctx))
         names = set(await skill_repo.list_names(self.db, organization_id=ctx.organization_id))
         installed: list[str] = []
         skipped: list[str] = []
@@ -1179,7 +1514,7 @@ class SkillService:
 
         for key in dict.fromkeys(keys):
             entry = skill_library.gallery_get(key)
-            if entry is None:
+            if entry is None or (allowed is not None and key not in allowed):
                 unknown.append(key)
                 continue
             if entry.name in names:
@@ -1218,6 +1553,7 @@ class SkillService:
         name: str,
         description: str | None,
         content: str,
+        encoding: ResourceEncoding = "utf8",
     ) -> SkillResource:
         """Attach a file to a skill.
 
@@ -1250,6 +1586,7 @@ class SkillService:
             name=name,
             description=description,
             content=content,
+            encoding=encoding,
         )
         await self._files_changed(ctx, skill)
         await record_audit(
@@ -1286,23 +1623,54 @@ class SkillService:
         do the merge by hand.
 
         Raises:
-            BadRequestError: If a file is not text, or a path escapes the skill.
-                Both are refused for the same reason - what the model is handed
-                has to be readable, and a name is a key rather than a location
-                on anybody's disk.
+            BadRequestError: If a path escapes the skill, payload bounds are
+                exceeded or names collide. Exact binary bytes are stored with
+                explicit encoding; text resources remain readable by the model.
         """
         skill = await self.get(ctx, skill_id, perm=Perm.SKILLS_EDIT)
 
-        written: list[SkillResource] = []
-        for raw_name, raw_content in files:
-            name = _clean_resource_path(raw_name)
-            content = _decode_text(name, raw_content)
+        return await self._write_resources(
+            ctx,
+            skill,
+            [SkillUpload(name, raw) for name, raw in files],
+            source=source,
+            proposal_id=proposal_id,
+        )
 
+    async def _write_resources(
+        self,
+        ctx: AuthContext,
+        skill: Skill,
+        files: Sequence[SkillUpload],
+        *,
+        source: SkillVersionSource,
+        proposal_id: UUID | None,
+    ) -> list[SkillResource]:
+        """Write files on a newly created skill or one already checked for edit access."""
+        if (
+            len(files) > MAX_SKILL_PACKAGE_FILES
+            or sum(len(file.raw) for file in files) > MAX_SKILL_PACKAGE_BYTES
+        ):
+            raise BadRequestError(message="Skill files exceed the package count or byte limit")
+        prepared = [
+            (
+                _clean_resource_path(file.name),
+                _encode_resource(file.name, file.raw),
+                file.description,
+            )
+            for file in files
+        ]
+        if len({name for name, _, _ in prepared}) != len(prepared):
+            raise BadRequestError(message="An upload cannot contain duplicate resource paths")
+        written: list[SkillResource] = []
+        for name, encoded, description in prepared:
             existing = await skill_repo.get_resource_by_name(self.db, name, skill_id=skill.id)
             if existing is not None:
                 written.append(
                     await skill_repo.update_resource(
-                        self.db, resource=existing, update_data={"content": content}
+                        self.db,
+                        resource=existing,
+                        update_data={"content": encoded.content, "encoding": encoded.encoding},
                     )
                 )
                 continue
@@ -1311,8 +1679,9 @@ class SkillService:
                     self.db,
                     skill_id=skill.id,
                     name=name,
-                    description=None,
-                    content=content,
+                    description=description,
+                    content=encoded.content,
+                    encoding=encoded.encoding,
                 )
             )
 
@@ -1466,8 +1835,14 @@ class SkillService:
             skill,
             description=earlier.description,
             content=earlier.content,
+            manifest_metadata=earlier.manifest_metadata or {},
             files=[
-                SkillBodyFile(name=name, description=entry["description"], content=files[name])
+                SkillBodyFile(
+                    name=name,
+                    description=entry["description"],
+                    content=files[name],
+                    encoding=entry.get("encoding", "utf8"),
+                )
                 for name, entry in sorted(earlier.resources.items())
             ],
             source=SkillVersionSource.RESTORE,
@@ -1484,6 +1859,7 @@ class SkillService:
         content: str,
         files: Sequence[SkillBodyFile] | None,
         merged_from_id: UUID,
+        manifest_metadata: dict[str, JsonValue] | None = None,
     ) -> SkillVersion:
         """Make a fork's changes, merged with main, main's newest version.
 
@@ -1496,6 +1872,7 @@ class SkillService:
             description=description,
             content=content,
             files=files,
+            manifest_metadata=manifest_metadata,
             source=SkillVersionSource.FROM_FORK,
             merged_from_id=merged_from_id,
             action="skill.fork_taken_in",
@@ -1513,6 +1890,7 @@ class SkillService:
         action: str,
         restored_from_id: UUID | None = None,
         merged_from_id: UUID | None = None,
+        manifest_metadata: dict[str, JsonValue] | None = None,
     ) -> SkillVersion:
         if files is not None:
             for resource in list(skill.resources):
@@ -1526,9 +1904,20 @@ class SkillService:
                     name=item.name,
                     description=item.description,
                     content=item.content,
+                    encoding=item.encoding,
                 )
         await skill_repo.update(
-            self.db, skill=skill, update_data={"description": description, "content": content}
+            self.db,
+            skill=skill,
+            update_data={
+                "description": description,
+                "content": content,
+                **(
+                    {"manifest_metadata": manifest_metadata}
+                    if manifest_metadata is not None
+                    else {}
+                ),
+            },
         )
         version = await self.versions.record_main(
             ctx,
@@ -1624,7 +2013,7 @@ class SkillService:
             )
         if using:
             visible = await accessible_ids(
-                self.db, ctx, using, Perm.AGENTS_VIEW, resource_type=AGENT
+                self.db, ctx, using, Perm.AGENTS_CONFIGURATION, resource_type=AGENT
             )
             named = [agent for agent in using if agent.id in visible]
             raise InUseError(

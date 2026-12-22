@@ -2,6 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+import { ApiError } from "@/lib/api-error";
 import { parseSubject, toLevel } from "./grants";
 import { SharingPanel } from "./sharing-panel";
 import type { OrganizationMember } from "@/types";
@@ -13,13 +14,25 @@ const revoke = { mutate: vi.fn(), isPending: false };
 const setVisibility = { mutate: vi.fn(), isPending: false };
 
 let sharing: ResourceSharing | undefined;
+let readError: Error | null = null;
+const reread = vi.fn();
 let members: OrganizationMember[];
 let groups: Group[];
+const viewport = vi.hoisted(() => ({ narrow: false }));
+vi.mock("@/hooks/use-narrow-screen", () => ({ useNarrowScreen: () => viewport.narrow }));
 
 // Read at render time, not at factory time, so each test can reshape the state
 // the panel is given.
 vi.mock("@/hooks", () => ({
-  useSharing: () => ({ sharing, isLoading: sharing === undefined, share, revoke, setVisibility }),
+  useSharing: () => ({
+    sharing,
+    isLoading: sharing === undefined,
+    error: readError,
+    refetch: reread,
+    share,
+    revoke,
+    setVisibility,
+  }),
   useMembers: () => ({ members }),
   useGroups: () => ({ groups }),
 }));
@@ -30,6 +43,7 @@ function member(userId: string, email: string): OrganizationMember {
     organization_id: "org-1",
     user_id: userId,
     role: "member",
+    is_app_admin: false,
     email,
     full_name: null,
     avatar_url: null,
@@ -111,6 +125,8 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  viewport.narrow = false;
+  readError = null;
   sharing = structuredClone(SHARING);
   members = [
     member("u-owner", "owner@example.com"),
@@ -121,6 +137,106 @@ beforeEach(() => {
 });
 
 describe("SharingPanel", () => {
+  it("only offers the three cumulative App permissions for new recipients", async () => {
+    sharing = { ...SHARING, resource_type: "artifact", grants: [] };
+    render(<SharingPanel resourceType="artifact" resourceId="a1" canManage />);
+    const trigger = screen.getByLabelText("Access");
+    await userEvent.click(trigger);
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "View",
+      "Comment",
+      "Edit",
+    ]);
+    await userEvent.click(screen.getByRole("option", { name: "Comment" }));
+    expect(trigger).toHaveTextContent("Comment");
+  });
+  it("lets a phone user search and pick a grantee in a sheet before confirming the grant", async () => {
+    viewport.narrow = true;
+    renderPanel();
+
+    await userEvent.click(screen.getByLabelText(ADD));
+    const dialog = screen.getByRole("dialog", { name: ADD });
+    expect(dialog).toHaveAttribute("data-mobile-presentation", "sheet");
+    const search = screen.getByRole("combobox", { name: "Search by name or email…" });
+    await userEvent.type(search, "Ops");
+    await userEvent.click(screen.getByRole("option", { name: "Ops" }));
+
+    expect(screen.queryByRole("dialog", { name: ADD })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(ADD)).toHaveTextContent("Ops");
+    expect(share.mutate).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Share" }));
+    expect(share.mutate).toHaveBeenCalledWith({ subject_group_id: "g-ops", level: "use_only" });
+  });
+
+  it("explains who can read historical event payloads before changing workflow access", () => {
+    sharing = { ...SHARING, resource_type: "workflow" };
+    render(<SharingPanel resourceType="workflow" resourceId="w1" canManage />);
+    const notice = screen.getByText(/may see delivered event data/);
+    expect(notice).toHaveTextContent("including in past runs");
+    expect(notice).toHaveTextContent("does not grant access to the event source");
+    expect(notice.compareDocumentPosition(screen.getByLabelText(ADD))).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+
+  it.each(["private", "org"] as const)(
+    "explains unfiltered source use and %s visibility",
+    (visibility) => {
+      sharing = { ...SHARING, resource_type: "event_source", visibility };
+      render(<SharingPanel resourceType="event_source" resourceId="s1" canManage />);
+      expect(screen.getByText(/listening to the source’s unfiltered payloads/)).toBeVisible();
+      expect(
+        screen.getByText(
+          visibility === "org" ? /can view event sources/ : /finds this event source/,
+        ),
+      ).toBeVisible();
+    },
+  );
+  it("keeps the add-recipient and access choices stable while sharing is pending", () => {
+    share.isPending = true;
+    try {
+      renderPanel();
+      expect(screen.getByLabelText(ADD)).toBeDisabled();
+      expect(screen.getByLabelText("Access")).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Share" })).toBeDisabled();
+    } finally {
+      share.isPending = false;
+    }
+  });
+
+  it.each([403, 500])(
+    "shows a failed %i sharing read with retry rather than an endless skeleton",
+    async (status) => {
+      sharing = undefined;
+      readError = new ApiError(status, status === 403 ? "Access denied" : "Service unavailable");
+      renderPanel();
+      expect(screen.getByRole("alert")).toHaveTextContent(readError.message);
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(screen.queryByText("Not shared with anyone yet.")).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(reread).toHaveBeenCalledOnce();
+      expect(share.mutate).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([401, 403, 404])(
+    "does not reveal cached grants after access is refused with %i",
+    (status) => {
+      readError = new ApiError(status, "Access unavailable");
+      renderPanel();
+      expect(screen.getByRole("alert")).toHaveTextContent("Access unavailable");
+      expect(screen.queryByText("sam@example.com")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+    },
+  );
+
+  it("keeps cached access visible when its refresh fails and offers retry", () => {
+    readError = new Error("offline");
+    renderPanel();
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.getByText("sam@example.com")).toBeVisible();
+  });
+
   it("waits for the sharing state rather than rendering an empty one", () => {
     sharing = undefined;
     renderPanel();
@@ -171,7 +287,9 @@ describe("SharingPanel", () => {
   it("names each person the resource is shared with, and at what level", () => {
     renderPanel();
     expect(screen.getByText("sam@example.com")).toBeInTheDocument();
-    expect(screen.getByLabelText("Access for sam@example.com")).toHaveTextContent("Can view");
+    expect(screen.getByLabelText("Access for sam@example.com")).toHaveTextContent(
+      "Can view configuration only",
+    );
     // The owner heads the list, named as the owner rather than given a level.
     expect(screen.getByText("owner@example.com")).toBeInTheDocument();
     expect(screen.getByText("Owner")).toBeInTheDocument();
@@ -243,7 +361,7 @@ describe("SharingPanel", () => {
     await userEvent.click(screen.getByRole("option", { name: "noor@other.example" }));
     expect(screen.getByLabelText(ADD)).toHaveTextContent("noor@other.example");
     await userEvent.click(screen.getByRole("button", { name: "Share" }));
-    expect(share.mutate).toHaveBeenCalledWith({ subject_user_id: "u-noor", level: "read" });
+    expect(share.mutate).toHaveBeenCalledWith({ subject_user_id: "u-noor", level: "use_only" });
   });
 
   it("says so when nobody matches", async () => {
@@ -260,7 +378,7 @@ describe("SharingPanel", () => {
     await choose(screen.getByLabelText("Access"), "Can use");
     await userEvent.click(screen.getByRole("button", { name: "Share" }));
 
-    expect(share.mutate).toHaveBeenCalledWith({ subject_user_id: "u-nina", level: "use" });
+    expect(share.mutate).toHaveBeenCalledWith({ subject_user_id: "u-nina", level: "use_only" });
   });
 
   it("offers a dataset no use level, which gives no built-in role anything", async () => {
@@ -287,7 +405,7 @@ describe("SharingPanel", () => {
 
     expect(screen.getByText("Finance")).toBeInTheDocument();
     expect(screen.getByText("Group")).toHaveClass("sr-only");
-    expect(screen.getByLabelText("Access for Finance")).toHaveTextContent("Can use");
+    expect(screen.getByLabelText("Access for Finance")).toHaveTextContent("Can view configuration");
   });
 
   it("falls back to the group id when the server could not name it", () => {
@@ -323,7 +441,7 @@ describe("SharingPanel", () => {
     await choose(screen.getByLabelText(ADD), "Ops");
     await userEvent.click(screen.getByRole("button", { name: "Share" }));
 
-    expect(share.mutate).toHaveBeenCalledWith({ subject_group_id: "g-ops", level: "read" });
+    expect(share.mutate).toHaveBeenCalledWith({ subject_group_id: "g-ops", level: "use_only" });
   });
 
   it("offers groups alone when every member already reaches it", async () => {
@@ -398,128 +516,59 @@ describe("SharingPanel", () => {
   });
 });
 
-describe("including data", () => {
-  const PERSON_TEXT =
-    "sam@example.com can change the data everyone sees on this page, including new tables " +
-    "and columns, without asking you. This also covers their API runs.";
-
-  function renderPage(mayGrantEditData: boolean, grants: ResourceGrant[] = [GRANT]) {
-    sharing = { ...SHARING, resource_type: "artifact", grants };
-    return render(
-      <SharingPanel
-        resourceType="artifact"
-        resourceId="a1"
-        canManage
-        mayGrantEditData={mayGrantEditData}
-      />,
-    );
+describe("app access", () => {
+  function renderApp(grant: ResourceGrant = GRANT) {
+    sharing = {
+      ...SHARING,
+      resource_type: "artifact",
+      grants: [{ ...grant, resource_type: "artifact" }],
+    };
+    render(<SharingPanel resourceType="artifact" resourceId="a1" canManage />);
   }
 
-  it("offers it to nobody on anything but a page, whatever the flag says", async () => {
-    render(<SharingPanel resourceType="agent" resourceId="a1" canManage mayGrantEditData />);
-    await userEvent.click(screen.getByLabelText("Access for sam@example.com"));
+  it.each(["Access", "Access for sam@example.com"])(
+    "offers only three choices in %s",
+    async (label) => {
+      renderApp();
+      await userEvent.click(screen.getByLabelText(label));
+      expect((await screen.findAllByRole("option")).map((option) => option.textContent)).toEqual([
+        "View",
+        "Comment",
+        "Edit",
+      ]);
+    },
+  );
 
-    expect(await screen.findByRole("option", { name: "Can edit" })).toBeInTheDocument();
-    expect(screen.queryByRole("option", { name: "Can edit, including data" })).toBeNull();
-  });
+  it.each([
+    [
+      { ...GRANT, discussion: "view" },
+      "View with comments",
+      "Comment",
+      { level: "read", discussion: "comment" },
+    ],
+    [{ ...GRANT, discussion: "comment" }, "Comment", "View", { level: "read" }],
+    [{ ...GRANT, level: "edit_data" }, "Can edit, including data", "Edit", { level: "edit" }],
+    [GRANT, "View", "Edit", { level: "edit" }],
+    [{ ...GRANT, level: "edit" }, "Edit", "Comment", { level: "read", discussion: "comment" }],
+  ] as const)(
+    "changes %o only after the owner picks a new level",
+    async (grant, current, next, expected) => {
+      renderApp(grant);
+      const trigger = screen.getByLabelText("Access for sam@example.com");
+      expect(trigger).toHaveTextContent(current);
+      expect(share.mutate).not.toHaveBeenCalled();
+      await choose(trigger, next);
+      expect(share.mutate).toHaveBeenCalledWith({ subject_user_id: "u-sam", ...expected });
+      expect(screen.queryByRole("dialog")).toBeNull();
+    },
+  );
 
-  it("does not offer it to a page's editor the server did not allow to give it", async () => {
-    renderPage(false);
-    await userEvent.click(screen.getByLabelText("Access for sam@example.com"));
-    expect(await screen.findByRole("option", { name: "Can edit" })).toBeInTheDocument();
-    expect(screen.queryByRole("option", { name: "Can edit, including data" })).toBeNull();
-  });
-
-  it("still names a row that holds it, and lets any editor lower it without a popup", async () => {
-    renderPage(false, [{ ...GRANT, level: "edit_data" }]);
-    expect(screen.getByLabelText("Access for sam@example.com")).toHaveTextContent(
-      "Can edit, including data",
-    );
-
-    await choose(screen.getByLabelText("Access for sam@example.com"), "Can edit");
-
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(share.mutate).toHaveBeenCalledWith({ subject_user_id: "u-sam", level: "edit" });
-  });
-
-  it("says what it allows before raising a person to it, and sends the text's id with it", async () => {
-    renderPage(true);
-    await choose(screen.getByLabelText("Access for sam@example.com"), "Can edit, including data");
-
-    expect(share.mutate).not.toHaveBeenCalled();
-    expect(await screen.findByText(PERSON_TEXT)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Give access" }));
-
-    expect(share.mutate).toHaveBeenCalledWith({
-      subject_user_id: "u-sam",
-      level: "edit_data",
-      confirmed: "edit_data.person.v2",
-    });
-  });
-
-  it("names a member with a full name by it in the popup, as the audit entry does", async () => {
-    members = [{ ...member("u-sam", "sam@example.com"), full_name: "Sam Rivera" }];
-    renderPage(true);
-    await choose(screen.getByLabelText("Access for sam@example.com"), "Can edit, including data");
-
-    expect(
-      await screen.findByText(/^Sam Rivera can change the data everyone sees/),
-    ).toBeInTheDocument();
-  });
-
-  it("gives a group the wording for everyone in it, now and later", async () => {
-    renderPage(true, [{ ...GROUP_GRANT, level: "edit" }]);
-    await choose(screen.getByLabelText("Access for Finance"), "Can edit, including data");
-
-    expect(
-      await screen.findByText(
-        /^Anyone in Finance, now or later, can change the data everyone sees/,
-      ),
-    ).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Give access" }));
-
-    expect(share.mutate).toHaveBeenCalledWith({
-      subject_group_id: "g-fin",
-      level: "edit_data",
-      confirmed: "edit_data.group.v2",
-    });
-  });
-
-  it("shares nothing when the popup is cancelled", async () => {
-    renderPage(true);
-    await choose(screen.getByLabelText("Access for sam@example.com"), "Can edit, including data");
-    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
-
-    expect(share.mutate).not.toHaveBeenCalled();
-  });
-
-  it("asks before adding someone at it, naming them as the picker does", async () => {
-    members = [{ ...member("u-nina", "nina@example.com"), full_name: "Nina Park" }];
-    renderPage(true, []);
-    await choose(screen.getByLabelText(ADD), "Nina Park (nina@example.com)");
-    await choose(screen.getByLabelText("Access"), "Can edit, including data");
-    await userEvent.click(screen.getByRole("button", { name: "Share" }));
-
-    expect(
-      await screen.findByText(/^Nina Park can change the data everyone sees/),
-    ).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Give access" }));
-
-    expect(share.mutate).toHaveBeenCalledWith({
-      subject_user_id: "u-nina",
-      level: "edit_data",
-      confirmed: "edit_data.person.v2",
-    });
-  });
-
-  it("asks before adding a group at it, and not for another level", async () => {
-    renderPage(true, []);
-    await choose(screen.getByLabelText(ADD), "Ops");
-    await choose(screen.getByLabelText("Access"), "Can edit, including data");
-    await userEvent.click(screen.getByRole("button", { name: "Share" }));
-    expect(await screen.findByText(/^Anyone in Ops, now or later/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(share.mutate).not.toHaveBeenCalled();
+  it("keeps a legacy group grant readable and changes it without granting data access", async () => {
+    renderApp(GROUP_GRANT);
+    const trigger = screen.getByLabelText("Access for Finance");
+    expect(trigger).toHaveTextContent("Can use");
+    await choose(trigger, "Edit");
+    expect(share.mutate).toHaveBeenCalledWith({ subject_group_id: "g-fin", level: "edit" });
   });
 });
 
@@ -528,7 +577,8 @@ describe("toLevel", () => {
     expect(toLevel("read")).toBe("read");
     expect(toLevel("use")).toBe("use");
     expect(toLevel("edit")).toBe("edit");
-    expect(toLevel("edit_data")).toBe("edit_data");
+    expect(toLevel("comment")).toBe("comment");
+    expect(() => toLevel("edit_data")).toThrow("Unknown grant level");
   });
 
   it("refuses a level this product has no concept of", () => {

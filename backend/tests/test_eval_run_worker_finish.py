@@ -23,6 +23,7 @@ from app.db.models.eval_run import (
     EvalRunStatus,
 )
 from app.schemas.eval_run import KnowledgeCheckRecord, ProposalCheckRecord
+from app.services.authz import PrincipalService
 from app.services.eval_run import EvalRunService
 from app.services.eval_run_worker import EvalRunWorker, _candidate
 from app.services.scoring import _kept_answer
@@ -115,7 +116,7 @@ async def test_an_answer_to_a_withdrawn_draft_is_dropped_though_its_score_is_gon
 
     with (
         patch("app.services.eval_run_worker.eval_run_repo.get", new=AsyncMock(return_value=run)),
-        patch("app.services.eval_run_worker.job_context", new=AsyncMock(return_value=None)),
+        patch.object(PrincipalService, "for_job", new=AsyncMock(return_value=None)),
         patch("app.services.eval_run_worker.eval_run_repo.scores", new=AsyncMock(return_value={})),
         patch("app.services.eval_run_worker.personal_data_repo.forget_knowledge_runs", new=forget),
         patch("app.services.eval_run_worker.eval_run_repo.finish_case", new=finish),
@@ -216,7 +217,7 @@ async def test_a_runs_reader_is_its_starter_as_they_stand_or_none(gone: bool) ->
         organization_id=uuid.uuid4(), created_by_user_id=uuid.uuid4(), created_by_api_key_id=None
     )
 
-    with patch("app.services.eval_run_worker.job_context", new=rebuilt):
+    with patch.object(PrincipalService, "for_job", new=rebuilt):
         reader = await EvalRunWorker(uuid.uuid4(), run.organization_id)._reader(
             MagicMock(), cast(EvalRun, run)
         )
@@ -446,7 +447,7 @@ async def test_lost_answers_are_asked_before_the_flips_are_confirmed(asked_again
 
     with (
         patch.object(EvalRunWorker, "_begin", new=AsyncMock(return_value=MagicMock())),
-        patch.object(EvalRunWorker, "_wave", new=lambda self, ctx: step("wave")),
+        patch.object(EvalRunWorker, "_wave", new=lambda self: step("wave")),
         patch.object(EvalRunWorker, "_ask_lost_again", new=lambda self: step("ask", asked_again)),
         patch.object(EvalRunWorker, "_queue_reruns", new=lambda self, ctx: step("reruns")),
         patch.object(EvalRunWorker, "_route_to_review", new=AsyncMock()),
@@ -490,7 +491,7 @@ async def test_paired_criteria_read_score_json_in_bounded_batches(mock_db_sessio
 
     from app.core.permissions import AuthContext
     from app.db.models.case_score import CaseScore
-    from app.services.eval_comparison import criterion_flipped
+    from app.services.eval_comparison import family_flipped
 
     ctx = AuthContext(user_id=uuid.uuid4(), organization_id=uuid.uuid4(), role="owner")
     candidate, baseline = EvalRunArm(id=uuid.uuid4()), EvalRunArm(id=uuid.uuid4())
@@ -551,7 +552,8 @@ async def test_paired_criteria_read_score_json_in_bounded_batches(mock_db_sessio
     assert [len(page) for page in pages] == [50, 1]
     assert read_sizes == [50, 50, 1, 1]
     assert {case_id for page in pages for case_id, _ in page} == set(case_ids)
-    assert criterion_flipped(pages[-1][0][1].baseline, pages[-1][0][1].candidate)
+    last = pages[-1][0][1]
+    assert family_flipped(last.baseline, last.candidate, last.named, {f"{case_ids[-1]} check 49"})
 
 
 @pytest.mark.parametrize(

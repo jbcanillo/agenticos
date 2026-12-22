@@ -1,5 +1,5 @@
 ---
-source_sha: "f0b3009ed75d"
+source_sha: "6bd3a80cd21a"
 ---
 
 # Secretos y el vault { #secrets-and-the-vault }
@@ -10,6 +10,14 @@ source_sha: "f0b3009ed75d"
     toda clave de API de terceros de esta plataforma pasa por
     `app/core/vault.py`. Añadir una segunda forma de guardar una credencial en
     reposo es el defecto que dos migraciones eliminaron.
+
+    La excepción explícita es el almacén nativo de suscripciones de CLIProxyAPI descrito a continuación.
+
+## Almacén nativo de suscripciones { #native-subscription-store }
+
+Las cuentas de suscripción de CLIProxyAPI son una excepción a la regla de Vault aprobada por el mantenedor. El almacén nativo en `subscription_accounts` conserva tokens del proveedor, estado de cuentas, diarios de renovación, `keys.json` y `config.yaml`. El binario gestiona inicio de sesión, renovación y recuperación; guardar en Vault solo al apagar podría perder tokens rotados o recibos de renovación tras un fallo. Un adaptador completo de Vault debe cubrir todas las mutaciones persistentes y el diario antes de sustituir este almacén.
+
+Los directorios usan `0700` y los archivos de configuración y claves `0600`; los procesos se aíslan por organización, persona y generación de membresía y escuchan en loopback. Esto no cifra el volumen ni sus copias de seguridad, no vincula criptográficamente los archivos a su propietario ni participa en la rotación de claves de Vault. Protege todo el volumen como credenciales y cifra almacenamiento y copias según tus requisitos. Las demás claves de modelos y credenciales de conectores siguen usando Vault.
 
 ## En la consola { #in-the-console }
 
@@ -104,11 +112,15 @@ secreto tiene un **kind**, y el kind decide qué campos existen.
 | `github_oauth_app` | El client id público de una GitHub OAuth App y su secreto |
 | `git_token` | Un access token para git sobre HTTPS, y el único host al que puede enviarse |
 | `entra_app` | El tenant id, el client id y el client secret de un registro de aplicación de Microsoft Entra |
+| `dropbox_app` | La clave y el secreto de una app de Dropbox, y el refresh token que una cuenta de Dropbox le concedió |
 | `http_credential` | Un token que envía un paso HTTP de un workflow, un nombre de usuario opcional y los orígenes a los que puede enviarse |
+| `webhook_credentials` | Nombre de usuario y contraseña de solo escritura para Basic Auth de webhooks entrantes, sin pista del valor; no sirve para solicitudes HTTP salientes |
 | `smtp_account` | Servidor SMTP, puerto, TLS, remitente y credenciales sellados juntos para el correo de workflows |
 | `microsoft_oauth_app` | Los mismos tres campos, para un registro de aplicación con el que inician sesión las personas |
 | `openai_codex` | Un inicio de sesión de ChatGPT: un access token, un refresh token y el id de cuenta |
 | `none` | No es un secreto — la marca para un endpoint que no necesita credencial |
+
+**Fuentes de eventos reutilizables.** La fuente puede referenciar un secreto de Vault visible para la organización mediante `credentials.vault_secret_id`. La autenticación de proveedor, HMAC y por clave API usa `api_key`; Basic Auth entrante usa `webhook_credentials`. La fuente consulta el valor actual en cada entrega, por lo que la rotación en Vault no requiere copiar credenciales a fuentes ni definiciones de workflows. Seleccionar la clave exige `secrets:view`; se rechazan claves personales, de otra organización o incompatibles. `webhook_credentials` no sustituye a `http_credential`, limitado por orígenes, para solicitudes HTTP salientes.
 
 `github_oauth_app` lo gasta la plataforma en lugar de elegirlo una persona — el
 flujo de conexión con GitHub lo lee en el servidor para ejecutar el intercambio de
@@ -153,9 +165,19 @@ lee la fuente — consulta [Configurar SharePoint y
 OneDrive](howto/configure-sync-sources.md#sharepoint-and-onedrive-setup). Su pista
 son los cuatro últimos caracteres del client id, que es público, y no del secreto.
 
+`dropbox_app` es la identidad con la que inicia sesión una fuente de
+sincronización de Dropbox. Su alcance lo fijan la Dropbox App Console y la cuenta
+que la autorizó: una app App folder solo lee su propia carpeta, y una app Full
+Dropbox lee todo lo que esa cuenta puede abrir. Consulta [Configurar
+Dropbox](howto/configure-sync-sources.md#dropbox-setup). Los tres campos se sellan
+juntos, porque un refresh token no sirve de nada sin la app para la que se emitió.
+Su pista son los cuatro últimos caracteres del app key, que es público. Se guarda
+[autorizando la app](#authorizing-a-dropbox-app), o pegando un refresh token. Un
+access token de corta duración, que empieza por `sl.`, se rechaza.
+
 `microsoft_oauth_app` tiene los mismos campos y se gasta de otra manera: el flujo
 de conexión del trigger de Outlook inicia sesión de una persona a través de él, con
-el `Mail.Read` delegado de quien consiente - su propio buzón y los compartidos que
+el `Mail.Read` y el `Mail.ReadWrite` delegados de quien consiente - su propio buzón y los compartidos que
 ya puede abrir -, mientras que un `entra_app` actúa con los permisos de aplicación
 concedidos para todo el inquilino. Como `github_oauth_app`, debe ser visible para
 la organización y debe haber exactamente uno. Consulta
@@ -186,16 +208,114 @@ cuatro caracteres de una credencial como pista, así que un valor más corto
 quedaría publicado entero por su propia pista; el mínimo también atrapa un pegado
 truncado mientras el formulario sigue abierto.
 
+### Autorizar una app de Dropbox { #authorizing-a-dropbox-app }
+
+Una credencial `dropbox_app` se añade autorizando la app en Dropbox, no copiando un
+token. El diálogo del vault pide un nombre, la clave de la app y su secreto, y
+muestra la redirect URI que hay que registrar en la app. **Authorize with Dropbox**
+lleva el navegador a Dropbox, que pide a la cuenta que permita a la app leer los
+metadatos de los archivos, su contenido y la información de la cuenta
+(`files.metadata.read`, `files.content.read`, `account_info.read`). Añadir una
+necesita `secrets:create`. La app tiene que existir antes: [Configurar
+Dropbox](howto/configure-sync-sources.md#dropbox-setup) explica cómo crearla.
+
+Cuando Dropbox devuelve el navegador, todavía no se ha guardado nada. El diálogo
+dice **Authorized with Dropbox**, y la concesión espera, sellada, durante 15
+minutos:
+
+- **Save** guarda la credencial, con el nombre y el acceso elegidos en el diálogo.
+  La credencial solo existe a partir de ese momento.
+- **Cancel**, o cerrar el diálogo, descarta la concesión y pide a Dropbox que la
+  revoque.
+- Una pestaña cerrada deja la concesión sin usar. Pasados 15 minutos, AgenticOS la
+  olvida y unos 5 minutos después la revoca en Dropbox, así que una autorización
+  que nadie guardó no sigue siendo válida. Empezar otra autorización reemplaza y
+  revoca una concesión que siga esperando.
+
+Una autorización que falla, o que la persona rechaza en Dropbox, no guarda nada.
+El diálogo vuelve a abrirse con el nombre, la nota, el acceso y la clave de la app
+ya rellenados. El secreto de la app nunca se guarda en el navegador, así que hay
+que volver a escribirlo.
+
+**Authorize again** en la fila de una credencial de Dropbox la renueva en el mismo
+sitio, cuando Dropbox deja de aceptarla o después de añadir un permiso a la app.
+Necesita `secrets:edit` sobre esa credencial, y tiene que aprobarla la misma
+cuenta de Dropbox: una autorización de otra cuenta se rechaza y no guarda nada.
+
+Reemplazar el refresh token de una credencial - volviendo a autorizarla o
+rotándolo - o borrar la credencial revoca la autorización anterior en Dropbox. La
+petición en sí no llama a Dropbox: pone en cola un job en segundo plano dentro de
+la misma transacción, así que el job solo existe si el cambio se guarda. El job
+revoca la autorización anterior después del guardado, funcione o no el token
+nuevo, para que una credencial cambiada por algo erróneo no deje viva la
+autorización anterior. Lo intenta hasta 5 veces a lo largo de varios minutos.
+
+La
+única excepción es un token que otra credencial de esta organización también
+tiene: se conserva, porque revocarlo rompería esa credencial.
+
+El vault indica cuál de las dos cosas ocurrió: **revoking** (revocando) o
+**kept** (conservada). Si el job falla en su último intento, los administradores
+de la organización reciben una notificación de seguridad y una entrada de
+auditoría, `secret.dropbox_revocation_failed`. Entonces la autorización anterior
+puede seguir siendo válida en Dropbox. Para terminarla, desconecta la app en
+**Connected apps** de Dropbox y vuelve a autorizar aquí.
+
+Hasta que el job termina, el vault guarda el token anterior sellado en el job. El
+job lo borra al terminar. Una rotación de la clave maestra vuelve a envolver los
+jobs en cola.
+
+No guardes el mismo refresh token de Dropbox como credencial en dos
+organizaciones. Cada organización compara tokens solo dentro de sí misma, así que
+reemplazar o borrar el token en una lo revoca para ambas. Usa una autorización
+por organización.
+
+La autorización queda ligada a la persona que la empezó: un state de un solo uso
+que caduca a los 15 minutos, un nonce que guarda el navegador y un verificador
+PKCE que se queda en el servidor, sellado junto con el secreto de la app. No se
+registra en los logs ningún state, código, verificador ni token, y una
+autorización no se puede empezar ni terminar mientras se suplanta a un miembro.
+
+## Adónde se puede enviar una clave { #where-a-key-may-be-sent }
+
+La API propia de un provider es una dirección fija, y una clave guardada para ese
+provider puede ir allí. Varios formularios toman en cambio una dirección junto a
+una clave, escrita por quien los edita: el endpoint de un perfil de modelo, el
+endpoint de embeddings de una colección, una conexión de servicio, un servicio de
+sandbox, un agente remoto,
+el gateway del agente de código, el servicio alojado o el proxy de un navegador y
+un daemon `computerd`.
+Ver una clave no es leerla, así que una dirección escrita junto a una clave debe
+ser una guardada con el valor de la clave.
+
+Esas direcciones son los **endpoints** de la clave: URL base introducidas con el
+valor, al añadir la clave o al reemplazar su valor, y listadas en el vault. Una
+petición sale con la clave solo bajo una de ellas, comparada por esquema, host,
+puerto y segmentos de ruta completos, así que `https://gateway.example.com/v1/acct-1`
+no cubre `.../acct-2`. Cambiarlas sin el valor se rechaza para cualquier rol, y la
+entrada de auditoría nombra sus hosts. Una clave añadida desde un formulario junto a
+una dirección queda guardada para esa dirección.
+
 ## Dónde se usan { #where-they-are-used }
 
 **Providers de modelos.** Los nombra un [perfil de modelo](models.md). El gasto se
 atribuye al secreto al que resolvió el run, y así «qué clave está costando más»
 tiene respuesta. Asignar una clave a un perfil se la presta a todos los que se
 ejecutan sobre él, así que crear o editar un perfil - su clave o su endpoint -
-requiere `secrets:view` sobre esa clave. Una clave borrada deja sus perfiles
+requiere `secrets:view` sobre esa clave, y un endpoint propio debe ser
+[uno para el que la clave esté guardada](#where-a-key-may-be-sent). Una clave borrada deja sus perfiles
 marcados con `missing_key` hasta que reciban otra, también uno delante de un
 gateway. Solo un perfil guardado sin clave a propósito sigue ejecutándose sin
 ella ([Un perfil sin clave](models.md#a-profile-without-a-key)).
+
+**Conexiones de servicio.** Una conexión de embeddings del estilo compatible con OpenAI puede nombrar
+una clave del vault, una clave de API cuyo propósito es `openai_compatible`. Solo una conexión propiedad
+de la organización puede tenerla; una conexión de todo el deployment no tiene clave. Vincular una clave
+es prestarla, como en un perfil de modelo: elegirla, al crear y en cada cambio de clave, exige
+`secrets:view` sobre esa clave. Una clave eliminada deja la conexión rechazando con su nombre en lugar
+de enviar peticiones sin ella, y el valor de la clave nunca está en la fila de la conexión, en sus
+respuestas de API ni en sus entradas de auditoría. Rotar el valor en el sitio no vuelve a probar la
+conexión.
 
 **Voz a texto.** Una clave de API cuyo propósito es el proveedor, nombrada por
 id junto al proveedor y el modelo allí donde se configura la voz a texto: la
@@ -254,7 +374,7 @@ cuenta y los scopes concedidos, nunca un token.
 del bot bajo una misma `key_version`: el token del bot, el signing secret y el app
 token de una app de Slack, y el secreto compartido contra el que se autentica un
 webhook entrante — el `X-Telegram-Bot-Api-Secret-Token` de Telegram, el token de
-un webhook saliente de Mattermost. Mira [Canales](channels.md).
+un webhook saliente de Mattermost, y el app secret y el verify token de un bot de WhatsApp. Mira [Canales](channels.md).
 
 **Triggers de eventos.** El secreto contra el que se verifica el webhook entrante
 de un trigger de evento - la clave HMAC de GitHub, o el signing secret que envía
@@ -293,8 +413,10 @@ organización puede traer su propia clave:
 | Exa | `web_research` |
 | Logfire | [Observabilidad](reference/spec.md#observability) por agent — trazas a un proyecto propio |
 | LlamaParse | Parseo de PDF, facturado a la clave propia de la organización |
+| Docling Serve (propósito `docling`) | Parseo de documentos en un Docling Serve que aloja la organización; la clave es opcional, pertenece a una conexión de la organización y se envía como `X-Api-Key` |
 | ElevenLabs | [`text_to_speech`](reference/capabilities.md#text-to-speech) — voz con las voces de la cuenta de ElevenLabs de la organización |
 | BytePlus ModelArk | [`video_generation`](reference/capabilities.md#video-generation) — los modelos de vídeo Seedance de ByteDance |
+| Giky API | [`video_generation`](reference/capabilities.md#video-generation) — el modelo de vídeo Wan de Alibaba, facturado a una cuenta de Giky API |
 
 ## Lo que nunca ocurre { #what-never-happens }
 
@@ -322,20 +444,32 @@ organización puede traer su propia clave:
 
 Esas cuatro están fijadas por tests, no por convención.
 
+Una credencial que alguien escribe o pega en un chat no es un secreto del vault. Sin
+una regla de protección se guarda con la conversación y se envía al modelo tal como
+se escribió. Con `redact_secrets_in` activado en la capability de
+[reglas de protección](reference/capabilities.md#guardrails), llega al modelo y a la
+conversación guardada como un marcador. Las credenciales que necesita un agent van en
+el vault o en una conexión.
+
 ## Acceso { #access }
 
 | Permiso | Concede |
 |---|---|
 | `secrets:view` | Ver que un secreto existe, su kind, su etiqueta |
-| `secrets:edit` | Crear, rotar, borrar |
+| `secrets:create` | Guardar un secreto nuevo |
+| `secrets:edit` | Rotar, borrar |
 | `mcp:manage` | Las conexiones MCP de la organización y sus credenciales |
-| `connections:manage` | Credenciales de toda la organización: conexiones a providers de modelos e integraciones de fuentes de sincronización |
+| `connections:manage` | Credenciales de toda la organización: integraciones de fuentes de sincronización y hosts de sandbox |
+| `models:manage` | Perfiles de modelo: su provider, endpoint y clave |
 
 Los scopes difieren según el rol — un Owner edita cualquier secreto de la
 organización, un Member solo los suyos. Un secreto también se puede compartir con
 un miembro o un agent concretos mediante una concesión sobre el recurso, que
 amplía el acceso a esa única fila sin ascender a nadie. Mira
 [Permisos](permissions.md).
+
+Rotar una credencial de la bóveda que usa un perfil de modelo con precios
+personalizados requiere también `budgets:manage`.
 
 ## Operaciones { #operations }
 
@@ -409,3 +543,22 @@ de salir a producción con un valor por defecto generado.
 
 
 El consentimiento de fuentes A2A externas también vincula la generación de autorización de la credencial de bóveda referenciada. Sustituir el valor invalida la revisión aunque conserve su identificador. Cambiar el nombre y mantener las claves de cifrado conserva esa generación. Las revisiones A2A existentes requieren una nueva revisión tras actualizar.
+
+## Copilot OAuth { #copilot-oauth-storage }
+
+Los tokens OAuth personales Copilot usan el almacén existente cifrado para el usuario, sin claves de organización de respaldo. La autorización está vinculada a propietario, tenant y agente y caduca en Redis; los tokens no aparecen en respuestas API ni auditoría. Nuevos accesos, sustitución de clave y desconexión avanzan una generación en la misma transacción. Estos metadatos sobreviven al borrado de la clave para rechazar concesiones antiguas, se exportan sin el valor de generación y se eliminan con la membresía o el usuario. Desconectar elimina la credencial local; revoca la aplicación OAuth por separado en GitHub.
+
+Antes de cada solicitud al modelo, las credenciales personales de Copilot se comprueban frente a la versión guardada de la conexión. Desconectar o sustituir la conexión bloquea las siguientes solicitudes de una ejecución activa; una solicitud ya enviada no puede retirarse.
+
+
+## Almacenamiento de clientes OAuth MCP { #mcp-oauth-client-storage }
+
+El tipo `mcp_oauth_client` cifra juntos la URL del servidor, el ID público del cliente y su secreto opcional. Selecciona el propósito `custom` al añadirlo en Vault. Solo las instancias visibles para la organización participan en el inicio de sesión MCP automático. La base de datos conserva una identidad de servidor normalizada para una coincidencia única; nunca guarda el secreto del cliente en texto plano. Se rechaza hacer visible un cliente privado para toda la organización si otro cliente ya ocupa el espacio de ese servidor.
+
+Las autorizaciones OAuth personales guardan la organización de origen, el ID del secreto y la generación de autorización dentro de su propia carga cifrada. La rotación, eliminación o pérdida de visibilidad organizativa del origen invalida estas autorizaciones. Consulta [clientes OAuth MCP compartidos](mcp.md#shared-mcp-oauth-clients) para el comportamiento de las conexiones.
+
+Las claves de perfiles privados del navegador administrado usan `VaultScope.user`; el sobre cifrado también contiene la organización, la conexión y la identidad lógica del perfil. No son secretos de organización ni aparecen en especificaciones, respuestas API o auditorías. La rotación de Vault incluye registros de limpieza huérfanos y perfiles activos. El archivo cifrado permanece en sandboxd; [suspensión y borrado del navegador](sandbox.md#state-after-browser-and-desktop-sleep) describen su duración.
+
+La credencial sandbox almacenada automáticamente por el despliegue tiene un nombre reservado en Vault. La creación, el cambio de nombre y la rotación manual ordinarios no pueden apropiarse de esa identidad ni alterarla; la configuración del despliegue la rota mediante su ruta de confianza. Solo se acepta para las URL locales sandboxd conocidas de este despliegue, tanto en las pruebas como al resolver conexiones durante la ejecución. Un host remoto requiere una entrada Vault separada y seleccionada explícitamente, incluso si el operador configura intencionadamente valores de token iguales. Desvincular la credencial de una conexión sigue siendo posible e impide su uso.
+
+Las entradas renombradas antes de esta protección carecen de procedencia inmutable y no pueden clasificarse retrospectivamente como automáticas.

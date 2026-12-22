@@ -1,8 +1,12 @@
 "use client";
 
+import { useMoney } from "@/components/providers/currency-provider";
+
+import Link from "next/link";
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
 import { useState } from "react";
 import { ListFilters } from "@/components/ui/list-filters";
-import { useRouter } from "next/navigation";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 import { useLocale, useTranslations } from "next-intl";
 
 import { EmptyState, ErrorState } from "@/components/states";
@@ -19,13 +23,16 @@ import {
 } from "@/components/ui";
 import { useNodeCatalog, useRunHistory, useUrlState, useWorkflows } from "@/hooks";
 import { ROUTES } from "@/lib/constants";
-import { formatRunCostUsd, formatDateTime, formatRunDuration } from "@/lib/utils";
+import { formatDateTime, formatRunDuration } from "@/lib/utils";
 import { RUN_HISTORY_PAGE } from "@/lib/workflows/runs-api";
 import type { WorkflowRunRead, WorkflowRunStatus } from "@/lib/workflows/types";
 
+import { CancelRunButton } from "./cancel-run-button";
+import { RunIdentity, RunSource, shortRunId } from "./run-reference";
 import { WorkflowRunStatusBadge, RUN_DOT } from "./run-status";
 
 const ALL = "all";
+const NARROW_CELL = "@max-md/table:w-1/2 @max-md/table:py-2";
 const STATUSES = Object.keys(RUN_DOT) as WorkflowRunStatus[];
 /** A run's version: a test of the whole draft, a test of one step, or the published one. */
 const MODES = ["test", "step", "real"] as const;
@@ -74,6 +81,7 @@ const SINCE_MS: Record<string, number> = {
 export function RunHistory({ workflowId }: { workflowId?: string }) {
   const t = useTranslations("pages.workflows");
   const locale = useLocale();
+  const money = useMoney();
   const tc = useTranslations("common");
   const router = useRouter();
   const [status, setStatus] = useUrlState("status");
@@ -87,7 +95,7 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
   const [pageParam, setPage] = useUrlState("page");
   const page = Math.max(0, Number(pageParam ?? "0") || 0);
   const version = mode === null ? undefined : MODE_QUERY[mode];
-  const { runs, total, isLoading, error, refetch } = useRunHistory({
+  const { runs, total, isLoading, isPlaceholderData, error, refetch } = useRunHistory({
     workflowId,
     status: (status ?? undefined) as WorkflowRunStatus | undefined,
     ...version,
@@ -98,6 +106,7 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
   const { workflows } = useWorkflows({ enabled: workflowId === undefined });
   const names = new Map(workflows.map((workflow) => [workflow.id, workflow.name]));
   const { nodes } = useNodeCatalog();
+  const onPhone = usePhoneLayout();
 
   const modeLabel = (run: WorkflowRunRead) => {
     const step = run.tested_step;
@@ -107,6 +116,8 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
         step.label?.trim() ||
         nodes.find((definition) => definition.id === step.definition_id)?.name ||
         null;
+      if (step.continued)
+        return name === null ? t("runModeContinued") : t("runModeContinuedNamed", { step: name });
       return name === null ? t("runModeStep") : t("runModeStepNamed", { step: name });
     }
     return run.mode === "test" ? t("runModeTest") : t("runModeReal");
@@ -124,13 +135,21 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
           {
             key: "workflow",
             header: t("runColumns.workflow"),
+            className: NARROW_CELL,
             cell: (run: WorkflowRunRead) => names.get(run.workflow_id) ?? "—",
           },
         ]
       : []),
     {
+      key: "id",
+      header: t("runColumns.id"),
+      className: NARROW_CELL,
+      cell: (run) => <RunIdentity runId={run.id} workflowId={run.workflow_id} />,
+    },
+    {
       key: "status",
       header: t("runColumns.status"),
+      className: NARROW_CELL,
       cell: (run) => (
         <span className="inline-flex items-center gap-1.5">
           <WorkflowRunStatusBadge status={run.status} />
@@ -143,33 +162,43 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
     {
       key: "mode",
       header: t("runColumns.mode"),
+      className: NARROW_CELL,
       cell: modeLabel,
     },
     {
       key: "trigger",
       header: t("runColumns.trigger"),
-      cell: (run) => t(`trigger.${run.triggered_by}`),
-      hideBelow: "md",
+      className: "@max-md/table:order-last @max-md/table:w-full @max-md/table:py-2",
+      cell: (run) => <RunSource run={run} />,
     },
     {
       key: "started",
       header: t("runColumns.started"),
-      className: "whitespace-nowrap",
+      className: `${NARROW_CELL} @md/table:whitespace-nowrap`,
       cell: (run) => (run.started_at ? formatDateTime(run.started_at, locale) : "—"),
     },
     {
       key: "duration",
       header: t("runColumns.duration"),
-      className: "whitespace-nowrap",
+      className: "whitespace-nowrap @max-md/table:hidden",
       cell: (run) => formatRunDuration(run.started_at, run.ended_at, locale),
       hideBelow: "sm",
     },
     {
       key: "cost",
       header: t("runColumns.cost"),
+      className: "@max-md/table:hidden",
       align: "right",
-      cell: (run) => formatRunCostUsd(run.spent_cost, run.cost_is_partial),
+      cell: (run) => money.runCost(run.spent_cost, run.cost_is_partial, locale),
       hideBelow: "md",
+    },
+    {
+      key: "actions",
+      header: null,
+      align: "right",
+      // Rows kept on screen while another filter or page loads belong to the
+      // previous selection: no cancelling from them until the new rows arrive.
+      cell: (run) => (isPlaceholderData ? null : <CancelRunButton run={run} />),
     },
   ];
 
@@ -182,6 +211,8 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
       namedByPage
       title={t("runsTitle")}
       counted={isLoading ? null : error ? "" : t("runsCount", { count: total })}
+      // No runs and no filter: the empty state says so without a filter button over it.
+      empty={!isLoading && !error && total === 0 && !filtered}
       data-tour={workflowId === undefined ? "workflows-runs" : "workflow-run-history"}
       controls={
         <div className="flex flex-wrap items-center gap-2">
@@ -229,25 +260,87 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
         </div>
       }
     >
-      <DataTable
-        columns={columns}
-        rows={runs}
-        getRowKey={(run) => run.id}
-        loading={isLoading}
-        error={
-          error ? (
-            <ErrorState cta={{ label: tc("retry"), onClick: () => void refetch() }} />
-          ) : undefined
-        }
-        onRowClick={(run) => router.push(ROUTES.WORKFLOW_RUN_DETAIL(run.workflow_id, run.id))}
-        empty={
-          filtered ? (
-            <EmptyState title={t("runsNoMatch")} description={t("runsNoMatchDetail")} />
-          ) : (
-            <EmptyState title={t("runsEmpty")} description={t("runsEmptyDetail")} />
-          )
-        }
-      />
+      {onPhone && !isLoading && !error && runs.length > 0 ? (
+        <ul
+          className={
+            workflowId === undefined
+              ? "divide-border min-h-0 flex-1 divide-y overflow-y-auto"
+              : "min-h-0 flex-1 space-y-3 overflow-y-auto"
+          }
+          aria-label={t("runsTitle")}
+        >
+          {runs.map((run) => (
+            <li
+              key={run.id}
+              className={
+                workflowId === undefined
+                  ? "py-2"
+                  : "bg-card border-border rounded-2xl border px-4 py-3"
+              }
+            >
+              <Link
+                href={ROUTES.WORKFLOW_RUN_DETAIL(run.workflow_id, run.id)}
+                prefetch={false}
+                className="active:bg-accent/60 flex min-h-11 items-center gap-2 rounded-lg"
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium">
+                    {workflowId === undefined
+                      ? (names.get(run.workflow_id) ?? t("runTitle", { id: shortRunId(run.id) }))
+                      : run.started_at
+                        ? formatDateTime(run.started_at, locale)
+                        : t("runTitle", { id: shortRunId(run.id) })}
+                  </span>
+                  <span className="text-muted-foreground block text-xs wrap-anywhere">
+                    {modeLabel(run)}
+                    {workflowId === undefined ? (
+                      run.started_at && <> · {formatDateTime(run.started_at, locale)}</>
+                    ) : (
+                      <>
+                        {" "}
+                        · {formatRunDuration(run.started_at, run.ended_at, locale)} ·{" "}
+                        {money.runCost(run.spent_cost, run.cost_is_partial, locale)}
+                      </>
+                    )}
+                  </span>
+                </span>
+                <WorkflowRunStatusBadge status={run.status} />
+              </Link>
+              <div className="text-muted-foreground flex flex-wrap items-center gap-x-2 text-xs">
+                <RunIdentity runId={run.id} workflowId={run.workflow_id} />
+                {run.retry_of_run_id !== null && <span>{t("runRetryMark")}</span>}
+                <span className="min-w-0 wrap-anywhere">
+                  <RunSource run={run} />
+                </span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <DataTable
+          fillHeight
+          // A phone gave five columns a third of their width each and cut the
+          // start time mid-date; stacked, each run is a labelled block.
+          stackOnNarrow
+          columns={columns}
+          rows={runs}
+          getRowKey={(run) => run.id}
+          loading={isLoading}
+          error={
+            error ? (
+              <ErrorState cta={{ label: tc("retry"), onClick: () => void refetch() }} />
+            ) : undefined
+          }
+          onRowClick={(run) => router.push(ROUTES.WORKFLOW_RUN_DETAIL(run.workflow_id, run.id))}
+          empty={
+            filtered ? (
+              <EmptyState title={t("runsNoMatch")} description={t("runsNoMatchDetail")} />
+            ) : (
+              <EmptyState title={t("runsEmpty")} description={t("runsEmptyDetail")} />
+            )
+          }
+        />
+      )}
       <div className="mt-auto shrink-0 pt-4">
         <PaginationBar
           page={page}

@@ -1,12 +1,15 @@
 """Adding to a channel turn while it runs, and asking on the side of one (#2087)."""
 
 import asyncio
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import anyio
 import pytest
 
+from app.core.exceptions import BadRequestError
 from app.services.channels.base import IncomingMessage
 from app.services.channels.router import ChannelMessageRouter
 from app.services.channels.steering import (
@@ -99,6 +102,40 @@ async def test_a_message_from_the_person_whose_turn_it_is_joins_that_turn():
     assert [text for text, _inbox, _aside in turns.seen] == ["draft the report"]
 
 
+@pytest.mark.parametrize("rotated", [False, True])
+async def test_whatsapp_messages_steer_only_their_own_connection_generation(
+    rotated: bool,
+) -> None:
+    generation = uuid4()
+    first = replace(
+        _message("draft the report"), platform="whatsapp", authorization_generation=generation
+    )
+    second = replace(
+        first,
+        text="use the EU numbers",
+        message_id="next",
+        authorization_generation=uuid4() if rotated else generation,
+    )
+
+    turns = await _route_two(second, first=first)
+
+    expected = [first.text, second.text] if rotated else [first.text]
+    assert [text for text, _inbox, _aside in turns.seen] == expected
+
+
+async def test_whatsapp_router_rejects_a_different_connection_generation() -> None:
+    incoming = replace(_message("hello"), platform="whatsapp", authorization_generation=uuid4())
+    bot = MagicMock(is_active=True, authorization_generation=uuid4())
+    with (
+        patch(
+            "app.services.channels.router.channel_bot_repo.get_for_inbound",
+            AsyncMock(return_value=bot),
+        ),
+        pytest.raises(BadRequestError, match="The WhatsApp connection changed"),
+    ):
+        await ChannelMessageRouter()._route_inner(incoming, AsyncMock())
+
+
 @pytest.mark.security
 async def test_a_remark_not_addressed_to_the_bot_does_not_join_the_turn():
     """Review on #2062: the starter's word to a colleague in the thread was fed to
@@ -186,14 +223,19 @@ async def test_a_correction_too_late_for_the_turn_is_answered_as_its_own():
 async def test_a_durable_turn_registers_a_worker_independent_steering_reader(monkeypatch):
     from uuid import uuid4
 
+    from app.agents.deps import AgentDeps
+    from app.services.channels import ingress
     from app.services.channels import router as routing
     from app.services.channels.steering import current_steering, queued_turn
 
     monkeypatch.setattr(routing, "claim_delivery", AsyncMock(return_value=True))
+    monkeypatch.setattr(ingress, "collect_steering", AsyncMock(return_value=["new deadline"]))
 
     async def inner(_incoming, _db):
         inbox = current_steering()
         assert inbox is not None and inbox.poll is not None
+        async with inbox.poll(AgentDeps()) as additions:
+            assert additions == ["new deadline"]
 
     router = ChannelMessageRouter()
     monkeypatch.setattr(router, "_route_inner", inner)

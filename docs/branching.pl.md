@@ -1,5 +1,5 @@
 ---
-source_sha: "9fe09e5e598b"
+source_sha: "25ba8e1da2d4"
 ---
 
 # Gałęzie i to, co je chroni { #branches-and-what-protects-them }
@@ -201,7 +201,8 @@ job, opisano niżej.
 | `Security Scan` | 10 | 14s |
 | `docs` | 15 | 4m34s |
 | `test-frontend` | 45 | 20m07s |
-| `test` | 90 | 22m25s |
+| `backend-shards` | 45 | — |
+| `test` | 10 | — |
 | `e2e` | 25 | 8m01s |
 
 Większość czasów pochodzi z przebiegu 31116003994, pełnej macierzy na `main`.
@@ -300,8 +301,12 @@ tydzień i ścieżka wydawnicza, której nikt nie umie opisać.
 ## Aktualizacje zależności { #dependency-updates }
 
 Backend chodzi co tydzień, z frameworkami agentowymi zgrupowanymi osobno od
-reszty — zmieniają się szybko, a ten codebase ma za nimi nadążać. Frontend chodzi
-co miesiąc, po siedmiodniowym okresie schłodzenia.
+reszty — zmieniają się szybko, a ten codebase ma za nimi nadążać. `fastmcp` i
+`fastmcp-slim` mają własną grupę: `fastmcp` nie zawiera kodu i przypina
+`fastmcp-slim` do własnego wydania, a override uv w backendzie zastępuje to
+przypięcie, więc oba są proponowane razem, a `tests/test_fastmcp_override.py`
+nie przechodzi, gdy się rozjadą. Frontend chodzi co miesiąc, po siedmiodniowym
+okresie schłodzenia.
 
 Dependabot proponuje aktualizacje **bezpośrednich** zależności. Wszystko pod nimi
 rusza się tylko wtedy, gdy pociągnie je za sobą zależność bezpośrednia, i
@@ -310,6 +315,29 @@ podnosi cały lock — razem z pakietami tranzytywnymi — uruchamia na nim cał
 testów i zakłada issue, jeśli to coś zepsuje. Nic nie jest commitowane; upgrade
 jest wyrzucany razem z runnerem. `make deps-upgrade-all` robi lokalnie to samo
 i tak właśnie reprodukuje się czerwone issue stamtąd.
+
+Frameworki agentowe mają też węższe sprawdzenie, tylko dla siebie.
+`pydantic-ai-slim` przypina `pydantic-graph` dokładnie, a `pydantic-ai-harness`
+dokładnie przypina slim, więc te trzy ruszają się jako jedna krotka, a
+`pydantic-ai-skills` opiera się na obu; grupa `agent-frameworks` obejmuje
+wszystkie cztery. `.github/workflows/agent-frameworks.yml` uruchamia
+`make test-agent-frameworks` (Code Mode i jego checkpointy, guardrails i
+recenzentów, Skills, zagnieżdżone delegowanie) w dwóch wariantach: na krotce
+przypiętej w locku i na najnowszej, na jaką pozwala reszta locka. `pydantic-monty`
+zostaje w obu na swoim przypięciu, bo ruch Monty musi uwzględniać wstrzymane
+checkpointy Code Mode.
+
+Uruchamia się co tydzień i ręcznie, tak jak `dependency-freshness.yml`, a do tego przy
+pull requeście lub pushu do `main`, który zmienia `backend/pyproject.toml` albo
+`backend/uv.lock`, łącznie z podbiciem frameworków przez Dependabota.
+Oba warianty uruchamiają się też po zmianie obsługi checkpointów Code Mode,
+filtrów wejściowych lub wykrywania pętli.
+
+Podsumowanie joba podaje testowaną krotkę obok najnowszego wydania, a błąd podaje
+ją w adnotacji. Gdy najnowsze wydanie się nie rozwiązuje, wariant `next`
+ostrzega, a podsumowanie zawiera wyjaśnienie resolvera. Żeby odtworzyć ten
+wariant, uruchom w `backend/` `uv lock --upgrade-package` dla czterech pakietów
+grupy i `uv sync --dev`, a potem `make test-agent-frameworks`.
 
 Dwie rzeczy w tym nie są oczywiste i obie kosztowały czas, zanim je zrozumiano:
 
@@ -372,7 +400,36 @@ kosztuje kliknięcie, a nie esej.
   concurrency niosąca `github.run_id` — unikalny dla przebiegu, więc żaden
   przebieg na `main` nie anuluje innego.
 
+## Robocze pull requesty { #draft-pull-requests }
+
+Draft uruchamia lint backendu i frontendu oraz kontrole zależności i bezpieczeństwa.
+Testy backendu i frontendu, build produkcyjny, E2E, build dokumentacji oraz CodeQL
+czekają na **Ready for review**. Ta zmiana stanu uruchamia kontrole bez kolejnego
+pusha. Następne pushe gotowego PR-a uruchamiają odpowiednie kontrole jak wcześniej.
+Powrót do draftu anuluje poprzedni run i pozostawia lekkie kontrole aktywne.
+Podczas pracy uruchamiaj lokalnie testy zmienionego obszaru; oznacz PR jako gotowy,
+gdy potrzebujesz pełnego CI. Draftu nie można scalić. Gotowe PR-y zachowują obecne
+wymagane checki i ochronę code scanning; zmiana statusu ich nie znosi.
+
 ## Cut i wspólne wydanie kilku zmian { #release-cuts-and-release-trains }
+
+Rytm wydań wynika z [decyzji maintainera w dyskusji #3208](https://github.com/vstorm-co/agenticos/discussions/3208#discussioncomment-19796269). Osobne wydanie po każdym scalonym PR nie jest wymagane.
+
+Zachowaj osobne PR-y i przygotowuj **jeden ręczny release dziennie**, jeśli są
+zmiany w Unreleased. Nie ma harmonogramu cutów ani automatycznej publikacji.
+Proces zespołu:
+
+1. Podczas pracy korzystaj z draftów, lokalnych testów zmienionego obszaru i lekkich kontroli CI.
+2. Oznacz PR jako Ready for review, aby uruchomić pełne odpowiednie CI i CodeQL.
+3. Scalaj każdy sprawdzony PR z zielonymi kontrolami osobno. Nie czekaj na wydanie poprzedniego PR-a.
+4. Raz dziennie przygotuj jeden cut ze wszystkich scalonych zmian w Unreleased. Funkcje i zmiany niekompatybilne wymagają minor, a same poprawki patch.
+5. Przed publikacją wymagaj udanego CI i CodeQL dla SHA scalenia cuta, z dozwolonym ponownym użyciem sprawdzonych wyników. Opublikuj release i tag razem. Wdrożenie produkcyjne nadal wymaga osobnej akceptacji.
+6. Pilne hotfixy wydawaj od razu, poza dziennym rytmem, z tym samym review, kontrolami, cutem i akceptacją.
+
+Stacked PR-y scalaj w kolejności zależności; mogą trafić do wspólnego wydania.
+Nie trzeba łączyć niezależnych zmian w jeden duży PR. Każdy gotowy PR i każde
+scalenie kodu nadal uruchamia odpowiednie CI: wspólne wydania ograniczają obsługę
+release'ów, a nie weryfikację należną każdej zmianie.
 
 Najpierw scal PR-y funkcjonalne, potem przygotuj jeden cut dla całej grupy.
 Wybierz największą dostarczaną zmianę: `make release-cut BUMP=patch` lub

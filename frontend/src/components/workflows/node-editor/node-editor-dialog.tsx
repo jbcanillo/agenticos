@@ -38,6 +38,7 @@ import { EmailAccountSetup } from "./email-account-setup";
 import { StepName, StepNote, StepSwitch } from "./step-details";
 import { InputPane, OutputPane } from "./step-panes";
 import {
+  actionAliasOfField,
   fieldErrors,
   nodeNames,
   problemText,
@@ -48,6 +49,7 @@ import {
   InlineAgentTile,
   resourcePin,
 } from "@/components/workflows/canvas/node-resource";
+import { AgentRunLink } from "./agent-run-link";
 import { usePanelStore } from "@/components/workflows/property-panel/store-bridge";
 import { validateGraph, withTableDrift } from "@/components/workflows/validation";
 import { useWorkflowEditorStore } from "@/stores/workflow-editor-store";
@@ -71,6 +73,19 @@ interface NodeEditorDialogProps {
   readOnly?: boolean;
 }
 
+// Read-only, a step's values are what the reader came for: a run's URL at half
+// opacity read as a placeholder. Disabled fields keep full contrast on a muted
+// field; a template box draws its text in a backdrop under a transparent box,
+// so the backdrop takes the field and the box stays clear. Edit-only buttons
+// stay faded.
+const READ_ONLY_VALUES = [
+  "[&_[role=combobox]:disabled]:bg-muted/40 [&_[role=combobox]:disabled]:opacity-100",
+  "[&_input:disabled]:opacity-100 [&_textarea:disabled]:opacity-100",
+  "[&_input:disabled:not([aria-autocomplete])]:bg-muted/40",
+  "[&_textarea:disabled:not([aria-autocomplete])]:bg-muted/40",
+  "[&_[data-template-backdrop]]:bg-muted/40 [&_[data-template-backdrop]]:opacity-100",
+].join(" ");
+
 /**
  * One step's settings, in a dialog over the canvas - opened by clicking the
  * step, or by adding one that has anything to set.
@@ -93,7 +108,9 @@ export function NodeEditorDialog({
   const t = useTranslations("workflows");
   const store = usePanelStore();
   const tableDrift = useWorkflowEditorStore((state) => state.tableDrift);
+  const stepData = useWorkflowEditorStore((state) => state.stepData);
   const graph = store.graph;
+  const editingProblems = useWorkflowEditorStore((state) => state.editingProblems);
   const node = graph?.nodes.find((candidate) => candidate.id === store.editingNodeId) ?? null;
   const catalogIndex: NodeCatalog = useMemo(
     () => ({ items: catalog, total: catalog.length }),
@@ -101,11 +118,16 @@ export function NodeEditorDialog({
   );
   const problems = useMemo(
     () =>
-      graph === null ? [] : withTableDrift(validateGraph(graph, catalogIndex, t), tableDrift, t),
-    [graph, catalogIndex, t, tableDrift],
+      graph === null
+        ? []
+        : editingProblems?.graph === graph
+          ? editingProblems.problems
+          : withTableDrift(validateGraph(graph, catalogIndex, t), tableDrift, t),
+    [graph, catalogIndex, t, tableDrift, editingProblems],
   );
 
   const [tab, setTab] = useState("parameters");
+  const [editingAction, setEditingAction] = useState<string | null>(null);
   const [phonePane, setPhonePane] = useState<"settings" | "input" | "output">(
     runData ? "output" : "settings",
   );
@@ -113,6 +135,7 @@ export function NodeEditorDialog({
   // them is said at once, not only once a run or a publish was tried.
   const [left, setLeft] = useState<ReadonlySet<string>>(new Set());
   const close = () => {
+    setEditingAction(null);
     setTab("parameters");
     setPhonePane(runData ? "output" : "settings");
     setLeft(new Set());
@@ -143,15 +166,21 @@ export function NodeEditorDialog({
     setTab("parameters");
     setPhonePane("settings");
     setLeft(new Set([...left, field]));
+    const alias = actionAliasOfField(field);
+    if (alias !== undefined) setEditingAction(alias);
     requestAnimationFrame(() => {
       const target = document.querySelector(`[data-field="${CSS.escape(field)}"]`);
-      target?.scrollIntoView?.({ block: "center" });
+      const header =
+        alias === undefined
+          ? null
+          : document.querySelector<HTMLElement>(`[data-action-header="${CSS.escape(alias)}"]`);
+      (target ?? header)?.scrollIntoView?.({ block: "center" });
       // The box a value is typed into, ahead of the Data menu in the label row
       // above it; a field with no box - a picker, a switch - takes its first control.
       const box =
         target?.querySelector<HTMLElement>("textarea, input, [contenteditable='true']") ??
         target?.querySelector<HTMLElement>("button, [tabindex]");
-      box?.focus();
+      (box && !box.matches(":disabled") ? box : header)?.focus();
     });
   };
   const names = nodeNames(graph, catalogIndex);
@@ -170,6 +199,8 @@ export function NodeEditorDialog({
     // this is only where their blur is heard.
     // eslint-disable-next-line jsx-a11y/no-static-element-interactions
     <div
+      data-read-only={readOnly || undefined}
+      className={cn(readOnly && READ_ONLY_VALUES)}
       onBlur={(event) => {
         // Focus moving into a field's own list - a picker opening - has not left it.
         const into = event.relatedTarget as HTMLElement | null;
@@ -181,6 +212,7 @@ export function NodeEditorDialog({
       }}
     >
       <NodeForm
+        editingAction={[editingAction, setEditingAction]}
         definition={definition}
         node={node}
         graph={graph}
@@ -233,6 +265,7 @@ export function NodeEditorDialog({
   return (
     <Dialog open onOpenChange={(open) => !open && close()}>
       <DialogContent
+        data-workflow-fields
         onEscapeKeyDown={(event) => {
           // Radix dismisses in capture, before the inline field can cancel its rename.
           if (event.target instanceof HTMLElement && event.target.closest("[data-step-name]")) {
@@ -277,6 +310,7 @@ export function NodeEditorDialog({
               {stepDescription}
             </DialogDescription>
             {definition?.id === "mcp.call" && <McpCallNote config={node.config} />}
+            {runData && <AgentRunLink data={stepData[node.id]} />}
             {nodeProblems.length > 0 && (
               <div className="pt-2">
                 <MoreOptions

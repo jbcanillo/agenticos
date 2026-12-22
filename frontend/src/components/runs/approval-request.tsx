@@ -1,18 +1,21 @@
 "use client";
 
-import { createElement, useState, type ReactNode } from "react";
+import { useMoney } from "@/components/providers/currency-provider";
+
+import { createElement, useId, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 
 import { MarkdownContent } from "@/components/chat/markdown-content";
 import { TableCallReadout } from "@/components/chat/tool-results/table-call";
 import { BrandIcon, isBrandName } from "@/components/icons/brand-icon";
 import { Monogram } from "@/components/icons/monogram";
-import { serviceAction, spokenArgs } from "@/lib/approval-view";
+import { destinationArgs, quotedPrice, serviceAction, spokenArgs } from "@/lib/approval-view";
+import { writtenOut } from "@/lib/hidden-characters";
 import { Badge } from "@/components/ui/badge";
 import { MCP_LOGOS } from "@/lib/mcp-logos.generated";
 import { toolIcon } from "@/lib/step-icons";
-import { toolEntry, toolLabel } from "@/lib/tool-catalog";
+import { toolEntry } from "@/lib/tool-catalog";
 import { titleWords } from "@/lib/tool-steps";
 import { cn } from "@/lib/utils";
 
@@ -57,24 +60,6 @@ export function ToolMark({ toolName, className }: { toolName: string; className?
 }
 
 /**
- * What a call does, as words a person reads: "Search in Notion", "Run Python".
- *
- * Capitalised as a label; a sentence that puts it after "wants to" lowers the
- * first letter itself.
- */
-export function useActionPhrase(): (toolName: string) => string {
-  const t = useTranslations("pages.runs");
-  const tTools = useTranslations("chat.tools");
-  return (toolName: string) => {
-    const known = toolEntry(toolName) !== null;
-    const { service, action } = serviceAction(toolName, known);
-    return service === null
-      ? toolLabel(toolName, tTools)
-      : t("actionInService", { action, service: titleWords(service) });
-  };
-}
-
-/**
  * Which account the call acts as, where its binding names one: with two mailboxes
  * on one service, "Send in Gmail" is a question until it says from which.
  */
@@ -88,20 +73,33 @@ export function AccountBadge({ account }: { account: string | null | undefined }
   );
 }
 
+/**
+ * Text the call will be given, exactly as it is: no formatting that could hide a
+ * link's target, invisible and direction-changing characters written out, and the
+ * text's own direction kept from reordering what is around it.
+ */
+function Literal({ text }: { text: string }) {
+  return (
+    <bdi dir="auto" className="wrap-anywhere whitespace-pre-wrap [unicode-bidi:plaintext]">
+      {writtenOut(text)}
+    </bdi>
+  );
+}
+
+/** Preview prose sent as a channel message while leaving destinations and tool arguments literal. */
+function ApprovalMessage({ text }: { text: string }) {
+  return (
+    <div dir="auto" className="min-w-0 wrap-anywhere [unicode-bidi:plaintext]">
+      <MarkdownContent content={writtenOut(text)} bareCode inertLinks />
+    </div>
+  );
+}
+
 /** A value as text a person reads, nested values as lines of their own. */
-function Value({ value, field }: { value: unknown; field: string }) {
-  if (typeof value === "string") {
-    if (field === "description" || field === "notes") {
-      return (
-        <div className="text-sm leading-relaxed [&_p]:my-1 [&_ul]:my-1">
-          <MarkdownContent content={value} inertImages />
-        </div>
-      );
-    }
-    return <span className="break-words whitespace-pre-wrap">{value}</span>;
-  }
+function Value({ value }: { value: unknown }) {
+  if (typeof value === "string") return <Literal text={value} />;
   if (Array.isArray(value) && value.every((item) => typeof item !== "object" || item === null)) {
-    return <span className="break-words">{value.map(String).join(", ")}</span>;
+    return <Literal text={value.map(String).join(", ")} />;
   }
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     return <Fields args={value as Record<string, unknown>} nested />;
@@ -121,24 +119,40 @@ function argumentOrder(name: string): number {
 }
 
 /** Each argument as its name in words and its value as text. */
-function Fields({ args, nested = false }: { args: Record<string, unknown>; nested?: boolean }) {
+/** Arguments that hold a command or code, shown as a code block. */
+const CODE_ARGUMENT = /^(command|cmd|code|script|query|sql|python|bash|shell|patch|diff)$/;
+
+function Fields({
+  args,
+  nested = false,
+  channelMessage = false,
+}: {
+  args: Record<string, unknown>;
+  nested?: boolean;
+  channelMessage?: boolean;
+}) {
+  const t = useTranslations("pages.runs");
   return (
     <dl className={cn("divide-border/60 divide-y text-sm", !nested && "rounded-lg border px-3")}>
       {Object.entries(args)
         .sort(([left], [right]) => argumentOrder(left) - argumentOrder(right))
         .map(([name, value]) => {
           const object = value !== null && typeof value === "object" && !Array.isArray(value);
-          const prose = name === "description" || name === "notes";
+          const message = channelMessage && name === "text" && typeof value === "string";
+          const prose = message || name === "description" || name === "notes";
+          // A command or a script is read line by line, by its characters: in a
+          // code block of its own width, not wrapped in the value column.
+          const code = typeof value === "string" && CODE_ARGUMENT.test(name);
           return (
             <div
               key={name}
               className={cn(
                 "gap-x-4 gap-y-1.5 py-2.5",
-                object || prose ? "space-y-2" : "grid @sm:grid-cols-[7rem_minmax(0,1fr)]",
+                object || prose || code ? "space-y-2" : "grid @sm:grid-cols-[7rem_minmax(0,1fr)]",
               )}
             >
               <dt className="text-muted-foreground text-xs leading-5 font-medium">
-                {titleWords(name)}
+                {name === "reason" ? t("approvalAgentSays") : titleWords(name)}
               </dt>
               <dd
                 className={cn(
@@ -146,7 +160,15 @@ function Fields({ args, nested = false }: { args: Record<string, unknown>; neste
                   !prose && !object && /(^id$|_id$)/.test(name) && "font-mono text-xs break-all",
                 )}
               >
-                <Value value={value} field={name} />
+                {message ? (
+                  <ApprovalMessage text={value} />
+                ) : code ? (
+                  <pre className="bg-muted/60 overflow-x-auto rounded-md px-3 py-2 font-mono text-xs leading-5 wrap-anywhere whitespace-pre-wrap">
+                    {writtenOut(value)}
+                  </pre>
+                ) : (
+                  <Value value={value} />
+                )}
               </dd>
             </div>
           );
@@ -158,8 +180,7 @@ function Fields({ args, nested = false }: { args: Record<string, unknown>; neste
 /**
  * Everything the call will be given, folded until somebody asks.
  *
- * The sentence and the one telling argument above it are what a decision is
- * made on; this is the evidence for the person who wants it. The empty fields
+ * Channel messages keep both the text and destination here. The empty fields
  * an MCP schema always sends are left out, and the tool's own id closes it for
  * whoever needs to look it up.
  */
@@ -167,24 +188,68 @@ export function ApprovalDetails({
   toolName,
   args,
   fallback,
+  platformCall,
+  channelMessage = false,
+  folded = false,
+  open: shownFromOutside,
 }: {
   toolName: string;
   args: Record<string, unknown>;
   /** What a table write leads with instead while its table cannot be read. */
   fallback?: ReactNode;
+  /** One of the platform's own tools, as the server marked it; only such a call shows a quote. */
+  platformCall?: boolean;
+  /** Whether the text argument is the body of the built-in channel send. */
+  channelMessage?: boolean;
+  /** Keep destinations under Details in a decided record. */
+  folded?: boolean;
+  /**
+   * Set where something else unfolds the arguments - the inbox's row title -
+   * so the card draws no Details button of its own.
+   */
+  open?: boolean;
 }) {
   const t = useTranslations("pages.runs");
-  const [open, setOpen] = useState(false);
+  const locale = useLocale();
+  const money = useMoney();
+  const id = useId();
+  const [openHere, setOpen] = useState(false);
+  const controlled = shownFromOutside !== undefined;
+  const open = controlled ? shownFromOutside : openHere;
   const fields = spokenArgs(args);
+  const destinations = folded || channelMessage ? [] : destinationArgs(fields);
+  const price = quotedPrice(toolName, args, platformCall);
   return (
     <div className="space-y-2">
+      {price !== null && (
+        <p className="text-foreground text-xs font-medium">
+          {t("approvalQuotedPrice", { price: money.cost(price, locale) })}
+        </p>
+      )}
+      {destinations.length > 0 && (
+        <dl aria-label={t("approvalDestination")} className="space-y-1 text-sm">
+          {destinations.map(([name, value]) => (
+            <div key={name} className="grid gap-x-2 @sm:grid-cols-[7rem_minmax(0,1fr)]">
+              <dt className="text-muted-foreground text-xs leading-5 font-medium">
+                {name.split(".").map(titleWords).join(" › ")}
+              </dt>
+              <dd className="min-w-0">
+                <Literal text={value} />
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
       {/* A table write in the table's own labels, above the ids it will run with. */}
       <TableCallReadout toolName={toolName} args={args} fallback={fallback} />
       <button
         type="button"
+        hidden={controlled}
         onClick={() => setOpen((shown) => !shown)}
         aria-expanded={open}
-        className="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex min-h-8 items-center gap-1 rounded-md text-xs font-medium focus-visible:ring-2 focus-visible:outline-none"
+        aria-controls={id}
+        data-press-feedback="quiet"
+        className="text-muted-foreground hover:bg-muted/45 hover:text-foreground active:bg-muted/60 focus-visible:ring-ring inline-flex min-h-8 items-center gap-1 rounded-md px-2 text-xs font-medium focus-visible:ring-2 focus-visible:outline-none"
       >
         <ChevronRight
           className={cn("size-3.5 transition-transform", open && "rotate-90")}
@@ -192,16 +257,22 @@ export function ApprovalDetails({
         />
         {t("approvalDetails")}
       </button>
-      {open && (
-        <div className="max-h-[min(28dvh,18rem)] scrollbar-thin space-y-2 overflow-y-auto overscroll-contain pr-1">
-          {Object.keys(fields).length > 0 ? (
-            <Fields args={fields} />
-          ) : (
-            <p className="text-muted-foreground text-xs">{t("approvalNoArguments")}</p>
-          )}
-          <p className="text-muted-foreground font-mono text-xs">{toolName}</p>
-        </div>
-      )}
+      <div
+        id={id}
+        hidden={!open}
+        className="max-h-[min(28dvh,18rem)] scrollbar-thin space-y-2 overflow-y-auto overscroll-contain pr-1"
+      >
+        {open && (
+          <>
+            {Object.keys(fields).length > 0 ? (
+              <Fields args={fields} channelMessage={channelMessage} />
+            ) : (
+              <p className="text-muted-foreground text-xs">{t("approvalNoArguments")}</p>
+            )}
+            <p className="text-muted-foreground font-mono text-xs">{toolName}</p>
+          </>
+        )}
+      </div>
     </div>
   );
 }

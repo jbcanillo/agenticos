@@ -1,5 +1,5 @@
 ---
-source_sha: "9fe09e5e598b"
+source_sha: "25ba8e1da2d4"
 ---
 
 # Branches und was sie schützt { #branches-and-what-protects-them }
@@ -204,7 +204,8 @@ dabei aussieht, steht weiter unten.
 | `Security Scan` | 10 | 14s |
 | `docs` | 15 | 4m34s |
 | `test-frontend` | 45 | 20m07s |
-| `test` | 90 | 22m25s |
+| `backend-shards` | 45 | — |
+| `test` | 10 | — |
 | `e2e` | 25 | 8m01s |
 
 Die meisten Zeiten stammen aus Lauf 31116003994, einer vollen Matrix auf
@@ -305,7 +306,11 @@ wöchentlich genutzt wird, und ein Release-Weg, den niemand beschreiben kann.
 
 Das Backend läuft wöchentlich, wobei die Agent-Frameworks getrennt von allem
 anderen gruppiert sind — sie bewegen sich schnell, und diese Codebasis soll ihnen
-folgen. Das Frontend läuft monatlich, nach einer Abkühlzeit von sieben Tagen.
+folgen. `fastmcp` und `fastmcp-slim` bilden eine eigene Gruppe: `fastmcp` enthält
+keinen Code und pinnt `fastmcp-slim` auf das eigene Release, und der uv-Override
+im Backend ersetzt diesen Pin. Deshalb werden beide zusammen vorgeschlagen, und
+`tests/test_fastmcp_override.py` schlägt fehl, wenn sie auseinanderlaufen. Das
+Frontend läuft monatlich, nach einer Abkühlzeit von sieben Tagen.
 
 Dependabot schlägt Aktualisierungen für **direkte** Abhängigkeiten vor. Alles
 darunter bewegt sich nur, wenn eine direkte es mitzieht, und genau dafür gibt es
@@ -315,6 +320,30 @@ dagegen aus und eröffnet ein Issue, wenn das etwas bricht. Nichts wird committe
 die Aktualisierung wird mit dem Runner verworfen. `make deps-upgrade-all` ist
 dasselbe lokal und der Weg, auf dem sich ein rotes Issue daraus reproduzieren
 lässt.
+
+Die Agent-Frameworks bekommen zusätzlich eine engere Prüfung für sich allein.
+`pydantic-ai-slim` pinnt `pydantic-graph` exakt und `pydantic-ai-harness` pinnt
+slim exakt, also bewegen sich die drei als ein Tupel, und `pydantic-ai-skills`
+baut auf beiden auf; die Gruppe `agent-frameworks` enthält alle vier.
+`.github/workflows/agent-frameworks.yml` führt `make test-agent-frameworks` aus
+(Code Mode und seine Checkpoints, Guardrails und Reviewer, Skills,
+verschachtelte Delegation), in zwei Varianten: mit dem Tupel, das das Lock pinnt,
+und mit dem neuesten, das der Rest des Locks zulässt. `pydantic-monty` bleibt in
+beiden auf seinem Pin, weil ein Monty-Update pausierte Code-Mode-Checkpoints
+berücksichtigen muss.
+
+Sie läuft wöchentlich und von Hand, wie `dependency-freshness.yml`, und außerdem bei
+einem Pull Request oder einem Push auf `main`, der `backend/pyproject.toml` oder
+`backend/uv.lock` ändert, ein Framework-Update von Dependabot eingeschlossen.
+Beide Prüfungen laufen auch bei Änderungen an den Checkpoints von Code Mode,
+den Eingabefiltern oder der Schleifenerkennung.
+
+Die Job-Zusammenfassung nennt das getestete Tupel neben dem neuesten Release, und ein
+Fehlschlag nennt es in seiner Annotation. Lässt sich das neueste Release nicht
+auflösen, warnt die Variante `next`, und die Zusammenfassung enthält die
+Begründung des Resolvers. Um diese Variante nachzustellen, führe in `backend/`
+`uv lock --upgrade-package` für die vier gruppierten Pakete und `uv sync --dev`
+aus, danach `make test-agent-frameworks`.
 
 Zwei Dinge daran sind nicht offensichtlich, und beide haben Zeit gekostet, bevor
 sie verstanden waren:
@@ -381,7 +410,37 @@ kostet einen Klick statt eines Aufsatzes.
   Concurrency-Gruppe, die `github.run_id` trägt — eindeutig pro Lauf, sodass kein
   `main`-Lauf einen anderen abbricht.
 
+## Pull Requests im Entwurf { #draft-pull-requests }
+
+Entwürfe führen Backend-/Frontend-Lint sowie Abhängigkeits- und Sicherheitsprüfungen
+aus. Backend- und Frontend-Tests, Produktionsbuild, E2E, Dokumentationsbuild und
+CodeQL warten auf **Ready for review**. Dieser Wechsel startet die Prüfungen ohne
+weiteren Push. Weitere Pushes auf einen bereiten PR starten die passenden Prüfungen
+wie bisher. Zurücksetzen auf Entwurf bricht den überholten Lauf ab; leichte
+Prüfungen bleiben aktiv. Führe während der Arbeit gezielte lokale Tests aus und
+markiere den PR als bereit, wenn du vollständiges CI brauchst. Ein Entwurf kann
+nicht gemergt werden. Bereite PRs behalten die erforderlichen Checks und den
+Code-Scanning-Schutz; der Statuswechsel hebt diese nicht auf.
+
 ## Release-Cuts und gemeinsame Releases { #release-cuts-and-release-trains }
+
+Der Release-Rhythmus folgt der [Maintainer-Entscheidung in Diskussion #3208](https://github.com/vstorm-co/agenticos/discussions/3208#discussioncomment-19796269). Ein separates Release je gemergtem PR ist nicht erforderlich.
+
+Behalte separate PRs und bereite bei Änderungen in Unreleased **ein manuelles
+Release pro Tag** vor. Es gibt keinen geplanten Cut und keine automatische
+Veröffentlichung. Der Teamablauf:
+
+1. Nutze während der Entwicklung Entwürfe, gezielte lokale Tests und leichte CI-Prüfungen.
+2. Markiere den PR als Ready for review, um das vollständige passende CI und CodeQL zu starten.
+3. Merge jeden geprüften PR mit grünen Checks einzeln. Warte nicht auf das Release des vorherigen PRs.
+4. Bereite einmal täglich einen Cut aller gemergten Unreleased-Änderungen vor. Funktionen und inkompatible Änderungen erfordern Minor, reine Fehlerkorrekturen Patch.
+5. Verlange vor der Veröffentlichung erfolgreiches CI und CodeQL für die Merge-SHA des Cuts, einschließlich zulässiger Wiederverwendung geprüfter Ergebnisse. Veröffentliche Release und Tag zusammen. Das Produktionsdeployment behält seine separate Freigabe.
+6. Veröffentliche dringende Hotfixes sofort außerhalb des Tagesrhythmus mit demselben Review, Prüfungen, Cut und Freigabeprozess.
+
+Gestapelte PRs werden in Abhängigkeitsreihenfolge gemergt und können ein Release
+teilen. Unabhängige Änderungen brauchen keinen gemeinsamen großen PR. Jeder
+bereite PR und jeder Source-Merge führt weiterhin das passende CI aus: Gemeinsame
+Releases reduzieren Release-Aufwand, nicht die Validierung jeder Änderung.
 
 Zuerst die Feature-PRs mergen, danach einen Cut für die Gruppe vorbereiten.
 Der größte enthaltene Versionssprung entscheidet: `make release-cut BUMP=patch`

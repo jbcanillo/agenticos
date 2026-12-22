@@ -45,6 +45,7 @@ from app.agents.capabilities.coding_agent import (
     CodingAgent,
     CodingAgentConfig,
     _changes,
+    _narration,
     _task,
     _toolset,
 )
@@ -76,13 +77,16 @@ from app.agents.capabilities.coding_agent._toolset import (
     build_coding_toolset,
 )
 from app.agents.capabilities.subagents import _journal
+from app.agents.capabilities.subagents._journal import ActingDelegate
 from app.agents.deps import AgentDeps
 from app.agents.spec import AgentSpec
 from app.agents.subagent_events import SubagentEvent
 from app.core.exceptions import BadRequestError
 from app.core.secret_kinds import ApiKeySecret, OpenAICodexSecret, SecretKind
+from app.core.tool_identity import ToolIdentity
 from app.schemas.coding_task_change import ChangeSet
 from app.services.agent_registry import _coding_agent_problems
+from app.services.tool_visibility import delegation_stamp
 from tests.workspaces import ShellFailing, document_workspace
 
 pytestmark = pytest.mark.anyio
@@ -860,6 +864,41 @@ class TestRunningATask:
         assert any(f.kind == "subagent_text_delta" and f.delta == "Looking.\n\n" for f in frames)
         assert frames[-1].kind == "subagent_complete" and frames[-1].status == "completed"
 
+    @pytest.mark.parametrize("visibility", ["redacted", "private"])
+    async def test_a_hidden_call_stamps_every_frame_of_its_panel(self, visibility: str) -> None:
+        frames: list[SubagentEvent] = []
+        shell = _Shell(events=_lines(_claude_stream(result=_CLAUDE_DONE)))
+        ctx = _ctx(shell, frames=frames)
+        ctx.deps.agent_id = uuid4()
+        ctx.deps.tool_identities["call-1"] = ToolIdentity(ui_visibility=visibility)  # ty: ignore[invalid-argument-type]
+        await _tools()["run_coding_agent"].function(ctx, task="Fix it", fresh_session=False)
+        assert "subagent_text_delta" in [frame.kind for frame in frames]
+        assert {(f.delegation_visibility, f.delegation_agent_id) for f in frames} == {
+            (visibility, str(ctx.deps.agent_id))
+        }
+
+    async def test_a_worker_inside_a_hidden_delegation_is_private_to_its_author(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        outer = uuid4()
+        monkeypatch.setattr(
+            _narration,
+            "acting_delegate",
+            lambda: ActingDelegate(
+                name="writer",
+                task_id="delegate-A",
+                agent_id=None,
+                depth=0,
+                hidden=delegation_stamp("redacted", outer),
+            ),
+        )
+        frames: list[SubagentEvent] = []
+        shell = _Shell(events=_lines(_claude_stream(result=_CLAUDE_DONE)))
+        await _call(shell, "Fix it", frames=frames)
+        assert {(f.delegation_visibility, f.delegation_agent_id) for f in frames} == {
+            ("private", str(outer))
+        }
+
     async def test_a_long_stream_is_read_in_chunks_and_a_split_line_is_joined(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1311,9 +1350,11 @@ class TestWatchingItWork:
 
     async def test_a_task_handed_on_by_a_delegate_streams_inside_its_panel(self) -> None:
         frames: list[SubagentEvent] = []
-        # Only the four fields `acting_delegate` reads; a whole `Delegation` is a
+        # Only the fields `acting_delegate` reads; a whole `Delegation` is a
         # running delegation's bookkeeping, none of which this is about.
-        enclosing = SimpleNamespace(name="tech-lead", public_id="task-9", agent_id=None, depth=0)
+        enclosing = SimpleNamespace(
+            name="tech-lead", public_id="task-9", agent_id=None, depth=0, hidden={}
+        )
         token = _journal._CURRENT.set(enclosing)  # ty: ignore[invalid-argument-type]
         try:
             await _call(_Shell(events=_lines(_claude_stream(result=_CLAUDE_DONE))), frames=frames)
@@ -1939,7 +1980,7 @@ def test_coding_instructions_distinguish_parallel_local_work_from_sandbox_snapsh
     assert "queue" in sandbox and "not separate files" in sandbox
     assert "can work at once" not in sandbox
     private = CodingAgent(runs_on="personal_sandbox").get_instructions()
-    assert "isolated copy" in private and "queue" not in private
+    assert "own files and native CLI history" in private and "bounded queue" in private
 
 
 @pytest.mark.security
@@ -1976,9 +2017,14 @@ async def test_run_selected_project_never_receives_personal_coding_credentials(p
     shell = _Shell()
     ctx = _ctx(shell)
     selector = RunProjectWorkspace(
-        ctx.workspace, AuthContext(user_id=RUNNER, organization_id=uuid4(), role="member")
+        ctx.workspace,
+        AuthContext(user_id=RUNNER, organization_id=uuid4(), role="member"),
+        audience=RunAudience(user_id=RUNNER),
+        granted_scopes=frozenset({"projects:read", "projects:write"}),
     )
     selector.project_id = uuid4()
+    selector.project_context_observed = True
+    selector.execution_target = "project"
     ctx = replace(ctx, workspace=selector.workspace)
     executor = MagicMock()
     store = _Store()
@@ -1998,3 +2044,60 @@ async def test_run_selected_project_never_receives_personal_coding_credentials(p
     executor.session.assert_not_called()
     assert store.asked_for == []
     assert shell.commands == []
+
+
+@pytest.mark.security
+async def test_coding_harness_uses_agent_files_and_commands_with_selected_project(monkeypatch):
+    from contextlib import asynccontextmanager
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from app.core.permissions import AuthContext
+    from app.services import run_project_workspace as project_module
+    from app.services.run_project_workspace import RunProjectWorkspace
+
+    class CodingShell(_Shell):
+        async def run(
+            self,
+            command: str,
+            *,
+            shell: bool = False,
+            env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+            cwd: str | None = None,
+        ) -> CommandResult:
+            assert cwd is None
+            return await super().run(command, shell=shell, env=env, timeout=timeout)
+
+    shell = CodingShell(events=_lines(_claude_stream(result=_CLAUDE_DONE)))
+    ctx = _ctx(shell)
+    actor = AuthContext(user_id=RUNNER, organization_id=uuid4(), role="member")
+    selector = RunProjectWorkspace(
+        ctx.workspace,
+        actor,
+        audience=RunAudience(user_id=RUNNER),
+        granted_scopes=frozenset({"projects:read", "projects:write"}),
+        agent_execution_available=True,
+    )
+    selector.project_id = uuid4()
+    selector.project_generation = uuid4()
+    selector.project_context_observed = True
+
+    @asynccontextmanager
+    async def database():
+        yield MagicMock()
+
+    monkeypatch.setattr(project_module, "get_db_context", database)
+    monkeypatch.setattr(
+        selector,
+        "_project",
+        AsyncMock(
+            return_value=(actor, SimpleNamespace(workspace_generation=selector.project_generation))
+        ),
+    )
+    answer = await _tools()["run_coding_agent"].function(
+        replace(ctx, workspace=selector.workspace), task="Edit the agent-local report"
+    )
+    assert "Fixed the off-by-one" in answer
+    assert len(shell.started) == 1
+    assert selector.execution_target == "agent"

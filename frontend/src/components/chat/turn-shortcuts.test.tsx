@@ -2,53 +2,69 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { TurnShortcuts } from "./turn-shortcuts";
-import { useArchitectAskStore } from "@/stores/architect-ask-store";
+import { useTurnShortcuts } from "./turn-shortcuts";
+import { useAgenticOSAskStore } from "@/stores/agenticos-ask-store";
 import type { TriggerTemplate } from "@/types/trigger-templates";
 import { Perm, type Permission } from "@/types/permissions";
 
 /**
- * Keeping a request that worked (#2301): a routine made from it, or the
- * Architect asked to make an agent of it - each offered only to somebody who
+ * Keeping a request that worked (#2301): a routine made from it, or
+ * AgenticOS asked to make an agent of it - each offered only to somebody who
  * may do it.
  */
 
 const state = vi.hoisted(() => ({
   held: [] as string[],
-  assistant: null as { status: string; can_use: boolean } | null,
   dialogs: [] as {
     agentId: string | null;
     template?: TriggerTemplate;
-    originConversationId?: string | null;
   }[],
 }));
 
 vi.mock("@/hooks/use-permissions", () => ({
   usePermissions: () => ({ can: (permission: Permission) => state.held.includes(permission) }),
 }));
-vi.mock("@/hooks/use-assistant", () => ({ useAssistant: () => ({ assistant: state.assistant }) }));
+vi.mock("@/hooks/use-ask-agenticos", async () => {
+  const { useAgenticOSAskStore } = await import("@/stores/agenticos-ask-store");
+  return {
+    useAskAgenticOS:
+      () =>
+      (text = "") =>
+        useAgenticOSAskStore.getState().ask(text),
+  };
+});
 vi.mock("@/components/triggers/trigger-form-dialog", () => ({
   TriggerFormDialog: ({
     agentId,
     initialTemplate,
-    originConversationId,
   }: {
     agentId: string | null;
     initialTemplate?: TriggerTemplate;
-    originConversationId?: string | null;
   }) => {
-    state.dialogs.push({ agentId, template: initialTemplate, originConversationId });
+    state.dialogs.push({ agentId, template: initialTemplate });
     return <div role="dialog" />;
   },
 }));
 
+/** The actions as the menu draws them, with the dialog the caller keeps mounted. */
+function TurnShortcuts(props: { request: string; agentId: string | null }) {
+  const { actions, dialog } = useTurnShortcuts(props);
+  return (
+    <>
+      {actions.map((action) => (
+        <button key={action.id} type="button" aria-label={action.label} onClick={action.onSelect} />
+      ))}
+      {dialog}
+    </>
+  );
+}
+
 const REQUEST = "Summarise yesterday's support tickets";
 
 beforeEach(() => {
-  state.held = [Perm.agentsRun, Perm.agentsEdit];
-  state.assistant = { status: "ready", can_use: true };
+  state.held = [Perm.agentsRun, Perm.agentsEdit, Perm.agentsPublish];
   state.dialogs = [];
-  useArchitectAskStore.setState({ request: null });
+  useAgenticOSAskStore.setState({ request: null });
 });
 
 describe("TurnShortcuts", () => {
@@ -67,12 +83,12 @@ describe("TurnShortcuts", () => {
     });
   });
 
-  it("asks the Architect to make an agent of the request", async () => {
+  it("asks AgenticOS to make an agent of the request", async () => {
     render(<TurnShortcuts request={REQUEST} agentId="a-1" />);
 
     await userEvent.click(screen.getByRole("button", { name: "Make an agent of this" }));
 
-    expect(useArchitectAskStore.getState().request?.text).toContain(REQUEST);
+    expect(useAgenticOSAskStore.getState().request?.text).toContain(REQUEST);
   });
 
   it("offers neither to somebody who may not run or edit agents", () => {
@@ -82,21 +98,11 @@ describe("TurnShortcuts", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
-  it("offers no agent while the Architect is not there to ask", () => {
-    state.assistant = { status: "ready", can_use: false };
-    const { rerender } = render(<TurnShortcuts request={REQUEST} agentId="a-1" />);
-    expect(screen.queryByRole("button", { name: "Make an agent of this" })).not.toBeInTheDocument();
+  it("offers no agent to somebody who could edit one but never publish it", () => {
+    state.held = [Perm.agentsRun, Perm.agentsEdit];
+    render(<TurnShortcuts request={REQUEST} agentId="a-1" />);
 
-    state.assistant = null;
-    rerender(<TurnShortcuts request={REQUEST} agentId="a-1" />);
     expect(screen.queryByRole("button", { name: "Make an agent of this" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Run this on a schedule" })).toBeVisible();
   });
-});
-
-it("keeps the source conversation when opening the routine wizard", async () => {
-  const user = userEvent.setup();
-  render(<TurnShortcuts request={REQUEST} agentId="a1" conversationId="original-chat" />);
-  await user.click(screen.getByRole("button", { name: "Run this on a schedule" }));
-  expect(state.dialogs.at(-1)?.originConversationId).toBe("original-chat");
 });

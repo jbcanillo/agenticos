@@ -1,5 +1,5 @@
 ---
-source_sha: "a0637ae8ab9e"
+source_sha: "27f47ac36a44"
 ---
 
 # MCP — las herramientas que aquí nadie tiene que escribir { #mcp-the-tools-nobody-here-has-to-write }
@@ -37,7 +37,8 @@ Atlassian funciona junto a uno de HTTP en streaming sin nada que configurar.
 | `auth_token` | Sellado en el [vault](secrets.md), nunca devuelto por ningún endpoint |
 | `allowed_tools` | Una lista de permitidos, o null para «todo lo que ofrezca el servidor». Una vinculación estrecha dentro de ella — ver más abajo |
 | `is_enabled` | Apagarla sin perder la credencial |
-| `include_instructions` | Añade las instrucciones propias del servidor en `initialize` a las del agent. Apagado por defecto - es texto del operador del servidor, leído como instrucciones del agent - y se enciende en el diálogo Edit de la conexión |
+| `include_instructions` | Envía al modelo las instrucciones propias del servidor en `initialize`. Llegan como información, en el nivel `none`, nunca como instrucciones ([autoridad de las instrucciones](security.md#instruction-authority)). Una [llamada de voz](voice.md#what-a-call-can-use) las omite. Apagado por defecto - es texto del operador del servidor - y se enciende en el diálogo Edit de la conexión |
+| `mcp_apps` | Muestra la página que trae una herramienta ([MCP Apps](#pages-a-tool-comes-with)) bajo la respuesta en el chat web, y le deja llamar a las herramientas de este servidor. Apagado por defecto - la página es código del operador del servidor - y se enciende en el diálogo Edit de la conexión |
 | `last_status` | Qué encontró el último sondeo, y cuándo |
 
 !!! warning "Una dirección que este despliegue no debe alcanzar se rechaza, y el rechazo lo dice"
@@ -232,48 +233,96 @@ proveedor; menos esquemas de herramientas por sí solos no demuestran un menor c
 
 ### Qué llamadas esperan a una persona { #which-calls-wait-for-a-person }
 
-Cada vinculación tiene una política `approval` para las herramientas de su
-servidor. La predeterminada, `none`, deja pasar todas las llamadas, igual que las
-herramientas de una capability se ejecutan hasta que alguien las pone tras una
-puerta. `writes` retiene toda herramienta que el servidor no marque como de solo
-lectura (el `readOnlyHint` de MCP) hasta que una persona apruebe la llamada: la
-tarjeta muestra los argumentos exactos y se ejecutan los aprobados. `all` retiene
-todas las llamadas. La marca de solo lectura la declara el propio servidor, así que
-`writes` es tan estricta como honesto sea el servidor: elige `all` para un servidor
-que no controlas.
+Para un servidor externo, `approval: none` deja pasar llamadas, `writes` pregunta
+por herramientas sin `readOnlyHint: true` y `all` también por lecturas. El propio
+servidor proporciona esa marca; usa `all` si no confías en su clasificación. Un
+cliente MCP externo, como Claude Code, aplica sus propios ajustes de confirmación.
+El servidor propio de AgenticOS marca con `destructiveHint: true` cada llamada que en
+AgenticOS siempre pregunta a una persona, cada escritura de tareas o registros de
+tabla que puede iniciar trabajo de un agente, y cada delete, discard, end o publish, y sus
+instrucciones piden al cliente confirmarlas antes con su persona.
 
-La plantilla del Architect usa `writes` para el servidor de la plataforma. Los
-vínculos con este servidor imponen al menos `writes`, incluso con `none`, porque
-las herramientas actúan con los permisos de quien llama. Las lecturas, incluidas
-`get_project` y `read_conversation`, se ejecutan automáticamente con `writes`.
-Crear, actualizar, eliminar y otras operaciones que cambian el estado requieren
-aprobación. Usa `all` para exigir aprobación también en las lecturas. Ese mínimo
-es solo el valor por defecto del vínculo: una herramienta concreta puede seguir
-ejecutándose sin preguntar, como en cualquier otro servidor.
+Una vinculación que no indica `approval` pregunta antes de las escrituras. El
+Builder escribe `writes` para un servidor que vincula, y un spec de la versión 16
+que omite la clave lo lee como `writes`. Un spec guardado en la versión 15 o anterior
+conserva `none` para una vinculación que no indicaba nada, así que un agent
+almacenado se ejecuta como antes. En el Builder, la tarjeta de un servidor muestra
+**Changes run unasked** mientras su vinculación es `none` y una herramienta permitida
+cambia algo sin preguntar. Revisa esas vinculaciones y elige **Ask first** donde un
+cambio deba esperar a una persona, o muévelas todas con
+[`agenticos cmd mcp-approvals`](commands.md#moving-mcp-bindings-to-ask-before-writes).
 
-En el Builder, los ajustes de un servidor lo dicen por
-grupos: sus **lecturas** y las herramientas que **cambian cosas** se ejecutan sin
-preguntar o preguntan primero.
+Las versiones que publica quedan registradas como publicadas por el primer Owner de
+la organización, con una nota que indica que las creó el comando del operador.
 
-Cada herramienta también puede ejecutarse sin preguntar o preguntar primero por sí
-sola, digan lo que digan su grupo y su marca de solo lectura: pulsa el escudo que
-tiene al lado. Un servidor que no marca ninguna herramienta como de solo lectura
-las muestra todas en un solo grupo, que `writes` retiene por completo; si dejas
-que sus lecturas se ejecuten sin preguntar, se ejecutan mientras sus escrituras
-preguntan. El mismo control deja que una sola escritura se ejecute sin
-preguntar, sin que `none` libere todas las demás.
+La vinculación de la plataforma impone al menos `writes`. Sus valores de confianza
+permiten lecturas autorizadas, preparación de borradores, cambios normales de tareas
+y registros y creación de bases de conocimiento vacías, proyectos, conversaciones,
+Skills, archivos Context y casos de datasets sin confirmación. Las escrituras
+siguen declarando `readOnlyHint: false`: cambia la aprobación, no los permisos ni
+los efectos. `prepare_solution` prepara un plan; `install_solution` sigue requiriendo
+confirmación.
 
-El spec guarda estos ajustes en el `tool_approval` de la vinculación, por el
-nombre de la herramienta en el servidor. Un grupo cuyas herramientas difieren
-muestra **Per tool**, y elegir para el grupo vuelve a ajustar todas sus
-herramientas. Una herramienta que el servidor añada más tarde sigue a su grupo.
+Los cambios de tareas siguen preguntando si pueden iniciar o reprogramar trabajo
+del agent: una tarea activa con agent asignado y siguiente paso Agent. Las tareas
+humanas, completadas, canceladas, bloqueadas o en espera no adquieren ese requisito.
+Las actualizaciones genéricas de registros del tablero aplican la misma comprobación;
+la mutación sigue exigiendo la revisión leída. Un upsert pregunta salvo que sus
+valores seleccionen expresamente Person o un estado final/de espera, porque puede
+recrear un registro eliminado simultáneamente. Una escritura normal de tabla no
+vuelve a preguntar solo porque la observe una automatización ya aprobada.
 
-Las ejecuciones en canales siguen los ajustes de aprobación del vínculo y de cada
-herramienta para todo remitente admitido, tenga o no su identidad de chat vinculada.
-El canal no añade otra aprobación. Las cuentas personales siguen requiriendo la
-identidad vinculada del remitente y su conexión autorizada; las conexiones de
-plataforma mantienen al menos `writes`. Una vigilancia no lee una herramienta
-que requiera aprobación, porque no hay nadie para responder.
+Cada cambio de esquema, eliminación, publicación, restauración de un agente, una App o
+un workflow archivados, cambio de versión activa,
+promoción, enlace público de App, resolución de Inbox, ejecución u operación de
+pago exige una respuesta nueva. Incluye pruebas, evaluaciones y pasos de mejora,
+ingestión/sync, pruebas de conexión, definiciones de automatización y ejecuciones
+inmediatas de rutinas, entornos de agents, cambios de perfil/modelos/embeddings,
+invitaciones y ajustes administrativos/de proactividad. En el chat web, **Aprobar todo** autoriza cada llamada que puedes aprobar, incluida la importación de archivos del proyecto. Las decisiones recordadas y los permisos de rutinas no lo permiten.
+El idioma propio y las preferencias de interfaz siguen sin necesitar aprobación.
+
+En el Builder, usa el escudo de una herramienta o el control del grupo para exigir
+confirmación a una operación libre por defecto. `tool_approval`, con el nombre
+original del servidor, guarda la elección: `required` pregunta y `never` omite la
+puerta ordinaria de la vinculación. `all` pregunta por toda operación con ajuste
+predeterminado, incluidas lecturas; los requisitos obligatorios y condicionales de
+ejecución prevalecen sobre `never`. Un grupo mixto muestra **Per tool**. Las nuevas
+herramientas siguen la política de la vinculación; las escrituras de plataforma
+sin clasificación preguntan de forma conservadora.
+
+Las reglas también se aplican a canales y acciones de rutinas. No otorgan identidad
+vinculada, conexión, acceso a recursos ni ámbitos OAuth adicionales. Solo el catálogo
+interno de confianza de la plataforma proporciona excepciones; un servidor remoto
+no puede obtenerlas anunciando los mismos metadatos.
+
+### Quién ve las llamadas de una herramienta { #who-sees-a-tools-calls }
+
+Una herramienta de un servidor puede devolver lo que el agent necesita y las
+personas que lo usan no deberían leer. Su vinculación oculta esas llamadas como
+lo hace [**Visible en el chat**](governance.md#hidden-tool-calls) en una
+herramienta de una capability. En el Builder, el ojo junto al escudo de la
+herramienta elige **Todo**, **Nombre y argumentos, sin resultado** o **Nada**. La
+spec guarda la elección en `tool_ui_visibility` de la vinculación, con el nombre
+que el servidor da a la herramienta, y solo almacena las herramientas ocultas:
+
+```yaml
+mcp_servers:
+  - account: organization
+    connection_id: 7b1e…
+    tool_ui_visibility:
+      get_balance: redacted
+      lookup_customer: private
+```
+
+Una herramienta que el mapa no nombra es pública. Quien puede ver la
+configuración del agent sigue viendo cada llamada. El ajuste es de la
+vinculación, no del servidor: lo que un servidor escriba en su propia definición
+de la herramienta se sustituye, así que un servidor no puede ocultar sus propias
+llamadas ni mostrar las que un autor ocultó. Solo la lleva
+una vinculación de la organización. Una vinculación personal y el servidor
+propio de la plataforma no, porque sus llamadas actúan con la cuenta de la
+persona que pregunta, que debería ver lo que se hizo en su nombre. Una
+propuesta de mejora nunca lo cambia.
 
 ### A través de qué cuenta habla una vinculación { #whose-account-a-binding-speaks-through }
 
@@ -366,7 +415,9 @@ persona con lo que conecta; la vinculación no lo limita.
 Las cuentas de la organización se vinculan una junto a otra del mismo modo: cada
 una de sus conexiones a un servidor es su propia vinculación, con su propio
 nombre y sus propias herramientas. En el Builder, los ajustes de un servidor
-listan sus cuentas vinculadas con **Add another account**. Cuando un run alcanza
+listan sus cuentas vinculadas con **Add another account**. En **Herramientas**,
+elige la cuenta cuyas herramientas y aprobaciones quieres editar. Las demás
+cuentas no cambian. Cuando un run alcanza
 un servicio a través de más de una cuenta, una línea de sus instrucciones nombra
 cada cuenta junto a su prefijo y le pide al modelo que pregunte cuando no esté
 claro a cuál se refiere la persona.
@@ -403,6 +454,29 @@ Tres modos, que es lo único que varía de verdad entre servidores.
 
     `PATCH` con `auth_token: ""` lo borra.
 
+    Si administras MCP para la organización, elige **Personal servers** en la
+    lista de servidores. Introduce el nombre, el prefijo de herramientas y la
+    dirección HTTPS. Añade cada variable con su cabecera y etiqueta, y elige
+    **Publish**. Los miembros se conectan desde la galería. Introduce aquí solo
+    definiciones de campos. Editar o retirar una definición revoca los permisos
+    anteriores, aunque vuelvas a publicar la misma definición.
+
+    Para servidores que requieren varias cabeceras, el administrador de la
+    instalación puede añadir `personal_fields` a una entrada de token en
+    `backend/app/core/catalog/mcp_servers.json`. Indica una URL HTTPS fija para
+    Streamable HTTP. Cada elemento define una variable y una cabecera, por
+    ejemplo `{"name":"KEY","label":"API key","header":"X-Service-Key"}`. También
+    admite `description`, `type` (`text` o `password`), `required` y `sensitive`.
+    Por defecto son campos de contraseña obligatorios y enmascarados. Define
+    hasta doce campos únicos, al menos uno obligatorio. Las cabeceras empiezan
+    por `X-Service-`, `X-Account-`, `X-API-`, `X-User-`, `X-Client-` o `X-Tenant-`.
+
+    Cada miembro introduce sus propios valores. La consola envía `auth_fields`
+    y `field_revision` del catálogo. La bóveda cifra todos los campos, incluidos
+    los de texto. Al sustituirlos, vuelve a rellenar los obligatorios.
+    Un cambio de URL o de asignación invalida el permiso anterior. Una
+    redirección no puede enviar las cabeceras a otra ruta u otro servidor.
+
 === "OAuth 2.1"
 
     La mayoría de los servidores de negocio — Notion, Linear, Atlassian, Asana —
@@ -411,12 +485,14 @@ Tres modos, que es lo único que varía de verdad entre servidores.
 
     1. **Descubrir** — sondear el servidor, resolver su servidor de autorización,
        obtener los metadatos RFC 8414.
-    2. **Registrar** — registro dinámico de cliente, RFC 7591. Un servidor que no
-       publica endpoint de registro — el de HubSpot es uno — rechaza aquí, y la
+    2. **Registrar** — registro dinámico de cliente, RFC 7591. AgenticOS registra
+       un cliente público con PKCE si el servidor de autorización anuncia `none`
+       y no admite `client_secret_post`. Un servidor sin endpoint de registro,
+       como el de HubSpot, rechaza aquí, y la
        única salida es un cliente que registraste a mano en el proveedor: el
-       diálogo de conexión acepta su client ID y su secret bajo *Tu propio
-       cliente*, y muestra la redirect URL que el proveedor tiene que guardar
-       exactamente así.
+       diálogo de conexión acepta su client ID y, si hace falta, su secret bajo
+       *Tu propio cliente*. Registra con el proveedor la URL de redirección tal
+       como se muestra.
     3. **Consentir** — una URL de autorización PKCE con `state` y un indicador de
        recurso RFC 8707; el navegador va allí.
     4. **Intercambiar** — el callback cambia el código por tokens, y luego redirige
@@ -564,6 +640,10 @@ En una fila de organización esto es además una frontera entre administradores:
 poseedor de `mcp:manage` que reapunta una conexión que autorizó otro no debe hacer
 que la plataforma entregue ese token al host nuevo.
 
+Un token de integración estático también se queda con su host. Mover una conexión
+a otro host requiere volver a introducir su token en el mismo guardado, o uno
+vacío para borrarlo; una ruta nueva en el mismo host lo conserva.
+
 **Una conexión deshabilitada no reparte tokens en ninguna parte.** El camino de
 herramientas del agent la salta, y los portales de triggers también — quien
 conservara el `connection_id` de un trigger no puede seguir enumerando
@@ -634,11 +714,208 @@ ese turno y nunca se llega a producción en su lugar.
 
 En un eval, cada llamada a una conexión de producción se retiene y se registra con
 sus argumentos en lugar de ejecutarse. La única excepción es una herramienta que
-el servidor marca con `readOnlyHint`, en una conexión que confía en esa marca. La
-marca es una afirmación del propio servidor, así que la confianza está
-desactivada en todas las conexiones. Se activa en el diálogo **Tools** de la
-conexión. El diálogo indica cuántas herramientas declaran la marca, y el cambio
-queda en la auditoría con ese número.
+el servidor marca a la vez con `readOnlyHint: true` y `openWorldHint: false` —
+solo lee, y no llega a nada más allá de ese servidor — en una conexión que confía
+en esas marcas. Una herramienta que solo lee pero omite `openWorldHint`, o lo
+pone en true, se retiene con el motivo `external`: una herramienta de mundo
+abierto, como una búsqueda web, pasa sus argumentos a lo que sea que alcance, y
+un eval ejecuta texto que nadie ha revisado todavía.
+
+Ambas marcas son una afirmación del propio servidor, y **confiar en ellas es
+decisión del operador**: la confianza está desactivada en todas las conexiones,
+y nada de este lado comprueba lo que un servidor dice de sí mismo. Actívala solo
+para un servidor que sepas que llega a su propio sistema y a nada más. Se activa
+en el diálogo **Tools** de la conexión. El diálogo indica cuántas herramientas
+afirman ser de solo lectura, y el cambio queda en la auditoría con ese número.
+
+### Páginas que trae una herramienta { #pages-a-tool-comes-with }
+
+Algunos servidores responden a una llamada con una página además de datos:
+[MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), la extensión
+oficial `io.modelcontextprotocol/ui`. Una herramienta nombra una página `ui://` en
+su `_meta.ui.resourceUri`, y un host que muestra páginas la dibuja con el resultado:
+un gráfico, un dashboard, un diagrama con el que alguien puede trabajar.
+
+En una conexión con `mcp_apps` encendido:
+
+- La conexión le dice al servidor que muestra páginas, y una llamada a esa
+  herramienta se guarda con lo que la página necesita: su dirección, la entrada de
+  la llamada y el resultado completo del servidor (sin imágenes ni blobs). Un
+  resultado de más de 1 MiB se muestra solo como texto.
+
+- El **chat web** dibuja la página bajo la respuesta cuando el turno se ha
+  guardado, y otra vez al reabrir la conversación. Los channels, la API, el embed
+  y la voz muestran el resultado en texto, como antes.
+
+- La página se lee del servidor cada vez que se muestra, a través de una dirección
+  firmada que dura cinco minutos, con la credencial de la conexión. Aquí no se
+  guarda nada de la página.
+
+- Una página es el resultado de su llamada. Cuando el autor del agent oculta la
+  llamada, como `redacted` o `private`, solo quien puede ver la configuración
+  del agent recibe la página, sus llamadas de herramientas y sus recursos; a
+  los demás se les dice que ya no está. Vea
+  [Quién ve las llamadas de una herramienta](#who-sees-a-tools-calls).
+
+- Una página corresponde al mensaje y a la llamada de herramienta exactos que
+  se guardaron: si un provider reutiliza un ID de llamada en otro turno, no
+  sustituye una página anterior. Cada carga de la dirección firmada vuelve a
+  comprobar el acceso actual de quien lee. Cambiar la dirección de la conexión
+  o autorizar otra cuenta invalida sus páginas anteriores. El canal de
+  comunicación pertenece a ese documento: navegar el marco a otra página no
+  transmite al siguiente documento el acceso a llamadas ni una respuesta en curso.
+
+Con `mcp_apps` apagado no cambia nada: el registro de página que Pydantic AI añade a
+un resultado así se descarta en el toolset, de modo que ninguna superficie lo ve.
+
+!!! warning "Una página es código del operador del servidor, ejecutado en el navegador de quien lee"
+
+    La página tiene un origen opaco y no puede leer las cookies, el
+    almacenamiento ni el DOM de la consola, ni abrir diálogos nativos (`alert`,
+    `confirm`, `prompt`). Los recursos externos y las peticiones de red están
+    bloqueados por defecto. El diálogo Edit de la conexión permite aprobar hasta
+    32 orígenes HTTPS exactos en `mcp_app_domains`. Solo se conceden los
+    orígenes que el recurso solicita en `_meta.ui.csp` **y** que la conexión
+    aprueba: `resourceDomains` para scripts, estilos, fuentes, imágenes y medios,
+    y `connectDomains` para peticiones fetch. Se rechazan comodines, direcciones
+    IP privadas, orígenes del despliegue, marcos anidados y URL base propias.
+    Un origen aprobado puede recibir los datos que la página le envíe; revísalo
+    antes de conceder acceso. Abrir un enlace requiere la decisión de la persona.
+
+    Un diagrama draw.io autocontenido puede mostrarse sin orígenes externos.
+    Si su página necesita fuentes opcionales o recursos externos, aprueba solo
+    los orígenes exactos que declare su recurso actual, como
+    `https://viewer.diagrams.net`. Los metadatos del contenido prevalecen sobre
+    los de la lista de recursos; una declaración explícitamente vacía no concede
+    nada. Quitar un origen se aplica cuando la página vuelve a cargarse.
+
+La consola reenvía las peticiones MCP de la página a su servidor:
+`tools/call` y `resources/read` (solo recursos `ui://`). Una llamada reenviada
+queda limitada a lo que podía hacer el run que hizo la llamada original, y a lo
+que el binding del agente le permite ahora:
+
+- Va a la conexión de la propia llamada, y la conexión propia de una persona solo
+  para esa persona. Quien lee tiene que poder participar en la conversación; leer
+  una transcripción compartida no deja actuar a una página.
+
+- La herramienta debe ofrecerse a las páginas (`_meta.ui.visibility`). Las
+  herramientas visibles para el modelo se comprueban por su propio nombre contra
+  las listas del binding guardado y actual y la lista actual de la conexión.
+
+- Una herramienta auxiliar app-only con la misma `resourceUri` que la página
+  exige la herramienta original de la página en cada lista. Se rechaza una URI
+  explícita diferente o inválida. Una herramienta app-only compartida por el
+  servidor sin `resourceUri` exige **tanto la herramienta original de la página
+  como su propio nombre** en cada lista restrictiva; `null` significa sin
+  restricciones. Permitir mostrar una página no autoriza una herramienta auxiliar
+  no incluida. Las llamadas permanecen en la conexión del servidor de esta página.
+
+- También queda limitada al binding del agente tal como es ahora, de su versión
+  publicada: quitar una herramienta de la lista del binding o pedir aprobaciones
+  ahí se aplica enseguida a las páginas que ya están en conversaciones. Un agente
+  archivado, o sin ese binding, deja a sus páginas sin nada que llamar. Un binding
+  aflojado desde entonces no afloja el del run.
+
+- Una llamada que requiere aprobación **espera en la cola de aprobaciones existente**.
+  Con `writes`, esto incluye herramientas sin `readOnlyHint` explícito. Revisa la
+  herramienta exacta, sus argumentos y la conexión o cuenta MCP antes de decidir.
+  Solo un miembro con `approvals:decide` actual puede aprobarla; otro miembro
+  puede dejar la página esperando mientras una persona autorizada decide en la
+  cola.
+
+- La decisión está vinculada a la llamada de origen guardada, al miembro que la
+  solicita, a la herramienta y a los argumentos exactos. Autoriza un único envío,
+  no un consentimiento permanente. Antes de ejecutarlo se vuelven a comprobar el
+  acceso a la conversación, la identidad de la conexión, las listas de herramientas
+  y la autoridad para aprobar. El run original del agente solo indica procedencia:
+  aprobar una acción de página no lo reanuda ni inicia una llamada al modelo.
+
+- Una acción pendiente caduca tras `APPROVAL_EXPIRY_HOURS`, como otras
+  aprobaciones de herramientas. Las decisiones rechazadas, caducadas, no
+  coincidentes o ya consumidas no permiten ejecutar la llamada. Cerrar la página
+  no aprueba nada; ábrela de nuevo para solicitar otra acción cuando haga falta.
+
+- El envío se registra de forma duradera antes de contactar con el servidor y
+  su resultado se registra por separado como completado, error del servidor o
+  desconocido. Un timeout o una respuesta perdida pueden dejar el efecto remoto
+  desconocido: comprueba el sistema remoto antes de solicitar otra acción. La
+  consola nunca repite automáticamente ese envío.
+
+- El [registro de auditoría](governance.md#audit) conserva solicitudes de
+  aprobación, decisiones, consumo e intentos y resultados de llamadas, sin
+  argumentos ni resultados de herramientas en esas entradas. La propia
+  aprobación conserva los argumentos exactos para quien la revisa. Las páginas
+  de una persona comparten 300 solicitudes por minuto, incluidas las consultas
+  de aprobaciones. Cada marco admite como máximo cuatro solicitudes simultáneas
+  y consulta las aprobaciones pendientes cada cinco segundos. Cada carga reserva
+  previamente 8 MiB: 64 MiB por llamada guardada y persona por minuto y 128 MiB
+  por persona por minuto. Las nuevas direcciones firmadas comparten estos límites.
+  Solo puede ejecutarse una carga por persona y llamada, y 16 por proceso API;
+  los límites locales siguen vigentes si Redis falla. El HTML decodificado tiene
+  un máximo de 8 MiB, al igual que las respuestas JSON y cada evento SSE.
+  El cliente solicita respuestas sin compresión y rechaza la compresión
+  inesperada antes de decodificar.
+
+Lo que el host no ofrece a una página lo responde como no encontrado: enviar un
+mensaje como la persona, cambiar lo que se le dice al modelo y modos de
+visualización distintos de inline. Los servidores alcanzados por SSE no tienen
+páginas.
+
+!!! warning "Aplica ambas migraciones MCP Apps antes de activar las páginas"
+
+    Detén los procesos API y workers antiguos antes de aplicar
+    `0391_mcp_apps.py` y después `0392_mcp_app_approvals.py`, tras
+    `0390_event_delivery_history_idx.py`. La primera añade el interruptor y la
+    lista de orígenes por conexión, además de los registros guardados de páginas.
+    Las conexiones existentes permanecen desactivadas, sin orígenes aprobados.
+    La segunda vincula las aprobaciones a la llamada de origen y a quien la
+    solicita, y registra el envío de un solo uso.
+
+    Haz un backup de la base de datos antes de actualizar. El downgrade se
+    rechaza mientras exista historial de aprobaciones de acciones de página:
+    el código anterior lo leería como aprobaciones ordinarias de runs. Para
+    volver atrás, restaura un backup anterior a MCP Apps; no se admite un
+    rollback solo de código a través de este cambio. Los nombres de herramientas
+    de más de 64 caracteres también bloquean el downgrade de la migración de
+    aprobaciones en lugar de truncarse.
+
+#### Ejemplos con Excalidraw y Figma { #design-mcp-apps }
+
+**Excalidraw:** elige la entrada existente del catálogo y conecta sin credenciales.
+Activa **Show the server's own pages in the chat**. El endpoint público es
+`https://mcp.excalidraw.com/mcp`. Autoriza `https://esm.sh` en **Allowed page origins**
+solo si el recurso sigue declarándolo: la página actual carga allí sus dependencias.
+No se autoriza ningún origen automáticamente.
+
+Vincula la conexión a tu agente, publícalo y pide un pequeño diagrama de
+arquitectura en el chat web. La vista previa inline ofrece controles de
+visualización y se reabre desde la conversación guardada. Las herramientas de
+checkpoints y exportación siguen sujetas a la lista de herramientas y aprobaciones;
+sin `readOnlyHint`, `writes` exige aprobación.
+
+Se admite la **vista previa inline**, no el editor de pantalla completa. El host
+no ofrece pantalla completa ni `ui/update-model-context`, que el editor usa para
+enviar cambios al modelo. La aplicación externa se abre mediante su herramienta
+de exportación y la confirmación de enlaces de la consola. Consulta la [documentación oficial del servidor Excalidraw](https://github.com/excalidraw/excalidraw-mcp).
+
+Si restringes `allowed_tools` en la conexión o el binding del agente, incluye
+`create_view` y cada herramienta compartida que quieras usar: `export_to_excalidraw`,
+`save_checkpoint` o `read_checkpoint`. Incluye `read_me` cuando el modelo necesite
+las instrucciones de dibujo del servidor. Las herramientas app-only permanecen
+ocultas al modelo; el permiso de la herramienta de página no las añade a una
+lista restrictiva.
+
+**Figma:** la entrada existente del catálogo usa `https://mcp.figma.com/mcp` con OAuth.
+Sigue la [configuración del servidor remoto de Figma](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/):
+Figma exige un cliente MCP aprobado y una cuenta Figma. La entrada del catálogo
+no registra ni aprueba AgenticOS ante Figma. Para credenciales de cliente emitidas
+por el proveedor, usa los campos de cliente OAuth del diálogo de conexión y
+registra la URL de retorno exacta que muestra ese diálogo.
+
+Figma se documenta sin afirmar compatibilidad autenticada: una solicitud anónima
+responde `401`, lo que no verifica herramientas ni páginas Apps. Activa páginas
+solo para herramientas que anuncien MCP Apps; el contexto de diseño o un enlace
+normal no es una página interactiva.
 
 ### Conectar uno desde el Builder { #connecting-one-from-the-builder }
 
@@ -711,9 +988,13 @@ restringe sus herramientas.
 
 ### Estado, uso y llamadas { #health-users-and-calls }
 
-La tarjeta de un servidor en la página MCP servers dice cuándo una de sus cuentas
-no respondió en la última comprobación, y la lista de sus cuentas dice cuál y qué
-dijo; quien gestiona los servidores MCP puede volver a comprobarlo ahí.
+La tarjeta de un servidor en la página MCP servers muestra su estado como un
+anillo alrededor de su logo: verde cuando sus cuentas responden, ámbar cuando una
+no respondió en la última comprobación o necesita autorización, discontinuo
+cuando todas están desactivadas, y ninguno para un servidor que nadie conectó. Un
+lector de pantalla lee el estado en palabras. **Manage** en la tarjeta abre la
+lista de sus cuentas, que dice cuál y qué dijo; quien gestiona los servidores MCP
+puede volver a comprobarlo ahí.
 Una cuenta OAuth cuyo inicio de sesión no se pudo renovar se muestra como
 pendiente de autorización y no como inalcanzable, con **Autorizar** para volver
 a iniciar sesión.
@@ -869,6 +1150,26 @@ Un servidor que no está en ninguna de las dos listas sigue siendo alcanzable:
     tipo, no miles de servidores que alguien revisó. Las dos formas son útiles, y no
     son la misma afirmación.
 
+### Aplicar restricciones de acceso a servidores { #enforce-server-access }
+
+Las preferencias de la galería controlan la visibilidad. Para limitar el uso, configure `MCP_SERVER_POLICY_FILE` en cada proceso de API y de trabajo. Monte el mismo directorio en modo de solo lectura y reemplace el archivo JSON de forma atómica. La siguiente comprobación leerá las reglas nuevas incluso en chats abiertos. Si falta el archivo, no es válido o supera 1 MiB, se bloquea el acceso. Sin esta opción se conserva el comportamiento actual.
+
+```json
+{
+  "deployment": {"mode": "allow-list", "keys": ["notion", "linear"]},
+  "personal": {"mode": "allow-list", "keys": []},
+  "organizations": {
+    "5faca47a-18d2-4856-a476-07359600fa43": {"mode": "allow-list", "keys": ["notion"]}
+  }
+}
+```
+
+Cada conexión debe cumplir `deployment`. La regla del UUID de la organización puede restringirla más. Los espacios personales sin regla propia y las solicitudes sin organización usan `personal` cuando existe. Aquí la organización indicada solo puede usar Notion. Otras organizaciones compartidas también pueden usar Linear. Los espacios personales no pueden usar ninguno.
+
+Cada regla admite `mode` con `all` (predeterminado) o `allow-list` con claves del catálogo en `keys`. Las direcciones propias requieren una coincidencia exacta en `custom_urls` o `allow_custom: true`. Esta opción con `all` permite todos los servidores. Con restricciones, la URL debe coincidir con la del catálogo. Para entradas variables o privadas, asigne a cada clave su URL exacta en `endpoints` en el nivel superior. Omita las credenciales.
+
+La comprobación cubre creación, inicio de sesión, pruebas, publicación de agentes, llamadas de flujos, MCP Apps y herramientas de agentes en chat y API. Las conexiones bloqueadas conservan sus credenciales y se pueden eliminar. Los permisos y controles de red siguen vigentes. El servidor interno de la plataforma y las cuentas nativas conectadas funcionan por separado.
+
 ### Cómo se mantiene el catálogo { #how-the-catalog-is-kept }
 
 La promesa se degrada. El servidor de referencia oficial de Postgres se archivó
@@ -923,6 +1224,7 @@ el proveedor emite un endpoint por cuenta.
 | Vercel | oauth | `https://mcp.vercel.com/` |
 | Netlify | oauth | `https://mcp.netlify.com/mcp` |
 | Railway | token | `https://mcp.railway.app/mcp` |
+| Floo | token | `https://api.getfloo.com/mcp` |
 | Replit | oauth | `https://mcp.replit.com/server/mcp` |
 | Hugging Face | token | `https://huggingface.co/mcp` |
 | Buildkite | oauth | `https://mcp.buildkite.com/mcp` |
@@ -981,6 +1283,7 @@ el proveedor emite un endpoint por cuenta.
 | GitBook | token | `https://mcp.gitbook.com/mcp` |
 | Sanity | token | `https://mcp.sanity.io/mcp` |
 | DeepWiki | none | `https://mcp.deepwiki.com/mcp` |
+| Health Vietnam | none | `https://healthvietnam.com/mcp` |
 | Supermemory | token | `https://mcp.supermemory.ai/mcp` |
 | Contentful | token | `https://mcp.contentful.com/mcp` |
 | Storyblok | token | `https://mcp.storyblok.com/mcp` |
@@ -1004,6 +1307,7 @@ el proveedor emite un endpoint por cuenta.
 | Servidor | Auth | URL |
 | --- | --- | --- |
 | Sentry | oauth | `https://mcp.sentry.dev/mcp` |
+| [LogBrew](https://docs.logbrew.co/guides/mcp) | oauth | `https://logbrew.co/mcp` |
 | Grafana | token | `https://mcp.grafana.com/mcp` |
 | PagerDuty | oauth | `https://mcp.pagerduty.com/mcp` |
 | Datadog | token | `https://mcp.datadoghq.com/api/unstable/mcp-server/mcp` |
@@ -1115,6 +1419,16 @@ rechaza en su próxima publicación: enlaza en su lugar **Microsoft 365
 (self-hosted)** o **Microsoft Work IQ**.
 
 ### Gmail y Google Workspace { #gmail-and-google-workspace }
+
+### Elegir MCP o capabilities de Google incorporadas { #choose-mcp-or-built-in-google-capabilities }
+
+Para operaciones de Gmail, Calendar, Drive, Docs, Sheets y Slides ya cubiertas por AgenticOS, empiece por las [capabilities incorporadas](integrations.md). Usan las API normales de Google y no requieren el Developer Preview del MCP alojado ni un cliente OAuth para agentes de IA. Un administrador configura Google una vez en **Vault → Integraciones**; después cada persona conecta cuentas desde **Controles del chat → Preferencias → Tus cuentas** o **Integraciones** (`/mcp-servers`), donde los servicios integrados aparecen primero. Un agente también puede usar cuentas de la organización seleccionadas explícitamente. Se admiten varias cuentas.
+
+Los servidores Workspace MCP alojados por Google añaden requisitos: pertenecer al Developer Preview, habilitar API del producto y MCP, marcar el cliente OAuth para agentes de IA y configurar el callback. La admisión al preview y las aprobaciones administrativas pueden retrasar la configuración; no prometa acceso inmediato ni un plazo fijo. Los servidores Workspace MCP autoalojados o de terceros tienen sus propios requisitos y no son el mismo servicio preview. Consulte [la configuración MCP de Google](https://developers.google.com/workspace/guides/configure-mcp-servers).
+
+La verificación OAuth es distinta de la admisión a MCP. Las aplicaciones externas con permisos sensibles o restringidos pueden necesitar revisión de Google; existen excepciones para usos internos, personales y de prueba elegibles. Los permisos restringidos también pueden exigir una evaluación de seguridad. Esto puede aplicarse a las capabilities nativas: no evitan la verificación. Consulte [permisos sensibles](https://developers.google.com/identity/protocols/oauth2/production-readiness/sensitive-scope-verification) y [restringidos](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification). Compruebe el estado real de la aplicación en lugar de afirmar que toda conexión debe esperar revisión.
+
+Al ayudar con Google, determine la operación y de quién son las cuentas. Prefiera una capability nativa si cubre la operación; proponga MCP para herramientas adicionales, un servidor ya configurado o una preferencia del usuario. Compruebe los vínculos del agente y el acceso a cuentas antes de prometer acciones. Si falta acceso, dirija al administrador a configurar el proveedor o al usuario a conectar su cuenta. Una capability incluida en AgenticOS no está necesariamente activada y conectada para ese agente.
 
 ### Servidores remotos oficiales de Google { #official-google-remote-servers }
 
@@ -1235,7 +1549,7 @@ con un borrador aprobado](howto/answer-mail-with-approved-draft.md) muestra cóm
 responde al correo desde un workflow.
 
 Outlook también está disponible mediante servicios MCP de terceros. El registro
-incluido contiene entradas de MintMCP para correo y calendario:
+incluido contiene entradas de Mintive (formerly MintMCP) para correo y calendario:
 
 | Entrada del registro | URL del servidor |
 | --- | --- |
@@ -1243,7 +1557,7 @@ incluido contiene entradas de MintMCP para correo y calendario:
 | `com.mintmcp/outlook-calendar` | `https://outlook-calendar.mintmcp.com/mcp` |
 
 Busca la entrada en el catálogo MCP o añade su URL como servidor personalizado.
-Sigue las [instrucciones del proveedor](https://www.mintmcp.com/servers), configura
+Sigue las [instrucciones del proveedor](https://mintive.com/servers), configura
 la cuenta y la autorización, prueba la conexión y selecciona las herramientas
 del agente. La disponibilidad, los permisos y los posibles cargos dependen del
 proveedor. Una entrada del registro no equivale a una prueba completa de la
@@ -1292,13 +1606,14 @@ permiso que faltaba.
 
 Aprobar rutinas y watches personales requiere el scope explícito `personal:consent`, seleccionado en **Custom** al emitir una clave o autorizar un cliente MCP. Se excluye de todos los preajustes, incluido **Full access**. La confirmación permite a la credencial aprobar rutinas y watches persistentes que usan tus conexiones y datos personales; los scopes habituales `agents:run` y `runs:view` no lo permiten. Las claves y autorizaciones MCP existentes no obtienen consentimiento personal automáticamente.
 
-Las comprobaciones de conexión actualizan las herramientas descubiertas y el estado. Por eso `test_my_connection` espera aprobación tanto con `writes` como con `all`.
+Las comprobaciones de conexión actualizan las herramientas descubiertas y el estado. Por eso `test_my_connection` exige una confirmación nueva en cada llamada.
 
 | Herramienta | Necesita |
 | --- | --- |
 | `whoami` | — |
 | `list_agents`, `get_agent`, `list_capabilities`, `get_capability`, `list_models`, `search_mcp_servers` | `agents:view` |
-| `create_agent_draft`, `update_agent_draft`, `test_agent_draft` | `agents:edit` |
+| `create_agent_draft` | `agents:create` |
+| `update_agent_draft`, `test_agent_draft` | `agents:edit` |
 | `list_sandbox_connections`, `list_sandbox_runtimes`, `get_sandbox_policy` | `connections:view` |
 | `list_org_connections` | `mcp:manage` |
 | `list_mcp_connection_tools`, `get_mcp_connection_tool` | `mcp:manage` (organización); conexiones personales propias (clave: `agents:run`) |
@@ -1306,16 +1621,20 @@ Las comprobaciones de conexión actualizan las herramientas descubiertas y el es
 | `discard_agent_draft` | `agents:edit`, sobre un borrador tuyo que nunca se publicó |
 | `run_agent` | `agents:run` |
 | `list_routines` | `agents:view` |
-| `create_routine`, `run_routine_now` | `agents:run` sobre el agent |
+| `create_routine`, `run_routine_now` | `agents:run` sobre el agent; en la propia ejecución de un agent, `create_routine` puede omitir `agent_id` y entonces se refiere a ese agent |
 | `update_routine`, `delete_routine` | quien creó la rutina, o `agents:edit` sobre su agent |
 | `list_runs`, `get_run`, `read_run_transcript`, `read_run_tool_call`, `read_conversation`, `read_conversation_tool_call`, `list_conversations`, `get_spend` | `runs:view` |
+| `report_run_outcome` | `runs:view`, `agents:run`; se ejecuta sin preguntar solo en una conversación con la persona para la que trabaja el agente, y en cualquier otro lugar, incluido un chat de proyecto o compartido, pregunta en cada llamada, porque una etiqueta se convierte en evidencia de evaluación |
 | `create_conversation` | `agents:run` |
 | `update_proactivity_settings` | `org:settings`, `budgets:manage` |
 | `list_knowledge_bases`, `search_knowledge` | `collections:view` |
 | `list_embedding_models` | — |
-| `create_knowledge_base`, `add_document` | `collections:edit` |
+| `create_knowledge_base` | `collections:create` Para crear una base de conocimiento o un agente privados, pasa `visibility="private"` a `create_knowledge_base` o `create_agent_draft`. Por defecto, ambos recursos son visibles para la organización. |
+| `import_project_files_into_knowledge_base` | Lectura del proyecto y edición de la base. Hasta 25 rutas por llamada para copiar originales. Revisa `get_knowledge_ingestion` y el estado de cada documento para detectar fallos. |
+| `inspect_project_csv`, `import_project_csv_batch` | Usa `inspect_project_csv` en un chat privado y la herramienta de Projects `inspect_current_project_csv` en un chat del proyecto. Comprueba cabecera y huella, asigna columnas y crea hasta 200 registros por llamada con permiso de edición de la tabla. El modelo recibe recuentos y números de registros rechazados. Continúa hasta que `next_offset` sea null. La inspección detecta el punto y coma como separador. Para usar una columna obligatoria también como clave del registro, asigna su ID y pasa el mismo ID en `external_id_from`. |
+| `add_document` | `collections:edit` |
 | `list_skills` | `skills:view` |
-| `create_skill` | `skills:edit` |
+| `create_skill` | `skills:create` |
 | `get_skill`, `list_skill_versions`, `get_skill_version` | `skills:view`; los agents que quien llama no puede ver solo se cuentan |
 | `update_skill`, `add_skill_resource` | `skills:edit` |
 | `list_skill_improvements`, `get_skill_improvement` | `skills:view` y `runs:view` |
@@ -1325,14 +1644,49 @@ Las comprobaciones de conexión actualizan las herramientas descubiertas y el es
 | `estimate_skill_update_check`, `start_skill_update_check`, `estimate_skill_catch_up`, `start_skill_catch_up` | acceso de edición al skill y `runs:view`; una comprobación de actualización también acceso al agent |
 | `return_skill_fork_to_main` | acceso de edición a cada agent; publicar en vivo también `agents:publish` |
 | `list_context_files`, `get_context_file` | `context:view` |
-| `create_context_file`, `update_context_file` | `context:edit` |
+| `create_context_file` | `context:create` |
+| `update_context_file` | `context:edit` |
 | `list_projects` | `projects:view` |
 | `get_project` | acceso al proyecto |
-| `create_project` | `projects:edit` |
+| `create_project` | `projects:create` |
 | `list_members` | `members:view` |
 | `invite_member` | `members:manage` y `roles:manage` |
+| `list_pending_approvals` | — (las llamadas propias a la plataforma); la cola de la organización con `approvals:decide`. No se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `propose_plan` | — (muestra un plan y no cambia nada; siempre pregunta y su aprobación cubre las llamadas listadas en el plan, ver [gobernanza](governance.md#plan-approval)) |
+| `decide_approval` | `approvals:decide`, en una conexión iniciada como una persona; nunca en la ejecución propia de un agent |
+| `create_virtual_table_view`, `update_virtual_table_view`, `delete_virtual_table_view` | `tables:edit` sobre la tabla; la vista de otro miembro, además `tables:edit` para todas las tablas |
+| `set_default_virtual_table_view`, `archive_virtual_table`, `restore_virtual_table`, `import_virtual_table_records` | `tables:edit` sobre la tabla |
+| `estimate_column_fill`, `get_column_fill`, `list_cells_to_review` | `tables:view` sobre la tabla; una estimación necesita permiso de edición sobre la tabla de la columna. `get_column_fill` indica quién inició el relleno, cuánto costó y por qué se detuvo, así que no se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `start_column_fill` | permiso de edición sobre la tabla y `agents:run` sobre el agente de la columna; siempre pregunta, y ningún plan aprobado lo cubre, porque cada celda es una ejecución de pago del agente |
+| `stop_column_fill`, `keep_filled_cell` | permiso de edición sobre la tabla |
+| `list_record_revisions` | `tables:view` sobre la tabla. Indica quién cambió un registro y a qué, así que no se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `restore_record_revision` | permiso de edición sobre la tabla y la revisión leída; siempre pregunta |
+| `preview_column_type_change` | permiso de edición sobre las columnas de la tabla; no cambia nada, y su `losses` vuelve con `update_virtual_table_schema` para vaciar lo que no se convierte |
+| `import_project_file_into_table`, `get_table_import`, `stop_table_import` | acceso al archivo del proyecto y `tables:edit` sobre la tabla; la importación siempre pregunta y se ejecuta en segundo plano. `get_table_import` cita las filas que el archivo rechazó, así que no se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `get_sprint`, `read_calendar_view`, `read_timeline_view` | `tables:view` sobre la tabla; cada capa y enlace se lee con el acceso propio de quien llama. Las capas de un calendario contienen las tareas y ejecuciones de agentes propias de quien llama, así que `read_calendar_view` no se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `complete_sprint` | permiso de edición sobre la tabla; siempre pregunta, y cada registro se mueve contra la revisión leída |
+| `list_record_comments`, `comment_on_record` | `tables:view` sobre la tabla; las menciones de un comentario solo notifican a quien puede abrirla. `list_record_comments` no se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `delete_task` | acceso de edición al tablero de la tarea |
+| `repeat_task` | acceso a la tarea y `agents:run` sobre el agente cuya rutina crea cada copia; siempre pregunta. La rutina nombra la tarea solo por su id y llama a `copy_task`, así que el texto de la tarea nunca se convierte en su prompt. Cada ocurrencia crea una copia, también cada hora, y una ocurrencia reintentada encuentra la copia que hizo |
+| `copy_task` | acceso de edición al tablero de la tarea; el servidor copia la tarea y devuelve solo el id de la copia; pregunta cuando la copia entrega trabajo a un agente |
+| `list_project_files`, `read_project_file` | acceso al proyecto. No se ofrecen en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `list_project_resources` | acceso al proyecto. No se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro, porque no todos los lectores ven los mismos recursos vinculados. |
+| `update_project`, `write_project_file`, `link_project_resources`, `unlink_project_resource` | acceso de edición al proyecto |
+| `get_sharing`, `share_resource`, `unshare_resource`, `set_resource_visibility` | el derecho a compartir el recurso; nunca un secreto, una conexión MCP ni una fuente de eventos. `get_sharing` nombra quién tiene acceso, así que no se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `list_apps`, `get_app`, `list_app_versions` | acceso a la app. `list_apps` y `get_app` responden con el enlace público de una app y `list_app_versions` con sus ejecuciones y consentimientos, así que ninguna se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `archive_app`, `restore_app` | acceso de edición a la app. La respuesta omite el enlace público. |
+| `archive_agent`, `restore_agent`, `set_agent_budget` | `agents:edit` sobre el agent |
+| `archive_workflow`, `restore_workflow` | `workflows:edit` sobre el workflow |
+| `remove_knowledge_document`, `remove_knowledge_source` | acceso de edición a la base de conocimiento |
+| `list_groups` | `members:view` |
+| `create_group` | `members:manage` |
+| `add_group_member`, `remove_group_member` | `members:manage`, o dirigir ese grupo |
+| `change_member_role` | `roles:manage`; nunca a propietario |
+| `start_mcp_connection` | `agents:view`; el inicio de sesión ocurre en la propia sesión de consola de la persona |
+| `list_chat_apps` | `channels:manage`. No se ofrece en un chat de grupo, un chat de proyecto, un chat compartido ni un hilo de registro. |
+| `list_my_chat_accounts`, `get_my_agenda` | — (lo propio de quien llama; no se ofrece en un chat de grupo, un chat de proyecto ni un chat compartido, ni a una ejecución iniciada con una clave de API o para el visitante de un chat publicado, donde no escucha ninguna persona) |
 | `list_my_connections`, `test_my_connection`, `set_my_language`, `set_my_profile` | — (los de quien llama; una clave necesita `agents:run` para `test_my_connection`) |
-| `list_improvements`, `get_improvement` | acceso de lectura al agente; los temas de conocimiento de la sesión también necesitan `runs:view`, igual que listar todas las sesiones abiertas sin indicar un agente |
+| `list_improvements`, `get_improvement` | `runs:view` y acceso de lectura al agente |
 | `estimate_improvement`, `start_improvement`, `use_attempt`, `accept_improvement`, `estimate_next_improvement_step`, `run_next_improvement_step`, `estimate_improve_again`, `improve_again`, `end_improvement` | acceso de edición al agente y `runs:view`; iniciar también `datasets:run`, publicar `agents:publish` |
 | `list_datasets` | `datasets:view` |
 | `get_eval_run` | `runs:view` |
@@ -1373,9 +1727,11 @@ a cada agent.
 `create_skill` guarda como [skill](skills.md) un procedimiento que funcionó,
 para «haz un skill de esto».
 
-A propósito no hay: tocar credenciales ni borrar nada salvo un borrador de agent
-que quien llama creó y nunca publicó - deshacer un borrador creado por error - o
-una rutina. Las aplicaciones conectadas
+A propósito no hay: tocar credenciales ni borrar un agent, una tabla o un proyecto.
+Se puede borrar un borrador de agent que quien llama creó y nunca publicó - deshacer
+un borrador creado por error -, una rutina, una vista guardada, una tarea y un
+documento o una fuente de una base de conocimiento; los agents, workflows, tablas y
+apps se archivan y se restauran. Las aplicaciones conectadas
 aparecen en **Settings → MCP clients**, donde desconectar una termina su acceso y
 el de cada token que tiene. Las llamadas que cambian
 algo esperan aprobación, como explica [la sección de arriba](#which-calls-wait-for-a-person).
@@ -1411,13 +1767,11 @@ con los propios registros de la plataforma. En el Builder es la primera tarjeta 
   lee lo que el Viewer puede leer y no crea nada. No se concede nada nuevo, y donde
   nadie está detrás del run - un widget público, una programación que no actúa por
   nadie - el enlace no está.
-- **Los cambios siguen la política de aprobación del vínculo.** `writes`, por
-  defecto, detiene publicar, invitar, eliminar, ejecutar ahora y crear o editar
-  rutinas y vigilancias personales; `all` también las lecturas. Solo
-  `set_my_language` evita esta aprobación. La identidad humana en un chat privado,
-  la propiedad y los permisos siguen siendo necesarios, pero no sustituyen la
-  confirmación de una automatización persistente. `set_my_profile` también espera
-  porque su contenido llega a futuras ejecuciones de agentes.
+- **Los cambios usan valores de confianza de la plataforma.** Los borradores y
+  registros normales no requieren confirmación; las acciones de consecuencias
+  importantes y el posible nuevo trabajo del agent preguntan. `set_my_language`
+  y `set_my_preferences` no requieren aprobación. El autor puede exigirla para
+  operaciones libres por defecto. Consulta [las reglas](#which-calls-wait-for-a-person).
 
 - **Las herramientas se pueden acotar** en los ajustes de la tarjeta, que las
   agrupan según sobre qué trabajan - tablas, tareas, workflows, agents, bases de
@@ -1437,13 +1791,31 @@ con los propios registros de la plataforma. En el Builder es la primera tarjeta 
   y se ejecutan con la autoridad de la persona para la que trabaja el agent, no
   de su autor - así que un agent publicado por un Builder no puede invitar a un
   Admin sin preguntar en el run de un Owner. Su escudo no se puede desactivar, y
-  publicar rechaza `never` en cualquiera de las dos. Cada llamada espera su
-  propia respuesta: ni **Aprobar todo** ni una decisión recordada la dejan
-  ejecutarse.
+  publicar rechaza `never` en cualquiera de las dos. **Aprobar todo** permite autorizarlas en el chat web. Una decisión recordada no basta.
+- **Algunas de ellas pueden ejecutarse libremente en una conversación.** Una
+  herramienta que la persona ve y puede deshacer - sus propias rutinas y watches,
+  pruebas, archivos de proyecto, importaciones, sincronizaciones, un cambio en un
+  skill o un archivo Context, ejecutar un agent o un workflow - se puede configurar
+  para ejecutarse libremente, y publicar acepta `never` en ella. Entonces se
+  ejecuta sin preguntar solo en una conversación con la persona para la que
+  trabaja el agent: su propio chat o un mensaje directo. Una rutina, un
+  disparador, un paso de workflow, un chat de grupo, un chat de proyecto, un chat
+  compartido para editar, una clave de API y un delegado siguen preguntando cada
+  vez. Borrar una rutina se ejecuta sin preguntar
+  solo para una rutina propia de la persona; la de otro pregunta. Publicar,
+  compartir, la visibilidad, los roles, la organización, las evaluaciones y la
+  mejora nunca están entre ellas.
 
-La plantilla **AgenticOS** lo enlaza así, igual que cada agent creado desde cero,
+La plantilla **AgenticOS** lo enlaza así, con esas herramientas configuradas para
+ejecutarse libremente, igual que cada agent creado desde cero,
 de modo que un agent consulta la plataforma desde el principio - y configura una
 rutina o cambia el idioma de la consola cuando se lo piden.
+
+En la propia ejecución de un agent, `whoami` devuelve además `run_agent_id`, el agent
+al que pertenece la ejecución, y `create_routine` sin `agent_id` programa ese agent.
+Una clave de API o un cliente MCP no tienen tal agent y lo indican explícitamente.
+Un delegado que lo omite programa el agent para el que se emitió su credencial, el
+que inició la ejecución.
 
 ### Escritorio, móvil y entornos locales { #desktop-mobile-and-local-environments }
 
@@ -1504,11 +1876,15 @@ por HTTP para sus propias vías de admisión.
 codificado, incluidas todas las entradas devueltas. Nunca devuelve un contrato
 parcial. Consulta contratos mayores por HTTP fuera del contexto del modelo.
 
-Para registros operativos usa `list_virtual_tables`, `get_virtual_table`, `create_virtual_table`, `update_virtual_table_schema`, `query_virtual_table`, `add_virtual_table_record` y `update_virtual_table_record`. Las modificaciones de esquemas y registros conservan la comprobación de revisiones. Todas las herramientas utilizan la organización, permisos y concesiones del solicitante; las escrituras conservan la aprobación MCP de la plataforma. Los skills de Architect workflow-builder y virtual-tables explican la selección de triggers, cómo envolver una API HTTP documentada cuando falta la integración en la galería MCP y cómo ofrecer un workflow publicado e invocable como herramienta de un agente. Las credenciales se configuran en la bóveda, nunca en grafos o respuestas al modelo.
+Para registros operativos usa `list_virtual_tables`, `get_virtual_table`, `create_virtual_table`, `update_virtual_table_schema`, `query_virtual_table`, `add_virtual_table_record` y `update_virtual_table_record`. Las modificaciones de esquemas y registros conservan la comprobación de revisiones. Todas las herramientas utilizan la organización, permisos y concesiones del solicitante; los cambios normales de borradores y registros siguen los valores de confianza; los cambios de esquema, ejecución y publicación siempre preguntan. Los skills de Architect workflow-builder y virtual-tables explican la selección de triggers, cómo envolver una API HTTP documentada cuando falta la integración en la galería MCP y cómo ofrecer un workflow publicado e invocable como herramienta de un agente. Las credenciales se configuran en la bóveda, nunca en grafos o respuestas al modelo.
 
-Workflows y Tables usan el servidor AgenticOS MCP como interfaz común de herramientas. Permite al agente solo las herramientas necesarias. `run_workflow` inicia un workflow publicado y devuelve la ejecución admitida; consulta el resultado con `get_workflow_execution`. Las tablas ofrecen `get_virtual_table_record`, `virtual_table_record_exists`, `upsert_virtual_table_record`, `delete_virtual_table_record` y `list_virtual_table_views`. Actualizaciones y eliminaciones usan la revisión leída, y las escrituras siguen requiriendo aprobación. Las vistas guardadas usan la misma API pública autenticada y los controles de acceso a tablas. Los bindings de Workflows existentes siguen siendo editables. Se elimina la capacidad Tables: los permisos de aplicaciones pasan a `table_bindings`, y operar con tablas requiere una conexión MCP explícita de la plataforma.
+Workflows y Tables usan el servidor AgenticOS MCP como interfaz común de herramientas. Permite al agente solo las herramientas necesarias.
 
-Los rechazos esperados de la API devuelven un objeto `error` explícito con estado HTTP, código, mensaje y detalles seguros de los campos. Es una operación rechazada, nunca una escritura exitosa. El objeto queda visible en el historial; los errores inesperados del servidor siguen enmascarados. `prepare_workflow_draft` agrupa tabla y grafo en una aprobación; `check_workflow_draft` los comprueba sin acciones. Actualizar un Architect sin modificaciones también instala y vincula los skills workflow-builder y virtual-tables, conserva los vínculos existentes y no sobrescribe cambios pendientes del borrador.
+`run_workflow` inicia un workflow publicado y devuelve la ejecución admitida; consulta el resultado con `get_workflow_execution` o déjalo: por defecto quien llama recibe una notificación cuando termina. Las tablas ofrecen `get_virtual_table_record`, `virtual_table_record_exists`, `upsert_virtual_table_record`, `delete_virtual_table_record` y `list_virtual_table_views`. Actualizaciones y eliminaciones usan la revisión leída, y los registros normales se escriben libremente por defecto; eliminar siempre pregunta y el trabajo del agent conserva su requisito condicional.
+
+Las vistas guardadas usan la misma API pública autenticada y los controles de acceso a tablas. Los bindings de Workflows existentes siguen siendo editables. Se elimina la capacidad Tables: los permisos de aplicaciones pasan a `table_bindings`, y operar con tablas requiere una conexión MCP explícita de la plataforma.
+
+Los rechazos esperados de la API devuelven un objeto `error` explícito con estado HTTP, código, mensaje y detalles seguros de los campos. Es una operación rechazada, nunca una escritura exitosa. El objeto queda visible en el historial; los errores inesperados del servidor siguen enmascarados. `prepare_workflow_draft` agrupa tabla y grafo en una transacción; `check_workflow_draft` los comprueba sin acciones. Actualizar un Architect sin modificaciones también instala y vincula los skills workflow-builder y virtual-tables, conserva los vínculos existentes y no sobrescribe cambios pendientes del borrador.
 
 Para un Architect existente con cambios propios, ejecuta `uv run agenticos cmd refresh-assistant --org <organization-id> --workflow-support`.
 
@@ -1524,15 +1900,22 @@ vínculos Context. Editar un archivo vinculado afecta al próximo uso; cambiar
 el vínculo del borrador requiere publicación. Se mantienen permisos y
 aprobaciones de escritura.
 
+`update_skill`, `add_skill_resource` y
+`update_context_file` cambian lo que leen los agents en uso en su siguiente run,
+así que cada llamada exige tu aprobación salvo que elijas **Aprobar todo**. Crear un skill o un archivo Context nuevo se ejecuta por defecto.
+
 ### Autoridad de origen de las cuentas conectadas { #connected-account-source-authority }
 
 Una cuenta de Google conectada mediante el cliente OAuth de una organización solo funciona allí. El uso personal requiere pertenencia vigente. Rotar o eliminar el cliente invalida la autorización copiada hasta volver a conectar la cuenta. Las conexiones, reconexiones y desconexiones de cuentas de organización quedan auditadas. Las exportaciones personales incluyen metadatos, nunca tokens ni secretos del cliente.
 
 La migración `0293_connected_account_sources.py` exige renovar el consentimiento de cuentas personales antiguas sin origen verificable. Revertirla elimina autorizaciones personales porque las versiones anteriores no pueden imponer la organización de origen; conserva las conexiones MCP normales.
 
-Las pausas de aprobación de Mirage fijan identidades de cuentas y generaciones de secretos. Cambiarlas durante la espera requiere una ejecución nueva con aprobación. Las revisiones de fuentes de rutinas fijan las mismas generaciones; escrituras y comandos del terminal requieren consentimiento para efectos de la rutina incluso con las aprobaciones de escritura del montaje desactivadas.
+Las pausas de aprobación de Mirage fijan identidades de cuentas y generaciones de secretos. Cambiarlas durante la espera requiere una ejecución nueva con aprobación. Las revisiones de acceso de rutinas fijan las mismas generaciones, y las escrituras y comandos del terminal cuentan como cambios para una rutina: preguntan salvo que su revisión les permita ejecutarse libremente, incluso con las aprobaciones de escritura del montaje desactivadas.
 
 Eliminar a un miembro revoca permanentemente sus autorizaciones personales emitidas mediante esta organización; volver a invitarlo requiere un nuevo consentimiento.
+
+
+Las conexiones incorporadas de Google, Microsoft, Slack e IMAP también funcionan aquí. [Integraciones incorporadas](integrations.md) explica configuración, selección de cuenta, capabilities, operaciones workflow, sincronización de conocimiento y cursores persistentes.
 
 ## Descubrimiento acotado e inspección de ejecuciones { #bounded-discovery }
 
@@ -1580,6 +1963,21 @@ que un trabajo en segundo plano haya terminado.
 `prepare_solution` conserva una revisión durante 24 horas para esa persona y
 organización. `install_solution` acepta `plan_id`, clave de instalación y hash
 revisado. Los recibos permanentes sobreviven a la caducidad de la revisión.
+
+`get_my_console_experience` lee la presentación del inicio del chat y los
+recordatorios de configuración de la membresía activa: disponibilidad, valores
+predeterminados de la organización, preferencias personales y valores efectivos.
+`set_my_console_experience(update)` cambia solo esas preferencias personales.
+Las opciones del chat son `inbox`, `starters`, `greeting` y `feature_hints`;
+los recordatorios usan `enabled` y `snooze_days` (1, 3 o 7).
+
+Los campos omitidos no cambian. Un `null` anidado restaura la herencia de esa opción;
+`preferences: null` o `reminders: null` restablece todo el grupo. Como otras
+preferencias reversibles de interfaz, el cambio no necesita aprobación. No modifica
+límites de instalación, valores de organización, iniciativa del agent, permisos
+ni aprobaciones; tampoco cambia tema, estilo o idioma de la cuenta. Ambas
+herramientas exigen una membresía personal activa y no admiten selectores de
+usuario u organización.
 
 `get_my_preferences` lee tema, estilo e idioma de quien llama.
 `set_my_preferences` cambia solo los campos enviados: tema `light`, `dark`,
@@ -1634,3 +2032,12 @@ formularios seguros de la consola. Los secretos y bytes de imágenes quedan fuer
 del contexto del modelo. Los ajustes gestionados por el entorno siguen siendo de
 solo lectura. La caché del frontend puede tardar hasta cinco minutos en reflejar
 un cambio de identidad visual realizado directamente mediante MCP.
+
+
+## Clientes OAuth MCP compartidos { #shared-mcp-oauth-clients }
+
+Para un servidor MCP OAuth sin registro dinámico de clientes, un administrador puede añadir un **cliente OAuth MCP** visible para la organización en Vault (`mcp_oauth_client`, propósito `custom`). Guarda la URL exacta del servidor MCP, el ID del cliente y su secreto opcional. Solo se permite un cliente visible para la organización por servidor. La identidad de URL conserva la ruta del endpoint y normaliza el host, el puerto predeterminado y la barra final; no admite credenciales, consultas ni fragmentos.
+
+Cuando un miembro elige OAuth sin introducir un ID de cliente, la conexión utiliza este cliente solo si el servidor no ofrece un endpoint de registro. Un cliente introducido explícitamente tiene prioridad; el registro dinámico no cambia. La comprobación de disponibilidad devuelve únicamente un booleano, nunca las credenciales. Si falta la configuración, la conexión indica que un administrador debe añadir el cliente en Vault.
+
+Cada autorización personal permanece cifrada para su usuario y vinculada a la organización emisora, la membresía actual y la generación exacta del secreto. Rotar, eliminar o convertir el cliente compartido en privado requiere volver a conectarse, incluso si el token de acceso no ha caducado. Una autorización emitida mediante el cliente de una organización no puede utilizarse en otra.

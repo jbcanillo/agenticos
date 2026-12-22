@@ -7,6 +7,8 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.models.organization import Organization
+from app.db.models.workflow import Workflow
 from app.db.models.workflow_exposure import (
     ExposureAdapter,
     WorkflowExposure,
@@ -31,17 +33,22 @@ async def create(db: AsyncSession, **fields: Any) -> WorkflowExposure:
 
 
 async def get(
-    db: AsyncSession, exposure_id: UUID, *, organization_id: UUID, workflow_id: UUID
+    db: AsyncSession,
+    exposure_id: UUID,
+    *,
+    organization_id: UUID,
+    workflow_id: UUID,
+    for_update: bool = False,
 ) -> WorkflowExposure | None:
     """One exposure of one workflow, in one organization."""
-    result = await db.execute(
-        select(WorkflowExposure).where(
-            WorkflowExposure.id == exposure_id,
-            WorkflowExposure.organization_id == organization_id,
-            WorkflowExposure.workflow_id == workflow_id,
-        )
+    query = select(WorkflowExposure).where(
+        WorkflowExposure.id == exposure_id,
+        WorkflowExposure.organization_id == organization_id,
+        WorkflowExposure.workflow_id == workflow_id,
     )
-    return result.scalar_one_or_none()
+    if for_update:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return await db.scalar(query)
 
 
 async def active_by_workflow(
@@ -229,6 +236,17 @@ async def get_delivery(
     return result.scalar_one_or_none()
 
 
+async def delivery_for_run(
+    db: AsyncSession, *, organization_id: UUID, run_id: UUID
+) -> WorkflowWebhookDelivery | None:
+    return await db.scalar(
+        select(WorkflowWebhookDelivery).where(
+            WorkflowWebhookDelivery.organization_id == organization_id,
+            WorkflowWebhookDelivery.workflow_run_id == run_id,
+        )
+    )
+
+
 async def create_delivery(
     db: AsyncSession,
     *,
@@ -237,6 +255,7 @@ async def create_delivery(
     delivery_id: str,
     workflow_run_id: UUID,
     signed_digest: str | None = None,
+    portal_authority: tuple[UUID, UUID] | None = None,
 ) -> WorkflowWebhookDelivery:
     delivery = WorkflowWebhookDelivery(
         organization_id=organization_id,
@@ -245,6 +264,35 @@ async def create_delivery(
         workflow_run_id=workflow_run_id,
         signed_digest=signed_digest,
     )
+    if portal_authority is not None:
+        delivery.portal_grant_id, delivery.portal_authorization_generation = portal_authority
     db.add(delivery)
     await db.flush()
     return delivery
+
+
+async def list_signed_run_as(
+    db: AsyncSession, *, user_id: UUID, for_update: bool = False
+) -> list[tuple[WorkflowExposure, str, str]]:
+    """The webhook and GitHub exposures that run as one person and are fired by
+    whoever holds their own signing secret, in every organization, with the
+    workflow's and the organization's names. One fed by an event source holds no
+    secret of its own."""
+    query = (
+        select(WorkflowExposure, Workflow.name, Organization.name)
+        .join(Workflow, Workflow.id == WorkflowExposure.workflow_id)
+        .join(Organization, Organization.id == WorkflowExposure.organization_id)
+        .where(
+            WorkflowExposure.execution_principal_user_id == user_id,
+            WorkflowExposure.adapter.in_(
+                [ExposureAdapter.WEBHOOK.value, ExposureAdapter.GITHUB.value]
+            ),
+            WorkflowExposure.secret_encrypted.is_not(None),
+            WorkflowExposure.source_id.is_(None),
+        )
+        .order_by(WorkflowExposure.created_at.desc())
+    )
+    if for_update:
+        query = query.with_for_update(of=WorkflowExposure).execution_options(populate_existing=True)
+    result = await db.execute(query)
+    return [(exposure, workflow, organization) for exposure, workflow, organization in result.all()]

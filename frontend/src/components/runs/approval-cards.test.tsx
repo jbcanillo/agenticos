@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import messages from "../../../messages/en.json";
 import { DecidedApproval, PendingApproval } from "./approval-cards";
+import type { MarkdownContentProps } from "@/components/chat/markdown-content";
+import { MarkdownContent as RenderMarkdown } from "@/components/chat/markdown-content.impl";
 import { getTable } from "@/lib/tables-api";
 import type { ToolApproval } from "@/types/runs";
 import type { TableRead } from "@/types/tables";
@@ -14,6 +16,9 @@ vi.mock("@/components/dashboard/agent-face", () => ({
   AgentFace: ({ agentId }: { agentId: string }) => <span>{`face ${agentId}`}</span>,
 }));
 vi.mock("@/components/runs/approval-delegate", () => ({ ApprovalDelegate: () => null }));
+vi.mock("@/components/chat/markdown-content", () => ({
+  MarkdownContent: (props: MarkdownContentProps) => <RenderMarkdown {...props} />,
+}));
 vi.mock("@/lib/mobile/haptics", () => ({ haptic: vi.fn() }));
 vi.mock("@/lib/tables-api", () => ({ getTable: vi.fn(), getRecord: vi.fn() }));
 
@@ -46,6 +51,127 @@ function inIntl(node: React.ReactNode) {
 }
 
 describe("PendingApproval - a request a person reads", () => {
+  it("unfolds a channel message and its destination safely from its request", async () => {
+    const onDecide = vi.fn();
+    inIntl(
+      <PendingApproval
+        approval={approval({
+          tool_id: "send_chat_message",
+          capability_tool_id: "send_chat_message",
+          tool_args: {
+            channel_id: "**channel-name**",
+            text: "**Weekly report** · `ready`\n\n[Report](https://example.test/report) ![Preview](https://example.test/preview.png)",
+          },
+        })}
+        deciding={false}
+        onDecide={onDecide}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "Details" })).not.toBeInTheDocument();
+    const details = screen.getByRole("button", { name: /wants to/ });
+    expect(details).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/Weekly report/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/channel-name/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeVisible();
+
+    details.focus();
+    await userEvent.keyboard("{Enter}");
+
+    expect(details).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByText("Weekly report", { selector: "strong" })).toBeVisible();
+    expect(screen.getByText("ready", { selector: "code" })).toBeVisible();
+    expect(screen.getByText("**channel-name**")).toBeVisible();
+    expect(await screen.findByText("https://example.test/report")).toBeVisible();
+    expect(screen.getByText("https://example.test/preview.png")).toBeVisible();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+    await userEvent.click(details);
+    expect(details).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/Weekly report/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/channel-name/)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(onDecide).toHaveBeenCalledWith(true);
+  });
+
+  it("keeps a channel message and its destination visible once when unfolded", async () => {
+    inIntl(
+      <PendingApproval
+        approval={approval({
+          tool_id: "send_chat_message",
+          tool_args: {
+            channel_id: "channel-name",
+            text: "**Weekly report**",
+            thread_id: "thread-1",
+          },
+        })}
+        deciding={false}
+        onDecide={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByText(/Weekly report/)).not.toBeInTheDocument();
+    expect(screen.queryByText("channel-name")).not.toBeInTheDocument();
+    expect(screen.queryByText("thread-1")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /wants to/ }));
+    expect(screen.getByText("thread-1")).toBeVisible();
+    expect(screen.getAllByText("Weekly report")).toHaveLength(1);
+    expect(screen.getAllByText("channel-name")).toHaveLength(1);
+  });
+
+  it("unfolds a call from its request, with no Details button", async () => {
+    inIntl(
+      <PendingApproval
+        approval={approval({
+          tool_id: "send_chat_message",
+          tool_args: { channel_id: "channel-name", text: "Hi", thread_id: "thread-1" },
+        })}
+        deciding={false}
+        onDecide={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "Details" })).not.toBeInTheDocument();
+    expect(screen.queryByText("thread-1")).not.toBeInTheDocument();
+    const request = screen.getByRole("button", { name: /wants to/ });
+    await userEvent.click(request);
+    expect(request).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("thread-1")).toBeVisible();
+  });
+
+  it("shows an operator's plan in the queue as its steps, and a call it covered as such", () => {
+    inIntl(
+      <PendingApproval
+        approval={approval({
+          tool_id: "agenticos_propose_plan",
+          platform_call: true,
+          tool_args: {
+            plan: {
+              title: "Vendor review",
+              steps: [
+                { kind: "routine", name: "Digest", operation: "new", tool: "create_routine" },
+              ],
+            },
+          },
+          context: { title: "Vendor review", steps: "1", covered_count: "0", covered: "" },
+        })}
+        deciding={false}
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Vendor review")).toBeVisible();
+    expect(screen.getByText("Asks again when it runs")).toBeVisible();
+
+    inIntl(
+      <DecidedApproval
+        approval={approval({ status: "approved", decided_via: "plan", plan_approval_id: "ap-0" })}
+        onOpenRun={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("approved with the plan")).toBeVisible();
+  });
+
   it("says who wants to do what, and opens the run it belongs to", async () => {
     const onOpenRun = vi.fn();
     inIntl(
@@ -129,7 +255,7 @@ describe("PendingApproval - a call from an MCP server", () => {
     expect(screen.getByText("search in Notion")).toBeInTheDocument();
     expect(screen.getByText("what's new")).toBeInTheDocument();
     expect(screen.queryByText("Page Url")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Details" }));
+    await userEvent.click(screen.getByRole("button", { name: /wants to/ }));
     expect(screen.getByText("Query")).toBeInTheDocument();
     expect(screen.queryByText("Page Url")).toBeNull();
   });
@@ -162,6 +288,50 @@ describe("PendingApproval - a call from an MCP server", () => {
       screen.getByText("Asked in Slack by Ana (unverified), through Support"),
     ).toBeInTheDocument();
     expect(screen.queryByText(/^For /)).toBeNull();
+  });
+
+  it("adds the masked number or username a customer is known by", () => {
+    inIntl(
+      <PendingApproval
+        approval={approval({
+          triggered_by_email: null,
+          asked_in_chat: {
+            platform: "whatsapp",
+            name: "Ana",
+            bot_name: "Support",
+            handle: "+48 *** *** 800",
+          },
+        })}
+        deciding={false}
+        onDecide={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText("Asked in WhatsApp by Ana (unverified, +48 *** *** 800), through Support"),
+    ).toBeInTheDocument();
+  });
+
+  it("does not repeat a handle the name already is", () => {
+    inIntl(
+      <PendingApproval
+        approval={approval({
+          triggered_by_email: null,
+          asked_in_chat: {
+            platform: "whatsapp",
+            name: "@•••• 1234",
+            bot_name: "Support",
+            handle: "•••• 1234",
+          },
+        })}
+        deciding={false}
+        onDecide={vi.fn()}
+        onOpenRun={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText("Asked in WhatsApp by @•••• 1234 (unverified), through Support"),
+    ).toBeInTheDocument();
   });
 
   it("leaves the bot out when its binding is gone", () => {
@@ -429,7 +599,7 @@ describe("PendingApproval - a fact somebody's run would share", () => {
   });
 });
 
-it("offers only Reject on a call that always asks when the reader cannot see what it quotes", async () => {
+it("offers rejection but not approval when the reader cannot see what the call quotes", async () => {
   const onDecide = vi.fn();
   inIntl(
     <PendingApproval
@@ -451,8 +621,36 @@ it("offers only Reject on a call that always asks when the reader cannot see wha
   expect(
     screen.getByText("Only somebody who can see the run can approve this. You can reject it."),
   ).toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: /Reject/ }));
+  await userEvent.click(screen.getByRole("button", { name: "Reject" }));
   expect(onDecide).toHaveBeenCalledWith(false);
+});
+
+it("includes a tool rejection comment in the decision and its history", async () => {
+  const onDecide = vi.fn();
+  const note = "Remove the link";
+  const { unmount } = inIntl(
+    <PendingApproval
+      approval={approval()}
+      deciding={false}
+      onDecide={onDecide}
+      onOpenRun={vi.fn()}
+    />,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Reject with feedback" }));
+  const field = screen.getByRole("textbox", { name: "Feedback" });
+  for (const clientX of [200, -200]) {
+    fireEvent.pointerDown(field, { pointerId: 1, pointerType: "touch", clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(field, { pointerId: 1, pointerType: "touch", clientX, clientY: 0 });
+    fireEvent.pointerUp(field, { pointerId: 1, pointerType: "touch" });
+  }
+  expect(onDecide).not.toHaveBeenCalled();
+  await userEvent.type(field, note);
+  await userEvent.click(screen.getByRole("button", { name: "Reject and send feedback" }));
+  expect(onDecide).toHaveBeenCalledWith(false, note);
+
+  unmount();
+  inIntl(<DecidedApproval approval={approval({ status: "rejected", note })} onOpenRun={vi.fn()} />);
+  expect(screen.getByText(note)).toBeVisible();
 });
 
 it("words a correction by the fact before and after it", () => {
@@ -472,5 +670,50 @@ it("words a correction by the fact before and after it", () => {
 
   expect(
     screen.getByText("Correct “Office closes at six” to “Office closes at five”"),
+  ).toBeInTheDocument();
+});
+
+it("offers rejection but not approval on a platform call that runs as somebody else", async () => {
+  const onDecide = vi.fn();
+  inIntl(
+    <PendingApproval
+      approval={approval({
+        tool_id: "agenticos_accept_improvement",
+        tool_args: { publish: true },
+        always_asks: true,
+        may_approve: false,
+      })}
+      deciding={false}
+      onDecide={onDecide}
+      onOpenRun={vi.fn()}
+    />,
+  );
+
+  expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
+  expect(
+    screen.getByText("Only the person this run acts for can approve this. You can reject it."),
+  ).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Reject" }));
+  expect(onDecide).toHaveBeenCalledWith(false);
+});
+
+it("explains the application administration requirement for deployment changes", () => {
+  inIntl(
+    <PendingApproval
+      approval={approval({
+        tool_id: "agenticos_change_deployment",
+        always_asks: true,
+        may_approve: false,
+      })}
+      deciding={false}
+      onDecide={vi.fn()}
+      onOpenRun={vi.fn()}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(
+    screen.getByText(
+      "Only the person this run acts for, signed in as a deployment admin, can approve this. You can reject it.",
+    ),
   ).toBeInTheDocument();
 });

@@ -36,12 +36,108 @@ function row(overrides: Partial<WorkflowNodeRunRead>): WorkflowNodeRunRead {
   };
 }
 
+describe("summarizeNodeRuns stand-ins", () => {
+  it("reads a stand-in from the step's own rows, even while the row is running", () => {
+    const summary = summarizeNodeRuns([row({ status: "running", stand_in: "reused" })]);
+    expect(summary.get("A")?.standIn).toBe("reused");
+    expect(summary.get("A")?.status).toBe("running");
+  });
+
+  it("needs every own row to have stood in, with the same stand-in", () => {
+    const some = summarizeNodeRuns([
+      row({ stand_in: "reused" }),
+      row({ stand_in: null, scope_path: [{ loop_node_id: "L", index: 1 }] }),
+    ]);
+    expect(some.get("A")?.standIn).toBeNull();
+    const mixed = summarizeNodeRuns([row({ stand_in: "reused" }), row({ stand_in: "pinned" })]);
+    expect(mixed.get("A")?.standIn).toBeNull();
+    const all = summarizeNodeRuns([row({ stand_in: "pinned" }), row({ stand_in: "pinned" })]);
+    expect(all.get("A")?.standIn).toBe("pinned");
+  });
+
+  it("never takes a stand-in from a Python call's rows", () => {
+    const summary = summarizeNodeRuns([
+      row({ status: "running" }),
+      row({ status: "running", stand_in: "reused", scope_path: [{ action: "lookup", index: 0 }] }),
+    ]);
+    expect(summary.get("A")?.standIn).toBeNull();
+  });
+
+  it("reads old rows without the field as steps that ran", () => {
+    expect(summarizeNodeRuns([row({})]).get("A")?.standIn).toBeNull();
+  });
+
+  it("keeps the agent version a step's agent ran at", () => {
+    const summary = summarizeNodeRuns([row({ agent_version_number: 4 })]);
+    expect(summary.get("A")?.agentVersion).toBe(4);
+  });
+
+  it("shows a reused step the time of the run that really ran it, or none", () => {
+    const rows = [
+      row({
+        stand_in: "reused",
+        started_at: "2026-12-10T10:00:00Z",
+        ended_at: "2026-12-10T10:00:01Z",
+      }),
+    ];
+    expect(summarizeNodeRuns(rows).get("A")?.durationMs).toBe(1000);
+    const known = summarizeNodeRuns(rows, new Map([["A", { runId: "r0", durationMs: 4200 }]]));
+    expect(known.get("A")?.durationMs).toBe(4200);
+    expect(known.get("A")?.reusedFrom).toBe("r0");
+    const unknown = summarizeNodeRuns(rows, new Map());
+    expect(unknown.get("A")?.durationMs).toBeNull();
+    expect(unknown.get("A")?.reusedFrom).toBeNull();
+  });
+
+  it("leaves a step that really ran alone when origins are given", () => {
+    const rows = [row({ started_at: "2026-12-10T10:00:00Z", ended_at: "2026-12-10T10:00:02Z" })];
+    expect(summarizeNodeRuns(rows, new Map()).get("A")?.durationMs).toBe(2000);
+  });
+});
+
+describe("a stand-in's state", () => {
+  const summary = (overrides: Partial<NodeRunSummary>): NodeRunSummary => ({
+    status: "succeeded",
+    runs: 1,
+    succeeded: 1,
+    attempts: 1,
+    problem: null,
+    items: null,
+    durationMs: null,
+    startedAt: null,
+    standIn: null,
+    agentVersion: null,
+    reusedFrom: null,
+    ...overrides,
+  });
+
+  it("reads reused or pinned, never running, while the row runs", () => {
+    expect(nodeRunState(summary({ status: "running", standIn: "reused" }), true)).toBe("reused");
+    expect(nodeRunState(summary({ status: "succeeded", standIn: "pinned" }), false)).toBe("pinned");
+  });
+
+  it("reads a stand-in that failed as failed", () => {
+    expect(nodeRunState(summary({ status: "failed", standIn: "reused" }), false)).toBe("failed");
+  });
+
+  it("reads a step without a stand-in as before", () => {
+    expect(nodeRunState(summary({ status: "running" }), true)).toBe("running");
+  });
+
+  it("draws the wire after a stand-in as after a done step", () => {
+    expect(wireRunState("reused", "done")).toBe("done");
+    expect(wireRunState("pinned", "running")).toBe("running");
+    expect(wireRunState("done", "reused")).toBe("done");
+  });
+});
+
 describe("summarizeNodeRuns", () => {
   it("folds a node's iterations into the status a reader has to see first", () => {
     const summary = summarizeNodeRuns([
       row({ status: "succeeded" }),
       row({ status: "failed", attempts: 3, error: { code: "BAD", message: "m" } }),
       row({ status: "skipped" }),
+      row({ status: "failed", scope_path: [{ action: "lookup", index: 0 }] }),
       row({ node_instance_id: "B", status: "running" }),
     ]);
     expect(summary.get("A")).toEqual({
@@ -53,8 +149,75 @@ describe("summarizeNodeRuns", () => {
       items: null,
       durationMs: null,
       startedAt: null,
+      standIn: null,
+      agentVersion: null,
+      reusedFrom: null,
     });
     expect(summary.get("B")?.status).toBe("running");
+  });
+
+  it("shows a running call and gives a child decision priority in either order", () => {
+    const parent = row({ status: "waiting" });
+    const running = row({
+      status: "running",
+      scope_path: [{ action: "lookup", index: 0 }],
+      started_at: "2026-11-10T10:00:01Z",
+    });
+    const attention = row({
+      status: "needs_attention",
+      scope_path: [{ action: "notify", index: 1 }],
+    });
+    expect(summarizeNodeRuns([parent, running]).get("A")).toMatchObject({
+      status: "running",
+      startedAt: running.started_at,
+      runs: 1,
+    });
+    expect(summarizeNodeRuns([parent, running, attention]).get("A")?.status).toBe(
+      "needs_attention",
+    );
+    expect(summarizeNodeRuns([parent, attention, running]).get("A")?.status).toBe(
+      "needs_attention",
+    );
+  });
+
+  it("does not create a step summary for a call without its parent row", () => {
+    const call = row({ status: "running", scope_path: [{ action: "lookup", index: 0 }] });
+    expect(summarizeNodeRuns([call]).size).toBe(0);
+  });
+
+  it("surfaces a child that needs a decision without counting its attempts, output, or time", () => {
+    const child = row({
+      status: "needs_attention",
+      scope_path: [{ action: "write", index: 0 }],
+      attempts: 5,
+      output: { list: [1] },
+      started_at: "2026-11-10T10:00:01Z",
+      ended_at: "2026-11-10T10:00:04Z",
+    });
+    const parent = row({
+      status: "waiting",
+      started_at: "2026-11-10T10:00:00Z",
+      ended_at: "2026-11-10T10:00:10Z",
+    });
+    for (const rows of [
+      [child, parent],
+      [parent, child],
+    ]) {
+      expect(summarizeNodeRuns(rows).get("A")).toMatchObject({
+        status: "needs_attention",
+        runs: 1,
+        succeeded: 0,
+        attempts: 1,
+        durationMs: 10000,
+        items: null,
+      });
+    }
+    expect(summarizeNodeRuns([child, { ...parent, status: "cancelled" }]).get("A")?.status).toBe(
+      "cancelled",
+    );
+    expect(summarizeNodeRuns([child, { ...parent, status: "failed" }]).get("A")?.status).toBe(
+      "failed",
+    );
   });
 
   it("adds up the items each row handed on, while every row handed on a list", () => {
@@ -253,5 +416,40 @@ describe("a step's state on a run's canvas", () => {
     // The card says what A is; the wire into it says the run never went there.
     expect(screen.getByText("switchedOff:faded")).toBeTruthy();
     useWorkflowEditorStore.setState({ graph: before });
+  });
+});
+
+describe("a hidden step", () => {
+  it("shows no state, no summary and no wire, while its neighbours keep theirs", () => {
+    function Look() {
+      return (
+        <span>
+          {[
+            useNodeRunState("A")?.state ?? "none",
+            useNodeRunSummary("A")?.status ?? "none",
+            useWireRunState("A", "B") ?? "none",
+            useWireRunState("B", "C") ?? "none",
+            useNodeRunState("B")?.state ?? "none",
+          ].join(":")}
+        </span>
+      );
+    }
+    render(
+      <NodeRunOverlayProvider
+        value={{
+          summaries: summarizeNodeRuns([
+            row({ node_instance_id: "A" }),
+            row({ node_instance_id: "B" }),
+          ]),
+          live: false,
+          watched: true,
+          hidden: new Set(["A"]),
+        }}
+      >
+        <Look />
+      </NodeRunOverlayProvider>,
+    );
+
+    expect(screen.getByText("none:none:none:faded:done")).toBeTruthy();
   });
 });

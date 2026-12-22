@@ -10,13 +10,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
+from app.core.currency import CurrencySettings
 from app.core.exceptions import (
     AlreadyExistsError,
     AuthorizationError,
     BadRequestError,
     NotFoundError,
 )
-from app.db.models.organization import Organization, OrgRole
+from app.core.permissions import Perm
+from app.db.models.deployment_settings import DeploymentSettings
+from app.db.models.organization import Organization, OrganizationMember, OrgRole
 from app.schemas.deployment_settings import DeploymentLimits
 from app.schemas.organization import OrganizationCreate, OrganizationRead, OrganizationUpdate
 from app.schemas.user import UserCreate
@@ -48,11 +51,13 @@ def _org_row(*, name: str) -> Organization:
         is_personal=False,
         avatar_url=None,
         monthly_budget_usd=None,
+        monetary_terms={},
         proactive_limit_usd=Decimal("1"),
         # Set explicitly: a column default is applied on flush, and this row was
         # never flushed - so an unset boolean reaches the response schema as None
         # and fails it, which is the honest failure rather than one to coerce away.
         chat_may_waive_approvals=False,
+        routines_may_trust_agent=False,
         ai_assistance_enabled=True,
         public_live_data=False,
         public_agenticos_attribution=True,
@@ -64,6 +69,8 @@ def _org_row(*, name: str) -> Organization:
         proactive_watch_min_minutes=30,
         welcome_dm_enabled=False,
         dictation_max_seconds=300,
+        max_agents_per_chat=6,
+        attachment_reader="builtin",
         created_at=datetime(2026, 7, 31, tzinfo=UTC),
         updated_at=None,
     )
@@ -88,9 +95,15 @@ class TestOrganizationService:
         """No deployment ceiling, which is what an installation that never set
         one has. Creating an organization reads it now, and a mocked session
         answers a `MagicMock` rather than a row."""
-        with patch(
-            "app.services.organization.DeploymentSettingsService.limits",
-            new=AsyncMock(return_value=DeploymentLimits()),
+        with (
+            patch(
+                "app.services.organization.DeploymentSettingsService.limits",
+                new=AsyncMock(return_value=DeploymentLimits()),
+            ),
+            patch(
+                "app.services.currency.deployment_settings_repo.get",
+                new=AsyncMock(return_value=None),
+            ),
         ):
             yield
 
@@ -100,6 +113,13 @@ class TestOrganizationService:
         mocked session cannot answer; what it writes is proven against a real
         database in `tests/integration/test_system_agents.py`."""
         with patch("app.services.system_agents.SystemAgentService.seed", new=AsyncMock()) as seed:
+            yield seed
+
+    @pytest.fixture(autouse=True)
+    def seed_shipped_agents(self):
+        """The Architect and AgenticOS install through the registry too; the
+        install itself is `AssistantService`'s, tested in `test_assistant.py`."""
+        with patch("app.services.assistant.AssistantService.seed", new=AsyncMock()) as seed:
             yield seed
 
     @pytest.fixture
@@ -334,7 +354,7 @@ class TestOrganizationService:
 
     @pytest.mark.anyio
     async def test_a_new_organization_seeds_its_system_agents_as_its_owner(
-        self, service, seed_system_agents
+        self, service, seed_system_agents, seed_shipped_agents
     ):
         mock_org = MagicMock()
         mock_org.id = uuid.uuid4()
@@ -355,6 +375,7 @@ class TestOrganizationService:
             await service.create_personal_org(owner_id, "alice@example.com")
 
         seed_system_agents.assert_awaited_once_with(organization_id=mock_org.id, owner_id=owner_id)
+        seed_shipped_agents.assert_awaited_once_with(mock_org.id)
 
     @pytest.mark.anyio
     async def test_delete_blocks_personal_org(self, service, mock_db):
@@ -388,8 +409,7 @@ class TestOrganizationService:
 
     @pytest.mark.anyio
     async def test_delete_succeeds_for_owner(self, service, mock_db):
-        mock_org = MagicMock()
-        mock_org.is_personal = False
+        mock_org = _org_row(name="Acme")
         mock_membership = MagicMock()
         mock_membership.role = "owner"
 
@@ -410,8 +430,23 @@ class TestOrganizationService:
                 new=AsyncMock(return_value=False),
             ),
             patch("app.services.organization.organization_repo.delete", new=AsyncMock()),
+            patch(
+                "app.services.subscription_accounts.member_repo.list_user_ids",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "app.services.sandbox_workspace.SandboxWorkspaceService.purge_personal_coding",
+                new=AsyncMock(return_value=0),
+            ) as purge_coding,
+            patch(
+                "app.worker.tasks.teardown_tasks.queue_external_state_cleanup", new=AsyncMock()
+            ) as cleanup,
         ):
             await service.delete(uuid.uuid4(), uuid.uuid4())
+
+        purge_coding.assert_awaited_once_with(organization_id=mock_org.id)
+        cleanup.assert_awaited_once()
+        assert cleanup.await_args.kwargs["organization_id"] == mock_org.id
 
     @pytest.mark.anyio
     async def test_update_requires_admin_or_owner(self, service, mock_db):
@@ -502,6 +537,65 @@ class TestOrganizationService:
             set_impersonator(None)
 
         assert org.public_live_data is False
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("role", ["owner", "admin", "operator"])
+    async def test_whoever_decides_approvals_lets_routines_trust_their_agent_and_it_is_audited(
+        self, service, mock_db, role
+    ):
+        org = _org_row(name="Acme")
+        requester = uuid.uuid4()
+
+        with (
+            patch.object(
+                service, "get_for_user", new=AsyncMock(return_value=(org, MagicMock(role=role)))
+            ),
+            patch("app.services.organization.organization_repo.update", new=AsyncMock()),
+            patch("app.services.organization.record_audit", new=AsyncMock()) as audit,
+        ):
+            await service.update(
+                org.id, OrganizationUpdate(routines_may_trust_agent=True), requester_id=requester
+            )
+            assert org.routines_may_trust_agent is True
+            audit.assert_awaited_once()
+            assert audit.await_args.kwargs["action"] == "organization.routine_trust_changed"
+            assert audit.await_args.kwargs["details"] == {"from": False, "to": True}
+            assert audit.await_args.kwargs["actor_user_id"] == requester
+
+            # Naming the value it already has changes, and records, nothing.
+            await service.update(
+                org.id, OrganizationUpdate(routines_may_trust_agent=True), requester_id=requester
+            )
+            assert audit.await_count == 1
+        assert _org_read(org, member_count=1, role=role).routines_may_trust_agent is True
+
+    @pytest.mark.security
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("role", ["member", "builder", "viewer"])
+    async def test_nobody_without_approvals_decide_lets_routines_trust_their_agent(
+        self, service, mock_db, role
+    ):
+        org = _org_row(name="Acme")
+
+        with (
+            patch.object(
+                service, "get_for_user", new=AsyncMock(return_value=(org, MagicMock(role=role)))
+            ),
+            patch("app.services.organization.record_audit", new=AsyncMock()) as audit,
+            pytest.raises(AuthorizationError, match="approvals:decide"),
+        ):
+            await service.update(
+                org.id, OrganizationUpdate(routines_may_trust_agent=True), requester_id=uuid.uuid4()
+            )
+
+        assert org.routines_may_trust_agent is False
+        audit.assert_not_awaited()
+
+    def test_a_new_organization_lets_routines_trust_their_agent(self):
+        assert OrganizationUpdate().routines_may_trust_agent is None
+        assert "routines_may_trust_agent" not in OrganizationUpdate().model_fields_set
+        assert Organization.__table__.c.routines_may_trust_agent.server_default.arg == "true"
+        assert Organization.__table__.c.routines_may_trust_agent.default.arg is True
 
     @pytest.mark.anyio
     async def test_saving_the_switch_it_already_has_passes_under_impersonation(
@@ -704,21 +798,32 @@ class TestOrganizationService:
         assert self.watch_policy.await_args.kwargs == {"enabled": True, "min_minutes": 120}
 
     @pytest.mark.anyio
-    async def test_proactivity_is_not_turned_on_without_a_model_to_run_it_on(
+    async def test_proactivity_is_on_without_a_model_until_somebody_chooses_one(
         self, service, mock_db
     ):
-        """Off by default and never on a model nobody chose: it spends money nobody
-        asked for in the moment."""
-        with pytest.raises(BadRequestError) as refused:
-            await self._update(service, self._stored(), OrganizationUpdate(proactive_enabled=True))
+        """On in a new organization before anyone chose a model (#3959): nothing that
+        calls a model runs until one is chosen, so on and model-less is allowed."""
+        proactivity, _ = await self._update(
+            service, self._stored(), OrganizationUpdate(proactive_enabled=True)
+        )
 
-        assert refused.value.details["fields"][0]["field"] == "proactive_model_profile_id"
+        assert proactivity.await_args.kwargs["enabled"] is True
+        assert proactivity.await_args.kwargs["model_profile_id"] is None
 
     @pytest.mark.anyio
-    async def test_the_model_it_runs_on_is_not_cleared_while_it_is_on(self, service, mock_db):
+    async def test_the_model_it_runs_on_may_be_cleared_while_it_is_on(self, service, mock_db):
         org = self._stored(proactive_enabled=True, proactive_model_profile_id=uuid.uuid4())
-        with pytest.raises(BadRequestError):
-            await self._update(service, org, OrganizationUpdate(proactive_model_profile_id=None))
+
+        proactivity, _ = await self._update(
+            service, org, OrganizationUpdate(proactive_model_profile_id=None)
+        )
+
+        assert proactivity.await_args.kwargs["model_profile_id"] is None
+
+    def test_a_new_organization_starts_with_proactivity_and_watches_on(self):
+        for column in ("proactive_enabled", "proactive_watches_enabled"):
+            assert Organization.__table__.c[column].server_default.arg.text == "true"
+            assert Organization.__table__.c[column].default.arg is True
 
     @pytest.mark.anyio
     async def test_a_model_from_another_organization_is_refused(self, service, mock_db):
@@ -865,6 +970,34 @@ class TestOrganizationService:
             OrganizationUpdate(welcome_dm_enabled=False),
         )
         assert welcome.await_args.kwargs == {"enabled": False, "text": "Kept"}
+
+    @pytest.mark.anyio
+    async def test_how_many_agents_one_chat_holds_is_set_for_the_organization(
+        self, service, mock_db
+    ):
+        org = self._stored()
+        with patch(
+            "app.services.organization.organization_repo.set_max_agents_per_chat",
+            new=AsyncMock(return_value=org),
+        ) as cap:
+            await self._update(service, org, OrganizationUpdate(max_agents_per_chat=3))
+
+        assert cap.await_args.kwargs == {"limit": 3}
+
+    @pytest.mark.security
+    @pytest.mark.anyio
+    async def test_the_agents_per_chat_needs_the_organization_settings_permission(
+        self, service, mock_db
+    ):
+        with pytest.raises(AuthorizationError):
+            await self._update(
+                service, self._stored(), OrganizationUpdate(max_agents_per_chat=3), role="member"
+            )
+
+    @pytest.mark.parametrize("limit", [0, 21])
+    def test_the_agents_per_chat_stays_within_its_bounds(self, limit):
+        with pytest.raises(ValidationError):
+            OrganizationUpdate(max_agents_per_chat=limit)
 
     @pytest.mark.security
     @pytest.mark.anyio
@@ -1609,6 +1742,7 @@ class TestWhereANewAccountStarts:
             "organization_id": company,
             "user_id": user,
             "role": "viewer",
+            "custom_role_id": None,
         }
 
     @pytest.mark.anyio
@@ -1757,12 +1891,17 @@ def test_every_setting_the_row_holds_reaches_the_response():
     the schema but not to the builder reads as its default forever - watches were
     switched on in the database and off in every console (#2301)."""
     row = _org_row(name="Acme")
+    row.require_mfa = True
+    row.chat_cost_visibility = "spend_privileged"
+    row.console_role_defaults = {}
+    row.console_notices = {"desktop_install_prompt": False, "product_notices": False}
     read = _org_read(row, member_count=1, role="owner", is_default=False)
     columns = set(Organization.__table__.columns.keys())
     shared = [name for name in OrganizationRead.model_fields if name in columns]
 
     assert shared
-    assert {name: getattr(read, name) for name in shared} == {
+    serialized = read.model_dump()
+    assert {name: serialized[name] for name in shared} == {
         name: getattr(row, name) for name in shared
     }
 
@@ -1818,3 +1957,330 @@ async def test_api_key_cannot_change_attribution_outside_its_scopes() -> None:
             key_scopes=set(),
         )
     assert org.public_agenticos_attribution is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("currency", ["PLN", None])
+async def test_saving_the_same_currency_preserves_the_frozen_quote_without_reading_rates(
+    mock_db_session, currency: str | None
+) -> None:
+    org = _org_row(name="Retained quote")
+    org.currency = currency
+    org.reporting_quote = {"currency": "PLN", "units_per_usd": "4"}
+    requester = uuid.uuid4()
+    membership = OrganizationMember(
+        organization_id=org.id, user_id=requester, role=OrgRole.OWNER.value
+    )
+    changed_rates = DeploymentSettings(
+        currency_settings=CurrencySettings(
+            default_currency="PLN", rates={"USD": "1", "PLN": "9"}
+        ).model_dump(mode="json")
+    )
+    with (
+        patch("app.services.organization.organization_repo.get_by_id", AsyncMock(return_value=org)),
+        patch("app.services.organization.member_repo.get", AsyncMock(return_value=membership)),
+        patch("app.services.organization.organization_repo.update", AsyncMock(return_value=org)),
+        patch("app.services.organization.organization_repo.set_currency", AsyncMock()) as save,
+        patch(
+            "app.services.currency.deployment_settings_repo.get",
+            AsyncMock(return_value=changed_rates),
+        ) as rates,
+    ):
+        result = await OrganizationService(mock_db_session).update(
+            org.id, OrganizationUpdate(currency=currency), requester_id=requester
+        )
+    assert result is org
+    assert result.currency == currency
+    assert result.reporting_quote == {"currency": "PLN", "units_per_usd": "4"}
+    save.assert_not_awaited()
+    rates.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "previous,selected,expected_currency,expected_rate",
+    [(None, "PLN", "PLN", "9"), ("PLN", "EUR", "EUR", "2"), ("PLN", None, "EUR", "2")],
+)
+async def test_a_real_currency_preference_change_freezes_one_current_quote(
+    mock_db_session,
+    previous: str | None,
+    selected: str | None,
+    expected_currency: str,
+    expected_rate: str,
+) -> None:
+    org = _org_row(name="Changed preference")
+    org.currency = previous
+    org.reporting_quote = {"currency": "PLN", "units_per_usd": "4"}
+    requester = uuid.uuid4()
+    membership = OrganizationMember(
+        organization_id=org.id, user_id=requester, role=OrgRole.OWNER.value
+    )
+    changed_rates = DeploymentSettings(
+        currency_settings=CurrencySettings(
+            default_currency="PLN" if previous is None else "EUR",
+            rates={"USD": "1", "PLN": "9", "EUR": "2"},
+        ).model_dump(mode="json")
+    )
+    with (
+        patch("app.services.organization.organization_repo.get_by_id", AsyncMock(return_value=org)),
+        patch("app.services.organization.member_repo.get", AsyncMock(return_value=membership)),
+        patch("app.services.organization.organization_repo.update", AsyncMock(return_value=org)),
+        patch(
+            "app.services.organization.organization_repo.set_currency", AsyncMock(return_value=org)
+        ) as save,
+        patch(
+            "app.services.currency.deployment_settings_repo.get",
+            AsyncMock(return_value=changed_rates),
+        ) as rates,
+    ):
+        result = await OrganizationService(mock_db_session).update(
+            org.id, OrganizationUpdate(currency=selected), requester_id=requester
+        )
+    assert result is org
+    save.assert_awaited_once_with(
+        mock_db_session,
+        org,
+        currency=selected,
+        reporting_quote={"currency": expected_currency, "units_per_usd": expected_rate},
+    )
+    rates.assert_awaited_once_with(mock_db_session)
+
+
+@pytest.mark.anyio
+async def test_a_new_unsupported_currency_is_refused_without_replacing_the_frozen_quote(
+    mock_db_session,
+) -> None:
+    org = _org_row(name="Unsupported preference")
+    org.currency = "PLN"
+    org.reporting_quote = {"currency": "PLN", "units_per_usd": "4"}
+    requester = uuid.uuid4()
+    membership = OrganizationMember(
+        organization_id=org.id, user_id=requester, role=OrgRole.OWNER.value
+    )
+    changed_rates = DeploymentSettings(
+        currency_settings=CurrencySettings(
+            default_currency="PLN", rates={"USD": "1", "PLN": "9"}
+        ).model_dump(mode="json")
+    )
+    with (
+        patch("app.services.organization.organization_repo.get_by_id", AsyncMock(return_value=org)),
+        patch("app.services.organization.member_repo.get", AsyncMock(return_value=membership)),
+        patch("app.services.organization.organization_repo.set_currency", AsyncMock()) as save,
+        patch(
+            "app.services.currency.deployment_settings_repo.get",
+            AsyncMock(return_value=changed_rates),
+        ) as rates,
+        pytest.raises(BadRequestError),
+    ):
+        await OrganizationService(mock_db_session).update(
+            org.id, OrganizationUpdate(currency="NOK"), requester_id=requester
+        )
+    assert org.currency == "PLN"
+    assert org.reporting_quote == {"currency": "PLN", "units_per_usd": "4"}
+    save.assert_not_awaited()
+    rates.assert_awaited_once_with(mock_db_session)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("visibility", ["org", "team", "private", None])
+async def test_member_setup_can_only_target_a_published_shared_agent(
+    mock_db_session, visibility: str | None
+) -> None:
+    from app.db.models.agent import Agent
+    from app.schemas.onboarding import MemberSetupPolicy
+
+    org = _org_row(name="Acme")
+    agent_id = uuid.uuid4()
+    requester = uuid.uuid4()
+    membership = OrganizationMember(organization_id=org.id, user_id=requester, role="admin")
+    service = OrganizationService(mock_db_session)
+    policy = MemberSetupPolicy(hide_models=True, hide_first_task=True, start_agent_id=agent_id)
+    candidate = (
+        None
+        if visibility is None
+        else Agent(id=agent_id, status="published", visibility=visibility, kind="agent")
+    )
+    with (
+        patch.object(service, "get_for_user", AsyncMock(return_value=(org, membership))),
+        patch(
+            "app.services.organization.agent_repo.get", AsyncMock(return_value=candidate)
+        ) as lookup,
+    ):
+        if visibility not in ("org", "team"):
+            with pytest.raises(BadRequestError, match="Choose a published shared agent"):
+                await service.update(
+                    org.id, OrganizationUpdate(member_setup=policy), requester_id=requester
+                )
+            assert org.member_setup is None
+        else:
+            updated = await service.update(
+                org.id, OrganizationUpdate(member_setup=policy), requester_id=requester
+            )
+            assert _org_read(updated, 1, "admin").member_setup == policy
+            cleared = await service.update(
+                org.id, OrganizationUpdate(member_setup=None), requester_id=requester
+            )
+            assert _org_read(cleared, 1, "admin").member_setup is None
+        lookup.assert_awaited_once_with(mock_db_session, agent_id, organization_id=org.id)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("available", [True, False])
+async def test_member_setup_validates_the_default_against_the_same_organizations_models(
+    mock_db_session, available: bool
+) -> None:
+    from app.db.models.credential import ModelProfile
+    from app.schemas.onboarding import MemberSetupPolicy
+
+    org = _org_row(name="Acme")
+    requester = uuid.uuid4()
+    membership = OrganizationMember(organization_id=org.id, user_id=requester, role="admin")
+    service = OrganizationService(mock_db_session)
+    model = ModelProfile(
+        id=uuid.uuid4(),
+        organization_id=org.id,
+        provider="openai",
+        model="gpt-4.1",
+        secret_id=uuid.uuid4(),
+        fallback_profile_ids=[],
+    )
+    policy = MemberSetupPolicy(hide_models=True, default_model_profile_id=model.id)
+    scoped = AsyncMock(return_value=[model] if available else [])
+    with (
+        patch.object(service, "get_for_user", AsyncMock(return_value=(org, membership))),
+        patch("app.services.organization.credential_repo.list_profiles", scoped),
+    ):
+        update = OrganizationUpdate(member_setup=policy)
+        if available:
+            result = await service.update(org.id, update, requester_id=requester)
+            assert _org_read(result, 1, "admin").member_setup == policy
+        else:
+            with pytest.raises(
+                BadRequestError, match="Choose a chat model the organization can use"
+            ):
+                await service.update(org.id, update, requester_id=requester)
+            assert org.member_setup is None
+    scoped.assert_awaited_once_with(mock_db_session, organization_id=org.id)
+
+
+class TestTheAttachmentReader:
+    """What reads documents attached to the organization's chats (#3986)."""
+
+    @staticmethod
+    async def _update(
+        org: Organization,
+        data: OrganizationUpdate,
+        *,
+        parser: AsyncMock,
+        key_scopes: frozenset[Perm] | None = None,
+    ):
+        db = MagicMock(flush=AsyncMock(), refresh=AsyncMock())
+        service = OrganizationService(db)
+        audit = AsyncMock()
+        with (
+            patch.object(
+                service, "get_for_user", new=AsyncMock(return_value=(org, MagicMock(role="owner")))
+            ),
+            patch(
+                "app.services.organization.IngestionConfigService.document_parser_service",
+                new=parser,
+            ),
+            patch("app.services.organization.record_audit", new=audit),
+        ):
+            result = await service.update(
+                org.id, data, requester_id=uuid.uuid4(), key_scopes=key_scopes
+            )
+        return result, audit
+
+    @pytest.mark.anyio
+    async def test_a_connection_is_checked_stored_and_audited(self) -> None:
+        org = _org_row(name="Acme")
+        connection = uuid.uuid4()
+        parser = AsyncMock()
+
+        result, audit = await self._update(
+            org,
+            OrganizationUpdate(
+                attachment_reader="connection", attachment_reader_connection_id=connection
+            ),
+            parser=parser,
+        )
+
+        assert (result.attachment_reader, result.attachment_reader_connection_id) == (
+            "connection",
+            connection,
+        )
+        assert parser.await_args.args[1] == connection
+        assert parser.await_args.kwargs == {"field": "attachment_reader_connection_id"}
+        details = audit.await_args.kwargs["details"]
+        assert audit.await_args.kwargs["action"] == "organization.attachment_reader_changed"
+        assert details == {"from": "builtin", "to": "connection", "connection_id": str(connection)}
+
+    @pytest.mark.anyio
+    @pytest.mark.security
+    async def test_a_keyed_connection_needs_connections_view(self) -> None:
+        """Its key does the reading, as a collection's parser's does (Codex on #3991)."""
+        settings_only = frozenset({Perm.ORG_SETTINGS})
+        keyed = uuid.uuid4()
+        choose = OrganizationUpdate(
+            attachment_reader="connection", attachment_reader_connection_id=keyed
+        )
+        parser = AsyncMock(return_value=MagicMock(id=keyed, secret_id=uuid.uuid4()))
+
+        with pytest.raises(AuthorizationError, match="connections:view"):
+            await self._update(
+                _org_row(name="Acme"), choose, parser=parser, key_scopes=settings_only
+            )
+
+        already = _org_row(name="Acme")
+        already.attachment_reader = "connection"
+        already.attachment_reader_connection_id = keyed
+        kept, _ = await self._update(already, choose, parser=parser, key_scopes=settings_only)
+        assert kept.attachment_reader_connection_id == keyed
+
+        keyless = AsyncMock(return_value=MagicMock(id=keyed, secret_id=None))
+        chosen, _ = await self._update(
+            _org_row(name="Acme"), choose, parser=keyless, key_scopes=settings_only
+        )
+        assert chosen.attachment_reader_connection_id == keyed
+
+    @pytest.mark.anyio
+    async def test_a_connection_reader_must_name_its_connection(self) -> None:
+        with pytest.raises(BadRequestError) as refused:
+            await self._update(
+                _org_row(name="Acme"),
+                OrganizationUpdate(attachment_reader="connection"),
+                parser=AsyncMock(),
+            )
+
+        assert refused.value.details["fields"][0]["field"] == "attachment_reader_connection_id"
+
+    @pytest.mark.anyio
+    async def test_leaving_a_connection_forgets_it(self) -> None:
+        org = _org_row(name="Acme")
+        org.attachment_reader = "connection"
+        org.attachment_reader_connection_id = uuid.uuid4()
+        parser = AsyncMock()
+
+        result, audit = await self._update(
+            org,
+            OrganizationUpdate(
+                attachment_reader="none", attachment_reader_connection_id=uuid.uuid4()
+            ),
+            parser=parser,
+        )
+
+        assert (result.attachment_reader, result.attachment_reader_connection_id) == ("none", None)
+        parser.assert_not_awaited()
+        audit.assert_awaited_once()
+
+    @pytest.mark.anyio
+    async def test_choosing_what_is_already_chosen_records_nothing(self) -> None:
+        result, audit = await self._update(
+            _org_row(name="Acme"),
+            OrganizationUpdate(attachment_reader="builtin"),
+            parser=AsyncMock(),
+        )
+
+        assert result.attachment_reader == "builtin"
+        audit.assert_not_awaited()

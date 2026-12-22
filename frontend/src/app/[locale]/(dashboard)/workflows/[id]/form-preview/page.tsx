@@ -18,8 +18,9 @@ export default function DraftFormPreview({ params }: { params: Promise<{ id: str
   const { id } = use(params);
   const query = useSearchParams();
   const t = useTranslations("workflows.formPage");
-  const { workflow, isLoading, error } = useWorkflow(id);
-  const { start } = useWorkflowRuns(id);
+  const common = useTranslations("common");
+  const { workflow, isLoading, error, refetch } = useWorkflow(id);
+  const { start } = useWorkflowRuns(id, false, { startFeedback: "inline" });
   const [runId, setRunId] = useState<string | null>(null);
   const graph = workflow?.draft_graph;
   const node = graph?.nodes.find(
@@ -28,16 +29,23 @@ export default function DraftFormPreview({ params }: { params: Promise<{ id: str
       (query.get("entry") === null || candidate.id === query.get("entry")),
   );
   if (isLoading) return <LoadingState variant="pending" className="mx-auto w-full max-w-xl" />;
-  if (error || !node) return <ErrorState title={t("unavailable")} />;
+  if (error)
+    return (
+      <ErrorState
+        title={t("unavailable")}
+        cta={{ label: common("retry"), onClick: () => void refetch() }}
+      />
+    );
+  if (!node) return <ErrorState title={t("unavailable")} />;
   const page = formPageOf(node.config, {
     title: t("title.placeholder"),
     submit: t("submit_label.placeholder"),
   });
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-6">
+    <div className="flex min-h-0 flex-1 flex-col gap-6 max-md:gap-4 max-md:[&_form_button[type=submit]]:min-h-11 max-md:[&_form_button[type=submit]]:w-full max-md:[&_textarea]:text-base">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Button asChild variant="ghost">
-          <Link href={`/workflows/${id}`}>
+          <Link data-phone-back href={`/workflows/${id}`}>
             <ArrowLeft className="size-4" />
             {t("back")}
           </Link>

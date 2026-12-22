@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 
-import { bindingKey, McpServerPicker } from "./mcp-server-picker";
+import { bindingKey } from "@/lib/mcp-servers";
+import { McpServerPicker } from "./mcp-server-picker";
 import { NEW_PLATFORM_BINDING } from "./platform-server-card";
 import type { McpConnectionRecord } from "@/lib/mcp-connections-api";
 import type { OrgMcpConnectionRecord } from "@/lib/org-mcp-connections-api";
@@ -41,6 +43,8 @@ function connection(overrides: Partial<OrgMcpConnectionRecord> = {}): OrgMcpConn
     allowed_tools: null,
     is_enabled: true,
     include_instructions: false,
+    mcp_apps: false,
+    mcp_app_domains: [],
     auth_type: "bearer",
     oauth_authorized: false,
     authorized: true,
@@ -66,13 +70,18 @@ function bound(connectionId: string, tools: string[] | null = null): OrgMcpServe
     account: "organization",
     connection_id: connectionId,
     allowed_tools: tools,
-    approval: "none",
+    approval: "writes",
   };
 }
 
 /** A binding to each person's own account on a catalog service. */
 function personal(catalogKey: string, tools: string[] | null = null): PersonalMcpServerRef {
-  return { account: "personal", catalog_key: catalogKey, allowed_tools: tools, approval: "none" };
+  return { account: "personal", catalog_key: catalogKey, allowed_tools: tools, approval: "writes" };
+}
+
+/** A binding somebody set to run every tool without asking. */
+function freely<T extends McpServerRef>(ref: T): T {
+  return { ...ref, approval: "none" };
 }
 
 function picker(props: {
@@ -110,6 +119,156 @@ async function settings(description = GITHUB.description) {
 }
 
 describe("McpServerPicker", () => {
+  it("warns on the card while a bound server's changes run without asking", () => {
+    const tools = [{ name: "github-create-issue", description: "Create an issue" }];
+    render(
+      picker({ connections: [connection({ last_tools: tools })], value: [freely(bound("c1"))] }),
+    );
+
+    expect(screen.getByText("Changes run unasked")).toBeInTheDocument();
+  });
+
+  it("does not warn while the bound server's changes ask first, or it only reads", () => {
+    const write = { name: "github-create-issue", description: "Create an issue" };
+    const read = { name: "github-search", description: "Search", read_only: true };
+    const { unmount } = render(
+      picker({ connections: [connection({ last_tools: [write] })], value: [bound("c1")] }),
+    );
+    expect(screen.queryByText("Changes run unasked")).toBeNull();
+    unmount();
+
+    render(
+      picker({ connections: [connection({ last_tools: [read] })], value: [freely(bound("c1"))] }),
+    );
+    expect(screen.queryByText("Changes run unasked")).toBeNull();
+  });
+
+  it("restores the original spec order when an MCP approval change is reverted", async () => {
+    const initial = [freely(bound("c1")), NEW_PLATFORM_BINDING, bound("c2")];
+    const connections = [
+      connection({
+        last_tools: [{ name: "github-create-issue", description: "Create an issue" }],
+      }),
+      connection({ id: "c2", name: "laptop", url: "https://laptop.example/mcp" }),
+    ];
+    const onChange = vi.fn();
+    function Editor() {
+      const [value, setValue] = useState<McpServerRef[]>(initial);
+      return picker({
+        connections,
+        value,
+        onChange: (next) => {
+          onChange(next);
+          setValue(next);
+        },
+      });
+    }
+    const user = userEvent.setup();
+    render(<Editor />);
+    await settings();
+
+    await user.click(screen.getByRole("button", { name: "Ask first before github-create-issue" }));
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.arrayContaining([
+        { ...initial[0], tool_approval: { "github-create-issue": "required" } },
+      ]),
+    );
+    await user.click(screen.getByRole("button", { name: "Ask first before github-create-issue" }));
+    expect(onChange).toHaveBeenLastCalledWith(initial);
+  });
+
+  it.each([false, true])(
+    "restores multiple rows in their original order (reverse: %s)",
+    async (reverse) => {
+      const initial = [bound("c1"), bound("c2"), NEW_PLATFORM_BINDING];
+      const onChange = vi.fn();
+      function Editor() {
+        const [value, setValue] = useState<McpServerRef[]>(initial);
+        return picker({
+          connections: [
+            connection(),
+            connection({ id: "c2", name: "laptop", url: "https://laptop.example/mcp" }),
+          ],
+          value,
+          onChange: (next) => {
+            onChange(next);
+            setValue(next);
+          },
+        });
+      }
+      render(<Editor />);
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("switch", { name: "Use GitHub in this agent" }));
+      await user.click(screen.getByRole("switch", { name: "Use laptop in this agent" }));
+      expect(onChange).toHaveBeenLastCalledWith([NEW_PLATFORM_BINDING]);
+      const names = ["GitHub", "laptop"];
+      if (reverse) names.reverse();
+      for (const name of names) {
+        await user.click(screen.getByRole("switch", { name: `Use ${name} in this agent` }));
+        await user.keyboard("{Escape}");
+      }
+      expect(onChange).toHaveBeenLastCalledWith(initial);
+    },
+  );
+
+  it("keeps a newly enabled row when another server's off/on batch is still open", async () => {
+    const github = { ...bound("c1"), allowed_tools: ["github-search"] };
+    const laptop = bound("c2");
+    const initial = [github, NEW_PLATFORM_BINDING];
+    const onChange = vi.fn();
+    function Editor() {
+      const [value, setValue] = useState<McpServerRef[]>(initial);
+      return picker({
+        connections: [
+          connection(),
+          connection({ id: "c2", name: "laptop", url: "https://laptop.example/mcp" }),
+        ],
+        value,
+        onChange: (next) => {
+          onChange(next);
+          setValue(next);
+        },
+      });
+    }
+    render(<Editor />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("switch", { name: "Use GitHub in this agent" }));
+    expect(onChange).toHaveBeenLastCalledWith([NEW_PLATFORM_BINDING]);
+    await user.click(screen.getByRole("switch", { name: "Use laptop in this agent" }));
+    await user.keyboard("{Escape}");
+    expect(onChange).toHaveBeenLastCalledWith([NEW_PLATFORM_BINDING, laptop]);
+    await user.click(screen.getByRole("switch", { name: "Use laptop in this agent" }));
+    expect(onChange).toHaveBeenLastCalledWith([NEW_PLATFORM_BINDING]);
+    for (const name of ["laptop", "GitHub"]) {
+      await user.click(screen.getByRole("switch", { name: `Use ${name} in this agent` }));
+      await user.keyboard("{Escape}");
+    }
+    expect(onChange).toHaveBeenLastCalledWith([...initial, laptop]);
+  });
+
+  it("honors an explicit account change while the server is switched off", async () => {
+    const onChange = vi.fn();
+    function Editor() {
+      const [value, setValue] = useState<McpServerRef[]>([bound("c1")]);
+      return picker({
+        connections: [connection()],
+        value,
+        onChange: (next) => {
+          onChange(next);
+          setValue(next);
+        },
+      });
+    }
+    render(<Editor />);
+    const user = userEvent.setup();
+    const dialog = await settings();
+    await user.click(within(dialog).getByRole("switch", { name: "Use GitHub in this agent" }));
+    await user.click(kind("personal"));
+    await user.click(within(dialog).getByRole("switch", { name: "Use GitHub in this agent" }));
+    expect(onChange).toHaveBeenLastCalledWith([personal("github")]);
+    expect(kind("personal")).toHaveAttribute("aria-checked", "true");
+  });
+
   it("names a connection after the catalog server it points at", () => {
     // The connection is called "gh" because the name is a tool prefix. Nobody
     // building an agent is looking for "gh".
@@ -200,6 +359,35 @@ describe("McpServerPicker", () => {
       within(screen.getAllByRole("group")[0] as HTMLElement).getByRole("switch"),
     );
     expect(onChange).toHaveBeenLastCalledWith([bound("c1")]);
+  });
+
+  it("restores a switched-off platform binding from its dialog and removes it explicitly", async () => {
+    const platform = { ...NEW_PLATFORM_BINDING, allowed_tools: ["list_agents"] };
+    const account = bound("c1");
+    const initial = [platform, account];
+    const onChange = vi.fn();
+    function Editor() {
+      const [value, setValue] = useState<McpServerRef[]>(initial);
+      return picker({
+        connections: [connection()],
+        value,
+        onChange: (next) => {
+          onChange(next);
+          setValue(next);
+        },
+      });
+    }
+    render(<Editor />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("switch", { name: /use agenticos in this agent/i }));
+    expect(onChange).toHaveBeenLastCalledWith([account]);
+
+    await user.click(screen.getByText(/This platform's own tools:/));
+    await user.click(screen.getByRole("button", { name: "Use it in this agent" }));
+    expect(onChange).toHaveBeenLastCalledWith(initial);
+
+    await user.click(screen.getByRole("button", { name: "Remove from this agent" }));
+    expect(onChange).toHaveBeenLastCalledWith([account]);
   });
 
   it("lets a search rule out the built-in server as it rules out the others", async () => {
@@ -508,9 +696,14 @@ describe("several connections behind one catalog entry", () => {
 
     const dialog = await settings();
 
-    expect(within(dialog).getByText("Company")).toBeVisible();
-    expect(within(dialog).getAllByText("github-oss")[0]).toBeVisible();
+    const toolsAccount = within(dialog).getByRole("combobox", {
+      name: "Account for tool settings",
+    });
+    expect(toolsAccount).toHaveTextContent("Company");
     expect(within(dialog).queryByRole("combobox", { name: /which github account/i })).toBeNull();
+    await userEvent.click(toolsAccount);
+    await userEvent.click(await screen.findByRole("option", { name: "github-oss" }));
+    expect(toolsAccount).toHaveTextContent("github-oss");
   });
 
   it("drops one account and keeps the others", async () => {
@@ -553,11 +746,12 @@ describe("several connections behind one catalog entry", () => {
     expect(onChange).toHaveBeenCalledWith([bound("c1", ["read"])]);
   });
 
-  it("keeps each tool's own approval when the binding moves to each person's own", async () => {
+  it("keeps each tool's own approval, and shows every call, when the binding moves to each person's own", async () => {
     const onChange = vi.fn();
     const one = [connection({ id: "c1", name: "gh", catalog_key: "github" })];
     const own = { tool_approval: { read: "never" as const } };
-    render(picker({ connections: one, value: [{ ...bound("c1"), ...own }], onChange }));
+    const hidden = { tool_ui_visibility: { read: "redacted" as const } };
+    render(picker({ connections: one, value: [{ ...bound("c1"), ...own, ...hidden }], onChange }));
 
     await settings();
     await userEvent.click(kind("personal"));
@@ -973,19 +1167,22 @@ describe("which of a server's tools this agent may call", () => {
     ).toBeInTheDocument();
   });
 
-  it("carries the choice across a change of account", async () => {
+  it("carries the choices across a change of account", async () => {
     const onChange = vi.fn();
     const two = [
       connection({ id: "c1", name: "gh-work", catalog_key: "github" }),
       connection({ id: "c2", name: "gh-side", catalog_key: "github" }),
     ];
-    render(picker({ connections: two, value: [bound("c1", ["search"])], onChange }));
+    const hidden = { tool_ui_visibility: { search: "private" as const } };
+    render(
+      picker({ connections: two, value: [{ ...bound("c1", ["search"]), ...hidden }], onChange }),
+    );
 
     await settings();
     await userEvent.click(screen.getByRole("combobox", { name: /which github account/i }));
     await userEvent.click(await screen.findByRole("option", { name: "gh-side" }));
 
-    expect(onChange).toHaveBeenCalledWith([bound("c2", ["search"])]);
+    expect(onChange).toHaveBeenCalledWith([{ ...bound("c2", ["search"]), ...hidden }]);
   });
 
   it("cannot be opened by a viewer who cannot edit", async () => {
@@ -1014,6 +1211,7 @@ describe("a server's settings", () => {
     );
   const mount = (
     props: Partial<{
+      connections: OrgMcpConnectionRecord[];
       value: McpServerRef[];
       onChange: (next: McpServerRef[]) => void;
       onConnectOwn: (entry: McpCatalogEntry) => void;
@@ -1022,7 +1220,7 @@ describe("a server's settings", () => {
   ) =>
     render(
       <McpServerPicker
-        connections={[]}
+        connections={props.connections ?? []}
         catalog={[NOTION]}
         value={props.value ?? []}
         onChange={props.onChange ?? vi.fn()}
@@ -1060,11 +1258,10 @@ describe("a server's settings", () => {
 
   it("writes the approval chosen per group onto the binding", async () => {
     const onChange = vi.fn();
-    mount({ value: [personal("notion")], onChange });
+    mount({ value: [freely(personal("notion"))], onChange });
 
     await settings("Pages.");
     await userEvent.click(screen.getByRole("combobox", { name: "Approval for Changes things" }));
-    // Nothing asks by default, so the choice worth recording is asking.
     await userEvent.click(await screen.findByRole("option", { name: "Ask first" }));
 
     expect(onChange).toHaveBeenCalledWith([{ ...personal("notion"), approval: "writes" }]);
@@ -1089,7 +1286,7 @@ describe("a server's settings", () => {
     // a map in another order, or an empty one the API leaves out, never settles.
     const onChange = vi.fn();
     const asked: PersonalMcpServerRef = {
-      ...personal("notion"),
+      ...freely(personal("notion")),
       tool_approval: { "notion-search": "required" },
     };
     mount({ value: [asked], onChange });
@@ -1105,7 +1302,7 @@ describe("a server's settings", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Ask first before notion-search" }));
     const [[cleared]] = onChange.mock.lastCall as [PersonalMcpServerRef[]];
-    expect(cleared).toEqual(personal("notion"));
+    expect(cleared).toEqual(freely(personal("notion")));
     expect("tool_approval" in cleared!).toBe(false);
   });
 
@@ -1116,7 +1313,13 @@ describe("a server's settings", () => {
       <McpServerPicker
         connections={[gh]}
         catalog={[NOTION]}
-        value={[{ ...personal("notion"), approval: "all", tool_approval: { fetch: "never" } }]}
+        value={[
+          {
+            ...personal("notion"),
+            approval: "all",
+            tool_approval: { fetch: "never" },
+          },
+        ]}
         onChange={onChange}
         onTools={vi.fn()}
         onConnect={vi.fn()}
@@ -1127,8 +1330,55 @@ describe("a server's settings", () => {
     await userEvent.click(kind("organization"));
 
     expect(onChange).toHaveBeenCalledWith([
-      { ...bound("c1"), approval: "all", tool_approval: { fetch: "never" } },
+      {
+        ...bound("c1"),
+        approval: "all",
+        tool_approval: { fetch: "never" },
+      },
     ]);
+  });
+
+  it.each([
+    ["notion-search", "notion-create-pages"],
+    ["notion-create-pages", "notion-search"],
+  ])(
+    "writes who sees each tool's calls sorted, and absent once all are shown, %s hidden first",
+    async (first, second) => {
+      const onChange = vi.fn();
+      const org = connection({ id: "o1", catalog_key: "notion", last_tools: READS });
+      const hidden: OrgMcpServerRef = {
+        ...bound("o1"),
+        tool_ui_visibility: { [first]: "private" },
+      };
+      mount({ connections: [org], value: [hidden], onChange });
+
+      await settings("Pages.");
+      await userEvent.click(
+        screen.getByRole("button", { name: `Who sees the calls of ${second}` }),
+      );
+      await userEvent.click(await screen.findByRole("menuitemradio", { name: "Nothing" }));
+      const [[written]] = onChange.mock.lastCall as [OrgMcpServerRef[]];
+      expect(JSON.stringify(written!.tool_ui_visibility)).toBe(
+        JSON.stringify({ "notion-create-pages": "private", "notion-search": "private" }),
+      );
+
+      await userEvent.click(screen.getByRole("button", { name: `Who sees the calls of ${first}` }));
+      await userEvent.click(await screen.findByRole("menuitemradio", { name: "Everything" }));
+      const [[cleared]] = onChange.mock.lastCall as [OrgMcpServerRef[]];
+      expect(cleared).toEqual(bound("o1"));
+      expect("tool_ui_visibility" in cleared!).toBe(false);
+    },
+  );
+
+  it("offers no choice of who sees the calls of each person's own account", async () => {
+    mount({ value: [personal("notion")] });
+
+    await settings("Pages.");
+
+    expect(
+      screen.getByRole("button", { name: "Ask first before notion-search" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Who sees the calls of/ })).toBeNull();
   });
 
   it("connects another of the reader's own accounts, and counts the ones it reaches", async () => {

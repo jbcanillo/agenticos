@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -167,9 +168,13 @@ describe("the OAuth callback", () => {
  * half - and read back here.
  */
 describe("where the OAuth callback lands", () => {
-  async function signIn() {
+  async function signIn(isNewUser = false) {
     searchParams.set("code", "one-time");
-    vi.mocked(apiClient.post).mockResolvedValue({ user: arriving, access_token: "t-new" });
+    vi.mocked(apiClient.post).mockResolvedValue({
+      user: arriving,
+      access_token: "t-new",
+      is_new_user: isNewUser,
+    });
     render(
       <QueryClientProvider client={client}>
         <CallbackPage />
@@ -178,6 +183,19 @@ describe("where the OAuth callback lands", () => {
     await waitFor(() => expect(replace).toHaveBeenCalled());
     return vi.mocked(replace).mock.calls[0]?.[0];
   }
+
+  it.each([null, "/invitations/pending?flow=0123456789abcdef0123456789abcdef"])(
+    "starts a newly created OAuth account in onboarding, or first in the invitation %s",
+    async (returnTo) => {
+      rememberReturnTo(returnTo);
+      expect(await signIn(true)).toBe(
+        returnTo
+          ? "/invitations/pending?flow=0123456789abcdef0123456789abcdef"
+          : "/onboarding?welcome=1&entry=account",
+      );
+      expect(window.sessionStorage.getItem("oauthReturnTo")).toBeNull();
+    },
+  );
 
   it("resumes the deep link the visitor was headed to", async () => {
     rememberReturnTo("/agents/a-1");
@@ -247,6 +265,28 @@ describe("the magic link", () => {
     await waitFor(() => expect(replace).toHaveBeenCalledWith("/chat"));
   });
 
+  it("sends an account whose old password the link ended to set one, after a second factor", async () => {
+    searchParams.set("token", "m-1");
+    vi.mocked(apiClient.post)
+      .mockResolvedValueOnce({ mfa_required: true, challenge: "pending" })
+      .mockResolvedValueOnce({
+        access_token: "t-new",
+        return_to: "/agents/a-1",
+        password_cleared: true,
+      });
+    vi.mocked(apiClient.get).mockResolvedValue(arriving);
+    mountOver(<MagicLinkPage />);
+
+    await userEvent.type(await screen.findByRole("textbox"), "123456");
+    await userEvent.click(screen.getByRole("button", { name: "verify" }));
+
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/forgot-password"));
+    expect(apiClient.post).toHaveBeenLastCalledWith("/auth/mfa/verify", {
+      challenge: "pending",
+      code: "123456",
+    });
+  });
+
   it("refuses a path the token should never have carried", async () => {
     // Belt and braces: the request refuses these before signing one, so this is
     // about the landing making its own judgement rather than trusting the
@@ -281,4 +321,17 @@ describe("the dashboard guard", () => {
     expect(client.getQueryData(["sessions", "list", 0])).toBeUndefined();
     expect(useConversationStore.getState().currentConversationId).toBeNull();
   });
+});
+
+it("names password recovery accurately on an incomplete magic link", () => {
+  mountOver(<MagicLinkPage />);
+  expect(screen.getByRole("link", { name: "resetPassword" })).toHaveAttribute(
+    "href",
+    "/forgot-password",
+  );
+  expect(screen.getByRole("link", { name: "signInWithPassword" })).toHaveAttribute(
+    "href",
+    "/login",
+  );
+  expect(apiClient.post).not.toHaveBeenCalled();
 });

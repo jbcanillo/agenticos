@@ -314,3 +314,22 @@ class TestLoggingConfiguration:
         monkeypatch.setenv("LOG_LEVEL", "DEBIG")
         with pytest.raises(ValidationError, match="LOG_LEVEL"):
             Settings(_env_file=None)
+
+
+@pytest.mark.security
+def test_official_chatgpt_plan_usage_requires_a_persistent_installation_uuid() -> None:
+    from uuid import uuid4
+
+    assert not Settings().OPENAI_CHATGPT_PLAN_USAGE_ENABLED
+    with pytest.raises(ValidationError, match="OPENAI_CHATGPT_HOST_ID"):
+        Settings(OPENAI_CHATGPT_PLAN_USAGE_ENABLED=True, OPENAI_CHATGPT_HOST_ID=None)
+    host = uuid4()
+    configured = Settings(OPENAI_CHATGPT_PLAN_USAGE_ENABLED=True, OPENAI_CHATGPT_HOST_ID=host)
+    assert host == configured.OPENAI_CHATGPT_HOST_ID
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_a_docling_result_cap_below_one_megabyte_is_refused(bad: int) -> None:
+    """Zero would refuse every Docling document, text-only ones included."""
+    with pytest.raises(ValidationError):
+        Settings(DOCLING_MAX_RESULT_MB=bad)

@@ -124,7 +124,7 @@ export function CurlImport({
         {t("curlImport")}
       </Button>
       <Dialog open={open && !storing} onOpenChange={(next) => !next && close()}>
-        <DialogContent className={DIALOG_FORM}>
+        <DialogContent data-workflow-fields className={DIALOG_FORM}>
           <DialogHeader>
             <DialogTitle>{t("curlTitle")}</DialogTitle>
             <DialogDescription>
@@ -149,7 +149,7 @@ export function CurlImport({
           ) : (
             <p className="border-border flex gap-2 rounded-lg border px-3 py-2.5 text-sm">
               <KeyRound className="mt-0.5 size-4 shrink-0" />
-              {can(Perm.secretsEdit)
+              {can(Perm.secretsCreate)
                 ? t("curlCredential", { kind: lifted.credential.kind })
                 : t("curlCredentialNoRight", { kind: lifted.credential.kind })}
             </p>
@@ -163,7 +163,7 @@ export function CurlImport({
                 {t("curlImportAction")}
               </Button>
             ) : (
-              can(Perm.secretsEdit) && (
+              can(Perm.secretsCreate) && (
                 <Button onClick={() => setStoring(true)}>{t("curlStore")}</Button>
               )
             )}

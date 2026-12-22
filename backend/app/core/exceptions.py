@@ -104,6 +104,13 @@ class AuthenticationError(AppException):
     status_code = 401
 
 
+class MfaPolicyError(AuthenticationError):
+    """The authenticated session needs a second factor to access this surface."""
+
+    status_code = 403
+    code = "MFA_REQUIRED"
+
+
 class AuthorizationError(AppException):
     """Authorization failed - insufficient permissions (403)."""
 
@@ -123,12 +130,45 @@ class AccessRequestableError(AuthorizationError):
     code = "ACCESS_REQUESTABLE"
 
 
+class StepUpRequiredError(AuthorizationError):
+    """The action needs the person to prove who they are again first (403).
+
+    `details["method"]` says how: `password` - type it again, through
+    `POST /auth/step-up` - or `sign_in` - sign in again, for an account with no
+    password of its own here. `details["within_minutes"]` is how long the proof
+    lasts.
+    """
+
+    message = "Confirm it's you to continue"
+    code = "STEP_UP_REQUIRED"
+
+
+class EmailConfirmationRequiredError(AuthorizationError):
+    """This deployment admits only accounts whose address was confirmed (403).
+
+    A sign-in link confirms it; a refused password sign-in mails one.
+    """
+
+    message = "Confirm your email address to continue. Open the sign-in link sent to it."
+    code = "EMAIL_CONFIRMATION_REQUIRED"
+
+
 class RateLimitError(AppException):
     """Rate limit exceeded (429)."""
 
     message = "Rate limit exceeded"
     code = "RATE_LIMIT_EXCEEDED"
     status_code = 429
+
+
+class EnvironmentCapacityError(RateLimitError):
+    """Environment admission was refused before the requested GUI action started."""
+
+    message = (
+        "The sandbox host has reached its session limit. Ask an administrator to release "
+        "an unused session or increase capacity, then open it again."
+    )
+    code = "ENVIRONMENT_CAPACITY_REACHED"
 
 
 class ConcurrentChangeError(AppException):
@@ -173,6 +213,22 @@ class BadRequestError(AppException):
     message = "Bad request"
     code = "BAD_REQUEST"
     status_code = 400
+
+
+class NoSpendingLimitError(BadRequestError):
+    """A run with no member behind it has neither an agent budget nor an organization cap (400).
+
+    The message is what a customer may read; `details` names the agent for the log.
+    """
+
+    message = "This line is not answering right now."
+    code = "NO_SPENDING_LIMIT"
+
+
+class EmbeddingBudgetError(BadRequestError):
+    """Embedding policy refusal; replay cannot repair missing price or usage."""
+
+    code = "EMBEDDING_BUDGET_UNVERIFIABLE"
 
 
 class PaymentRequiredError(AppException):

@@ -60,9 +60,9 @@ describe("readPublicConfig", () => {
   });
 
   it.each(["abc", "0", "-5", "", "NaN"])(
-    "falls back to 10 MB when the ceiling is %j, rather than refusing every file",
+    "falls back to 100 MB when the ceiling is %j, rather than refusing every file",
     (raw) => {
-      expect(readPublicConfig({ CHAT_MAX_UPLOAD_SIZE_MB: raw }).chatMaxUploadSizeMb).toBe(10);
+      expect(readPublicConfig({ CHAT_MAX_UPLOAD_SIZE_MB: raw }).chatMaxUploadSizeMb).toBe(100);
     },
   );
 
@@ -90,8 +90,8 @@ describe("readPublicConfig", () => {
     expect(readPublicConfig({ OAUTH_PROVIDERS: "" }).oauthProviders).toEqual([]);
   });
 
-  it("offers Google when no provider list is set at all", () => {
-    expect(readPublicConfig({}).oauthProviders).toEqual(["google"]);
+  it("permits all supported configured sign-ins when no display filter is set", () => {
+    expect(readPublicConfig({}).oauthProviders).toEqual(["google", "oidc", "ldap", "kerberos"]);
   });
 
   it("accepts the generic OIDC provider, which has no mark of its own (#1419)", () => {

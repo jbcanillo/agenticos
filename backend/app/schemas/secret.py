@@ -5,14 +5,29 @@ and four characters, and there is deliberately no endpoint that returns a
 plaintext - reading one is the runtime's privilege, not a client's.
 """
 
-from typing import Literal
+from datetime import datetime
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import AfterValidator, Field, SecretStr, model_validator
 
-from app.core.secret_kinds import SecretKind, SecretKindInfo, TypedSecret
+from app.core.secret_kinds import (
+    MAX_SECRET_ENDPOINTS,
+    SecretKind,
+    SecretKindInfo,
+    TypedSecret,
+    stored_endpoint,
+)
 from app.schemas.base import BaseSchema, TimestampSchema
 from app.schemas.resource_grant import VisibilityLiteral
+
+StoredEndpoint = Annotated[str, Field(max_length=2048), AfterValidator(stored_endpoint)]
+
+_ENDPOINTS_HELP = (
+    "Base URLs a member may point this key at - a gateway, a self-hosted model server, "
+    "a sandbox service. A provider's own API needs none. A request goes out with the key "
+    "only under one of these, path prefix included, and they change only with the value."
+)
 
 
 class SecretCreate(BaseSchema):
@@ -44,6 +59,9 @@ class SecretCreate(BaseSchema):
             "org: everybody in this organization"
         ),
     )
+    endpoints: list[StoredEndpoint] = Field(
+        default_factory=list, max_length=MAX_SECRET_ENDPOINTS, description=_ENDPOINTS_HELP
+    )
 
 
 class SecretReferenceRead(BaseSchema):
@@ -68,6 +86,14 @@ class SecretUpdate(BaseSchema):
     value: TypedSecret | None = Field(
         default=None, description="A replacement value of the same kind"
     )
+    endpoints: list[StoredEndpoint] | None = Field(
+        default=None,
+        max_length=MAX_SECRET_ENDPOINTS,
+        description=(
+            f"{_ENDPOINTS_HELP} Sent only with `value`; omitted, a new value keeps the "
+            "endpoints the key had."
+        ),
+    )
 
 
 # Long enough for the address ChatGPT redirects to, code and state included;
@@ -87,23 +113,54 @@ class OpenAICodexSignIn(BaseSchema):
     )
 
 
-class OpenAICodexSecretCreate(BaseSchema):
+class OpenAICodexDeviceSignIn(BaseSchema):
+    """A ChatGPT device code: no address to paste back."""
+
+    state: str = Field(description="Send back as `device_state` once the code is approved")
+    user_code: str = Field(description="The code to enter on `verification_url`")
+    verification_url: str
+    interval_seconds: int = Field(description="Poll no more often than this")
+
+
+class OpenAICodexDevicePoll(BaseSchema):
+    """Whether ChatGPT approved the device code yet."""
+
+    authorized: bool
+
+
+class _OneCodexProof(BaseSchema):
+    """Exactly one way to prove the sign-in finished: a pasted address or a device code."""
+
+    callback_url: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=_MAX_CALLBACK_URL,
+        description="The whole address the sign-in ended on, with its `code` and `state`",
+    )
+    device_state: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="The `state` of an approved device sign-in",
+    )
+
+    @model_validator(mode="after")
+    def _exactly_one(self) -> Self:
+        if (self.callback_url is None) == (self.device_state is None):
+            raise ValueError("Send either callback_url or device_state")
+        return self
+
+
+class OpenAICodexSecretCreate(_OneCodexProof):
     """Finish a ChatGPT sign-in and store it as a new secret."""
 
     name: str = Field(min_length=1, max_length=128)
     description: str | None = Field(default=None, max_length=1000)
     visibility: VisibilityLiteral = Field(default="private")
-    callback_url: str = Field(
-        min_length=1,
-        max_length=_MAX_CALLBACK_URL,
-        description="The whole address the sign-in ended on, with its `code` and `state`",
-    )
 
 
-class OpenAICodexSecretReconnect(BaseSchema):
+class OpenAICodexSecretReconnect(_OneCodexProof):
     """Finish a ChatGPT sign-in and put it in place of an existing one."""
-
-    callback_url: str = Field(min_length=1, max_length=_MAX_CALLBACK_URL)
 
 
 class SecretPurposeRead(BaseSchema):
@@ -156,6 +213,7 @@ class SecretRead(BaseSchema, TimestampSchema):
     owner_email: str | None = Field(
         default=None, description="Whose key it is, when it belongs to one person"
     )
+    endpoints: list[str] = Field(default_factory=list, description=_ENDPOINTS_HELP)
     created_by_user_id: UUID | None = Field(
         default=None,
         description=(
@@ -190,11 +248,142 @@ class SecretRead(BaseSchema, TimestampSchema):
     )
 
 
+class SecretUpdateRead(SecretRead):
+    """A saved secret, plus what the request knows of the authorization a rotation replaced."""
+
+    previous_authorization: Literal["revoking", "kept"] | None = Field(
+        default=None,
+        description=(
+            "Set when a Dropbox credential's refresh token changed: `revoking` - a job "
+            "asks Dropbox to revoke the earlier authorization once this change is saved, "
+            "and the organization's admins are told if Dropbox never confirms; `kept` - "
+            "another credential here holds it"
+        ),
+    )
+
+
+_NONCE_PATTERN = r"^[A-Za-z0-9_-]+$"
+
+
+class DropboxRedirectUri(BaseSchema):
+    """The address Dropbox sends the browser back to, to register on the app."""
+
+    redirect_uri: str = Field(
+        description="Add exactly this under OAuth 2 -> Redirect URIs in the Dropbox App Console"
+    )
+    accepted_by_dropbox: bool = Field(
+        description="False when Dropbox will refuse it: it takes http only for localhost"
+    )
+
+
+class DropboxAuthorizeCreate(BaseSchema):
+    """Start authorizing a new Dropbox credential."""
+
+    browser_nonce: str = Field(
+        min_length=43,
+        max_length=128,
+        pattern=_NONCE_PATTERN,
+        description="Held by the browser in a cookie; the callback must present it again",
+    )
+    app_key: str = Field(pattern=r"^[A-Za-z0-9]{1,64}$")
+    app_secret: SecretStr = Field(min_length=8, max_length=256)
+    name: str = Field(min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=1000)
+    visibility: VisibilityLiteral = Field(default="private")
+
+
+class DropboxAuthorizeReconnect(BaseSchema):
+    """Start authorizing an existing Dropbox credential again."""
+
+    browser_nonce: str = Field(min_length=43, max_length=128, pattern=_NONCE_PATTERN)
+
+
+class DropboxAuthorizationStart(BaseSchema):
+    """Where to send the person to approve the app at Dropbox."""
+
+    authorization_url: str
+
+
+class DropboxAuthorizationCallback(BaseSchema):
+    """What Dropbox redirected the browser back with, and the nonce that started it."""
+
+    state: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    code: str = Field(min_length=1, max_length=512)
+    browser_nonce: str = Field(min_length=43, max_length=128, pattern=_NONCE_PATTERN)
+
+
+_HOLD_PATTERN = r"^[A-Za-z0-9_-]{43}$"
+
+
+class DropboxAuthorizationResult(BaseSchema):
+    """What a finished authorization left."""
+
+    credential: SecretRead | None = Field(
+        default=None, description="The renewed credential; null for a new one, which is on hold"
+    )
+    hold: str | None = Field(
+        default=None,
+        description=(
+            "Set for a new credential: the reference to its grant on hold, which the "
+            "console keeps in an HttpOnly cookie and presents again to save or discard it"
+        ),
+    )
+    previous_authorization: Literal["revoking", "kept"] | None = Field(
+        default=None,
+        description=(
+            "`revoking`: a job asks Dropbox to revoke the earlier authorization once the "
+            "renewal is saved, and the organization's admins are told if Dropbox never "
+            "confirms. `kept`: another credential here holds it"
+        ),
+    )
+
+
+class DropboxHeldRead(BaseSchema):
+    """What was typed before authorizing, to fill the form in again. Nothing secret."""
+
+    name: str
+    description: str | None
+    visibility: VisibilityLiteral
+    app_key: str
+    hold_id: str = Field(
+        description="Names this hold; send it back with the save so the form cannot store another"
+    )
+    expires_at: datetime
+
+
+class DropboxHeldReference(BaseSchema):
+    """The browser's reference to a held authorization."""
+
+    hold: str = Field(pattern=_HOLD_PATTERN)
+
+
+class DropboxHeldSelection(DropboxHeldReference):
+    """The reference and the authorization displayed by the dialog."""
+
+    hold_id: str = Field(pattern=r"^[A-Za-z0-9_-]{16,64}$")
+
+
+class DropboxHeldSave(DropboxHeldSelection):
+    """Store the grant on hold as a new credential, named and shared as chosen now."""
+
+    name: str = Field(min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=1000)
+    visibility: VisibilityLiteral = Field(default="private")
+
+
 class SecretSummary(SecretRead):
-    """Safe vault metadata with this caller's effective actions."""
+    """Safe vault metadata with this caller's effective actions.
+
+    Owner and creator IDs, emails and the creator's avatar are null when
+    the caller lacks members:view.
+    """
 
     can_edit: bool = Field(
-        default=False, description="Whether this caller may rotate, delete or share this secret"
+        default=False,
+        description="Whether this caller may edit metadata, delete or share this secret",
+    )
+    can_rotate: bool = Field(
+        default=False, description="Whether this caller may replace the secret's credential"
     )
 
 
@@ -208,3 +397,29 @@ class SecretKindList(BaseSchema):
 
     items: list[SecretKindInfo]
     total: int
+
+
+class ChatGPTPlanSignIn(BaseSchema):
+    """Open official consent, then paste its 127.0.0.1:1455 loopback callback."""
+
+    authorization_url: str
+
+
+class ChatGPTPlanCreate(BaseSchema):
+    """Store an owner-bound official application grant after consent."""
+
+    name: str = Field(min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=1000)
+    visibility: Literal["private"] = "private"
+    callback_url: str = Field(min_length=1, max_length=_MAX_CALLBACK_URL)
+
+
+class ChatGPTPlanReconnect(BaseSchema):
+    callback_url: str = Field(min_length=1, max_length=_MAX_CALLBACK_URL)
+
+
+class ChatGPTPlanComplete(BaseSchema):
+    """A stored grant may retain registration without consent to spend plan tokens."""
+
+    connection: SecretRead
+    plan_usage_granted: bool

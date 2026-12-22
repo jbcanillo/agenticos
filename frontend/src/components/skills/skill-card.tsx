@@ -1,12 +1,16 @@
 "use client";
 
+import { PhoneResourceRow, PhoneResourceIcon } from "@/components/ui/phone-resource-row";
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
+
 import Link from "next/link";
-import { Tag } from "lucide-react";
+import { RESOURCE_CARD_TRIGGER } from "@/components/ui/resource-card";
+import { BookOpen, Tag } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { Badge, BlankPeek, Card, DocPeek, TextPeek } from "@/components/ui";
+import { Badge, BlankPeek, ResourceCard, DocPeek, TextPeek } from "@/components/ui";
 import { AddToAgent } from "@/components/agents/add-to-agent";
 import { UsedBy } from "@/components/agents/used-by";
-import { AudienceChip } from "@/components/sharing/audience-chip";
+import { AudienceChip, useAudienceAccess } from "@/components/sharing/audience-chip";
 import type { SkillSummary } from "@/types/providers";
 import { categoryLabel } from "@/components/skills/category-input";
 import { ROUTES } from "@/lib/constants";
@@ -19,16 +23,31 @@ interface SkillCardProps {
 /** Preview, usage and the next action, with concise metadata beside the action. */
 export function SkillCard({ skill, onOpen }: SkillCardProps) {
   const t = useTranslations("skills");
+  const access = useAudienceAccess(skill.visibility, skill.shared_groups);
+  if (usePhoneLayout()) {
+    return (
+      <PhoneResourceRow
+        name={skill.name}
+        href={ROUTES.SKILL_DETAIL(skill.id)}
+        access={access}
+        avatar={
+          <PhoneResourceIcon>
+            <BookOpen />
+          </PhoneResourceIcon>
+        }
+      />
+    );
+  }
   const preview = (
     <>
       <DocPeek
         sheets={skill.file_count}
         badge={skill.file_count > 0 ? t("moreFiles", { count: skill.file_count }) : undefined}
-        className="h-32 max-sm:hidden"
+        className="h-32"
       >
         {skill.excerpt ? <TextPeek source={skill.excerpt} /> : <BlankPeek />}
       </DocPeek>
-      <span className="flex w-full flex-1 flex-col gap-1.5 p-4">
+      <span className="flex w-full min-w-0 flex-1 flex-col gap-1.5 p-5">
         <span className="flex min-w-0 flex-wrap items-center gap-2">
           <span
             className="text-foreground max-w-full truncate text-base font-semibold"
@@ -43,36 +62,34 @@ export function SkillCard({ skill, onOpen }: SkillCardProps) {
             </Badge>
           )}
         </span>
-        <span className="text-foreground/85 line-clamp-2 min-h-10 text-sm leading-relaxed">
+        <span className="text-foreground/85 line-clamp-3 min-h-16 text-sm leading-relaxed">
           {skill.description}
         </span>
       </span>
     </>
   );
   return (
-    <Card className="peek-card group hover:border-foreground/20 flex flex-col overflow-hidden">
+    <ResourceCard className="peek-card group isolate overflow-hidden p-0">
       {onOpen ? (
         <button
           type="button"
+          data-press-feedback="quiet"
           onClick={onOpen}
-          className="flex w-full flex-1 flex-col rounded-[inherit] text-left focus-visible:outline-offset-[-2px]"
+          className={RESOURCE_CARD_TRIGGER}
         >
           {preview}
         </button>
       ) : (
-        <Link
-          href={ROUTES.SKILL_DETAIL(skill.id)}
-          className="flex w-full flex-1 flex-col rounded-[inherit] text-left focus-visible:outline-offset-[-2px]"
-        >
+        <Link href={ROUTES.SKILL_DETAIL(skill.id)} className={RESOURCE_CARD_TRIGGER}>
           {preview}
         </Link>
       )}
       <UsedBy
         agents={skill.used_by}
         drafted={skill.drafted_by}
-        className="text-foreground/85 mx-4 mb-3 gap-2"
+        className="text-foreground/85 mx-5 mb-4 gap-2"
       />
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-4">
         <div className="text-muted-foreground flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs">
           {skill.category !== null && (
             <span className="inline-flex items-center gap-1">
@@ -86,9 +103,9 @@ export function SkillCard({ skill, onOpen }: SkillCardProps) {
           resource={{ kind: "skill", id: skill.id }}
           name={skill.name}
           has={skill.used_by?.map((usage) => usage.id)}
-          className="h-8 shrink-0"
+          className="relative z-10 ml-auto h-8 shrink-0"
         />
       </div>
-    </Card>
+    </ResourceCard>
   );
 }

@@ -16,7 +16,6 @@ vi.mock("@/hooks", () => ({
     agents: [{ id: "a1", name: "Architect", slug: "architect", has_avatar: false }],
   }),
 }));
-vi.mock("@/stores", () => ({ useArchitectMarkStore: () => false }));
 
 const PERIOD: Period = { preset: "30d", from: "2026-09-14", to: "2026-10-13" };
 
@@ -88,6 +87,27 @@ describe("the approvals card", () => {
     const row = screen.getByRole("listitem");
     expect(row).toHaveTextContent("for Ana (unverified) · waiting");
     expect(row).not.toHaveTextContent("kacper@example.com");
+  });
+
+  it("adds the masked handle beside a customer's unverified name", () => {
+    renderWidget({
+      approvals: [
+        approval({
+          triggered_by_email: null,
+          asked_in_chat: {
+            platform: "whatsapp",
+            name: "Ana",
+            bot_name: "Support",
+            handle: "+48 *** *** 800",
+          },
+        }),
+      ],
+      total: 1,
+    });
+
+    expect(screen.getByRole("listitem")).toHaveTextContent(
+      "for Ana (unverified, +48 *** *** 800) · waiting",
+    );
   });
 
   it("names the delegate asking, an unnamed run's agent, and a tool nobody catalogued", () => {

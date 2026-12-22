@@ -17,6 +17,12 @@ Finish OAuth in the browser and select the intended organization and scopes.
 Settings → MCP clients lists client-specific connection commands. The plugin
 contains no fixed server address. See [MCP](../mcp.md) for access and approval rules.
 
+Beyond building, the tools operate the rest of the console: table views, imports
+and archiving, record comments, tasks, project files and links, sharing with people and groups,
+apps, agent budgets, groups and roles, the approval queue, a service's sign-in
+link and the person's agenda. The [tool table](../mcp.md#agenticos-as-an-mcp-server)
+lists each with the permission it needs.
+
 The baseline was tested on 1.82.2. New dependency, quality and bundle tools use
 MCP contract 1, advertised by `get_platform_context`. A server without it can
 still use its existing tools. The client must discover features and scopes;
@@ -32,7 +38,7 @@ bundles are examples, not the limit of supported use cases.
 
 Model profiles can reference existing vault IDs. `list_secret_references` exposes
 only accessible names, IDs, kinds and purposes; it omits values and hints.
-Embedding endpoint discovery identifies local services. `get_setup_link` hands
+Embedding endpoint discovery identifies service connections. `get_setup_link` hands
 credential entry and OAuth consent back to the person's own console session.
 Never paste a credential or OAuth callback into the conversation or a bundle.
 

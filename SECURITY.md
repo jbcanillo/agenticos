@@ -8,7 +8,7 @@
 
 ## Reporting a vulnerability
 
-Email: **kacper.wlodarczyk@vstorm.co** (or open a private security advisory on the repo). Please include:
+Report vulnerabilities through a [private security advisory](https://github.com/vstorm-co/agenticos/security/advisories/new). Do not post exploit details in public issues. Please include:
 
 - Affected version / commit
 - Steps to reproduce
@@ -39,7 +39,8 @@ the images ship and their licences are [Licences](docs/licenses.md).
 - [ ] Review the rate limits on every public surface — the embed widget's
       messages-per-visitor limit and each channel bot's per-sender
       `rate_limit_rpm`. The console's own routes are not metered, except writes to
-      Virtual Tables, which count against `RATE_LIMIT_TABLE_WRITES_PER_MINUTE`.
+      Virtual Tables, which count against `RATE_LIMIT_TABLE_WRITES_PER_MINUTE`, and
+      record comments and memory claims and notes, held to 20 and 30 a minute per member.
 - [ ] Review the Virtual Tables limits (`TABLES_MAX_PER_ORGANIZATION`,
       `TABLES_MAX_RECORDS_PER_TABLE`, `TABLES_MAX_RECORD_BYTES`) and the retention of
       their receipts, outbox and history (`TABLES_RECEIPT_TTL_HOURS`,
@@ -56,6 +57,6 @@ the images ship and their licences are [Licences](docs/licenses.md).
 
 ## Known limitations
 
-- **No 2FA / MFA** out of the box.
-- **No SAML / OIDC** beyond Google OAuth. Enterprise SSO needs custom IdP integration.
+- **MFA:** no built-in second factor for local passwords. With generic OIDC SSO, enforce MFA at your identity provider.
+- **SSO:** generic OIDC discovery (authorization code with PKCE), Google OAuth, LDAP and Kerberos are supported. Native SAML and SCIM are not supported; see [Directory](docs/directory.md).
 - **No automatic PII redaction** in logs — be careful what you log.

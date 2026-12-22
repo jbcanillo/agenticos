@@ -4,6 +4,7 @@ import { useCallback, useMemo } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { toastDone } from "@/lib/toast";
 import { agentListParams, canonicalFacet } from "@/lib/agent-facets";
 import { hasResource, withResource, type AgentResourceRef } from "@/lib/agent-spec";
 import { apiClient } from "@/lib/api-client";
@@ -18,10 +19,13 @@ import { useCapabilityGuide } from "./use-capability-guide";
 import type { Visibility } from "@/types/sharing";
 import type {
   Agent,
+  AgentCallerList,
   AgentCeiling,
   AgentDetail,
+  AgentDraftDiscard,
   AgentDraftUpdate,
   AgentList,
+  AgentPublished,
   AgentSpec,
   AgentVersion,
   AgentVersionDetail,
@@ -39,6 +43,12 @@ import type {
 export interface PromoteSpecialist {
   specialist: SpecialistSpec;
   fallbackModelProfileId: string | null;
+}
+
+/** What publishing sends: an optional note, and the callers to move onto the new version. */
+export interface PublishRequest {
+  note?: string | null;
+  updateCallers?: string[];
 }
 
 /**
@@ -123,11 +133,13 @@ export function useAgents({
   enabled = true,
   categories = [],
   tags = [],
+  projectId = null,
 }: {
   includeArchived?: boolean;
   enabled?: boolean;
   categories?: string[];
   tags?: string[];
+  projectId?: string | null;
 } = {}) {
   const tErrors = useTranslations("errors");
   const t = useTranslations("agents");
@@ -140,12 +152,15 @@ export function useAgents({
   const facetTags = canonicalFacet(tags);
 
   const { data, isLoading, isFetching, error, refetch } = useQuery({
-    queryKey: qk.agents.list(includeArchived, facetCategories, facetTags),
+    queryKey: projectId
+      ? [...qk.agents.list(includeArchived, facetCategories, facetTags), { projectId }]
+      : qk.agents.list(includeArchived, facetCategories, facetTags),
     queryFn: () => {
-      const ask = () => everyAgent(agentListParams(includeArchived, facetCategories, facetTags));
+      const ask = () =>
+        everyAgent(agentListParams(includeArchived, facetCategories, facetTags, projectId));
       // The unfiltered list - the chat's picker, an agent's name and face
       // beside its answers - is kept on the device in the apps (#2097).
-      if (facetCategories.length > 0 || facetTags.length > 0) return ask();
+      if (projectId || facetCategories.length > 0 || facetTags.length > 0) return ask();
       return readThrough(includeArchived ? "agents:all" : "agents:active", ask);
     },
     networkMode: "offlineFirst",
@@ -190,6 +205,7 @@ export function useAgents({
       user_ids?: string[];
       categories?: string[];
       tags?: string[];
+      projectId?: string | null;
       /** Fill what the spec leaves empty from the AgenticOS starter agent (#2301). */
       from_starter?: boolean;
     }) =>
@@ -224,7 +240,7 @@ export function useAgents({
         flow.setFlowAgentId(agent.id);
       }
       await invalidate();
-      toast.success(t("created", { name: agent.name }));
+      toastDone(t("created", { name: agent.name }));
     },
     // Not awaited: the dialog shows the refusal now, not after the recount.
     onError: () => {
@@ -243,7 +259,7 @@ export function useAgents({
     mutationFn: (id: string) => apiClient.post<Agent>(`/agents/${id}/clone`, {}),
     onSuccess: async (agent) => {
       await invalidate();
-      toast.success(t("createdDraft", { name: agent.name }));
+      toastDone(t("createdDraft", { name: agent.name }));
     },
     onError: (error) => {
       void recount();
@@ -303,7 +319,10 @@ export function useAgents({
   const remove = useMutation({
     mutationFn: (id: string) => apiClient.delete<void>(`/agents/${id}`),
     onSuccess: async () => {
-      await invalidate();
+      await Promise.all([
+        invalidate(),
+        queryClient.invalidateQueries({ queryKey: qk.eventSources.usage() }),
+      ]);
       toast.success(t("deleted"));
     },
     onError: (error) => toast.error(getErrorMessage(error, tErrors)),
@@ -371,9 +390,11 @@ export function useAgent(agentId: string | null) {
   // Dictation readiness too: it reads the published version's speech-to-text
   // override, which the publish may just have changed.
   const invalidateEnvironments = useCallback(
-    () =>
+    (republished: string[] = []) =>
       Promise.all([
-        queryClient.invalidateQueries({ queryKey: qk.environments.list(agentId ?? "") }),
+        ...[agentId ?? "", ...republished].map((id) =>
+          queryClient.invalidateQueries({ queryKey: qk.environments.list(id) }),
+        ),
         invalidateSpeechSettings(queryClient),
       ]),
     [queryClient, agentId],
@@ -391,6 +412,39 @@ export function useAgent(agentId: string | null) {
           ? tDraft("draftChanged")
           : getErrorMessage(error, tErrors),
       ),
+  });
+
+  const discardDraft = useMutation({
+    mutationFn: (request: AgentDraftDiscard) =>
+      apiClient.post<AgentDetail>(`/agents/${agentId}/draft/discard`, request),
+    onSuccess: async (saved) => {
+      queryClient.setQueryData<AgentDetail>(
+        qk.agents.detail(agentId ?? ""),
+        (current) =>
+          current && {
+            ...current,
+            name: saved.name,
+            description: saved.description,
+            draft_spec: saved.draft_spec,
+            draft_revision: saved.draft_revision,
+            updated_at: saved.updated_at,
+          },
+      );
+      await invalidate();
+      await queryClient.invalidateQueries({ queryKey: qk.authoring.all() });
+      toast.success(tDraft("draftDiscarded"));
+    },
+    onError: async (error) => {
+      const reason = error instanceof ApiError ? error.details?.reason : null;
+      if (reason === "draft_changed") {
+        toast.error(tDraft("draftChanged"));
+      } else if (reason === "published_version_changed") {
+        toast.error(tDraft("discardVersionChanged"));
+        await invalidate();
+      } else {
+        toast.error(getErrorMessage(error, tErrors));
+      }
+    },
   });
 
   /**
@@ -424,14 +478,25 @@ export function useAgent(agentId: string | null) {
   }, [agentId, tErrors]);
 
   const publish = useMutation({
-    mutationFn: (note: string | null) =>
-      apiClient.post<{ version: number }>(`/agents/${agentId}/publish`, { note }),
+    mutationFn: ({ note = null, updateCallers = [] }: PublishRequest = {}) =>
+      apiClient.post<AgentPublished>(`/agents/${agentId}/publish`, {
+        note,
+        ...(updateCallers.length > 0 && { update_callers: updateCallers }),
+      }),
     onSuccess: async (version) => {
+      const moved = version.callers_updated ?? [];
       await invalidate();
-      await invalidateEnvironments();
+      await invalidateEnvironments(moved.map((caller) => caller.agent_id));
       // A publication ends the assistant's cycle: its suggestions were for the draft just frozen.
       await queryClient.invalidateQueries({ queryKey: qk.authoring.all() });
-      toast.success(t("publishedVersion", { version: version.version }));
+      toastDone(
+        moved.length > 0
+          ? t("publishedVersionWithCallers", {
+              version: version.version,
+              callers: moved.map((caller) => caller.name).join(", "),
+            })
+          : t("publishedVersion", { version: version.version }),
+      );
     },
     onError: (error) => toast.error(getErrorMessage(error, tErrors)),
   });
@@ -515,6 +580,7 @@ export function useAgent(agentId: string | null) {
     fetchedAt: dataUpdatedAt,
     refetch,
     saveDraft,
+    discardDraft,
     validate,
     publish,
     rollback,
@@ -620,6 +686,19 @@ export function useDelegationTree(agentId: string | null, { enabled = true } = {
 }
 
 /**
+ * The agents whose published version pins this one - what publishing can move
+ * along with it. Under `qk.agents`, so a publish that moves them refetches it.
+ */
+export function useAgentCallers(agentId: string | null, { enabled = true } = {}) {
+  const { data, isError } = useQuery({
+    queryKey: qk.agents.callers(agentId ?? ""),
+    queryFn: () => apiClient.get<AgentCallerList>(`/agents/${agentId}/callers`),
+    enabled: enabled && !!agentId,
+  });
+  return { callers: data ?? null, failed: isError };
+}
+
+/**
  * One version with the spec it froze.
  *
  * Fetched per version rather than with the list: the list is a timeline, and a
@@ -675,7 +754,7 @@ export function usePromptVariables() {
  * dropped whenever a sandbox connection changes.
  */
 export function useCapabilityCatalog() {
-  const { data, isLoading, isFetching, refetch } = useQuery({
+  const { data, isLoading, isFetching, refetch, error } = useQuery({
     queryKey: qk.agents.capabilityCatalog(),
     queryFn: () => apiClient.get<CapabilityCatalog>("/agents/capabilities"),
     staleTime: 60_000,
@@ -691,7 +770,7 @@ export function useCapabilityCatalog() {
       }),
     [data, guide],
   );
-  return { capabilities, isLoading, isFetching, refetch };
+  return { capabilities, isLoading, isFetching, refetch, error };
 }
 
 /**

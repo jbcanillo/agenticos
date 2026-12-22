@@ -1,12 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { useSidebarStore } from "@/stores/sidebar-store";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ADMIN_TABS } from "@/app/[locale]/(dashboard)/admin/admin-tabs";
 import { SETTINGS_TABS } from "@/app/[locale]/(dashboard)/settings/settings-tabs";
+import { ConsolePresentationContext } from "@/components/settings/console-experience-provider";
 import { nav } from "@/../messages/en.json";
 import { NAV_GROUPS } from "./app-sidebar";
 import { CommandPalette } from "./command-palette";
@@ -32,7 +33,8 @@ vi.mock("@/hooks", () => ({ useAuth: () => ({ user: currentUser(), logout: vi.fn
 vi.mock("@/lib/api-client", () => ({ apiClient: { get: vi.fn() } }));
 
 const ANSWERS: Record<string, unknown> = {
-  "/agents": { items: [{ id: "a1", name: "Getting Started" }], total: 1 },
+  "/projects?skip=0&limit=6": { items: [{ id: "p1", name: "Launch" }], total: 1 },
+  "/agents": { items: [{ id: "a1", name: "Getting Started", slug: "getting-started" }], total: 1 },
   "/kb": { items: [{ id: "k1", name: "E2E Handbook" }], total: 1 },
   "/conversations": { items: [{ id: "c1", title: "Refund policy" }] },
 };
@@ -43,8 +45,8 @@ function wrapper({ children }: { children: ReactNode }) {
 }
 
 /** Mounted closed, then opened the way the sidebar button opens it. */
-async function openPalette() {
-  render(<CommandPalette />, { wrapper });
+async function openPalette(palette = <CommandPalette />) {
+  render(palette, { wrapper });
   act(() => window.dispatchEvent(new CustomEvent("command-palette:open")));
   await screen.findByRole("dialog", { name: "commandPalette" });
 }
@@ -114,6 +116,66 @@ describe("the palette's destinations", () => {
     expect(screen.getAllByRole("option", { name: "profile" })).toHaveLength(1);
   });
 
+  it("omits Settings when the role's search navigation hides them", async () => {
+    await openPalette(
+      <ConsolePresentationContext.Provider
+        value={{
+          dashboardDefault: null,
+          pending: false,
+          navigation: ["chat", "inbox", "allProjects", "documents"],
+          settingsInSearch: false,
+          desktopInstallPrompt: true,
+          productNotices: true,
+          problem: false,
+        }}
+      >
+        <CommandPalette />
+      </ConsolePresentationContext.Provider>,
+    );
+
+    expect(screen.getByRole("option", { name: "chat" })).toBeVisible();
+    expect(screen.queryByRole("group", { name: "settingsSection" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "accountSecurity" })).toBeNull();
+  });
+
+  it("shows desktop Settings only in the desktop app", async () => {
+    await openPalette();
+    expect(screen.getByRole("option", { name: "accountSecurity" })).toBeVisible();
+    expect(screen.queryByRole("option", { name: "desktopApp" })).toBeNull();
+    cleanup();
+
+    vi.stubGlobal("__AGENTICOS_SHELL__", {
+      platform: "macos",
+      version: "1.0.0",
+      window: "main",
+      vibrancy: false,
+    });
+    try {
+      await openPalette();
+      expect(screen.getByRole("option", { name: "desktopApp" })).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("lists recent chats before the pages, and API docs outside quick actions", async () => {
+    await openPalette();
+    await screen.findByRole("option", { name: "Refund policy" });
+    const headings = Array.from(document.querySelectorAll("[cmdk-group-heading]")).map(
+      (node) => node.textContent,
+    );
+    expect(headings.slice(0, 2)).toEqual(["quickActions", "conversations"]);
+    const quick = screen.getByRole("group", { name: "quickActions" });
+    expect(quick).not.toHaveTextContent("apiDocs");
+    expect(screen.getByRole("group", { name: "account" })).toHaveTextContent("apiDocs");
+  });
+
+  it("draws an agent's face, not a robot glyph", async () => {
+    await openPalette();
+    const agent = await screen.findByRole("option", { name: "Getting Started" });
+    expect(agent.querySelector("[data-agent-avatar='a1']")).not.toBeNull();
+  });
+
   it("sends the API docs to the backend that serves them", async () => {
     // The frontend has no /docs route. The old entry opened its 404 page.
     const openWindow = vi.spyOn(window, "open").mockReturnValue(null);
@@ -154,6 +216,58 @@ describe("the palette's named entities", () => {
     expect(apiClient.get).not.toHaveBeenCalled();
   });
 
+  it.each(["pointer", "keyboard"])(
+    "exposes an unavailable entity read and retries only that source via %s",
+    async (method) => {
+      let broken = true;
+      vi.mocked(apiClient.get).mockImplementation(async (endpoint: string) => {
+        if (endpoint === "/agents" && broken) throw new Error("internal details stay private");
+        return ANSWERS[endpoint];
+      });
+      await openPalette();
+      expect(await screen.findByRole("alert")).toHaveTextContent("searchUnavailable");
+      expect(screen.queryByText("internal details stay private")).toBeNull();
+      expect(await screen.findByRole("option", { name: "E2E Handbook" })).toBeVisible();
+      broken = false;
+      const retry = screen.getByRole("button", { name: "retry" });
+      if (method === "pointer") await userEvent.click(retry);
+      else {
+        retry.focus();
+        await userEvent.keyboard("{Enter}");
+      }
+      expect(push).not.toHaveBeenCalled();
+      expect(await screen.findByRole("option", { name: "Getting Started" })).toBeVisible();
+      expect(apiClient.get).toHaveBeenCalledTimes(5);
+      expect(vi.mocked(apiClient.get).mock.calls.filter(([path]) => path === "/kb")).toHaveLength(
+        1,
+      );
+      expect(
+        vi.mocked(apiClient.get).mock.calls.filter(([path]) => path === "/conversations"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("does not render cached names after their permission is withdrawn", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <CommandPalette />
+      </QueryClientProvider>,
+    );
+    act(() => window.dispatchEvent(new CustomEvent("command-palette:open")));
+    expect(await screen.findByRole("option", { name: "Getting Started" })).toBeVisible();
+    can.mockImplementation(
+      (permission) => !["agents:view", "collections:view"].includes(permission),
+    );
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <CommandPalette />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByRole("option", { name: "Getting Started" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "E2E Handbook" })).toBeNull();
+  });
+
   it("does not ask for entities the caller may not see", async () => {
     can.mockImplementation((permission) => permission !== "collections:view");
 
@@ -185,4 +299,84 @@ it("closes mobile navigation when a search result opens a page", async () => {
   await userEvent.click(await screen.findByRole("option", { name: "Getting Started" }));
   expect(push).toHaveBeenCalledWith("/agents/a1");
   expect(useSidebarStore.getState().isOpen).toBe(false);
+});
+
+async function openFromFocusedInvoker() {
+  render(
+    <>
+      <button
+        type="button"
+        onClick={() => window.dispatchEvent(new CustomEvent("command-palette:open"))}
+      >
+        Open search
+      </button>
+      <CommandPalette />
+    </>,
+    { wrapper },
+  );
+  const invoker = screen.getByRole("button", { name: "Open search" });
+  await userEvent.click(invoker);
+  await screen.findByRole("dialog", { name: "commandPalette" });
+  await waitFor(() => expect(screen.getByRole("combobox")).toHaveFocus());
+  return invoker;
+}
+
+it.each(["escape", "close", "close-enter", "shortcut"])(
+  "dismisses through %s without navigating and restores its external invoker",
+  async (method) => {
+    const invoker = await openFromFocusedInvoker();
+    const focus = vi.spyOn(invoker, "focus");
+    if (method === "close")
+      await userEvent.click(screen.getByRole("button", { name: "close", hidden: true }));
+    else if (method === "close-enter") {
+      screen.getByRole("button", { name: "close", hidden: true }).focus();
+      await userEvent.keyboard("{Enter}");
+    } else if (method === "escape") await userEvent.keyboard("{Escape}");
+    else await userEvent.keyboard("{Control>}k{/Control}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(invoker).toHaveFocus());
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(push).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps cmdk arrow selection and explicit Enter navigation while typing never navigates", async () => {
+  const invoker = await openFromFocusedInvoker();
+  const focus = vi.spyOn(invoker, "focus");
+  await userEvent.type(screen.getByRole("combobox"), "Getting Started");
+  await screen.findByRole("option", { name: "Getting Started" });
+  expect(push).not.toHaveBeenCalled();
+  await userEvent.keyboard("{ArrowDown}{Enter}");
+  await waitFor(() => expect(push).toHaveBeenCalledWith("/agents/a1"));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(focus).not.toHaveBeenCalledWith({ preventScroll: true });
+});
+
+it("cancels deferred invoker restoration if its owner unmounts", async () => {
+  const invoker = await openFromFocusedInvoker();
+  const focus = vi.spyOn(invoker, "focus");
+  vi.useFakeTimers();
+  try {
+    act(() => screen.getByRole("button", { name: "close", hidden: true }).click());
+    cleanup();
+    await vi.runAllTimersAsync();
+    expect(focus).not.toHaveBeenCalledWith({ preventScroll: true });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("autofocuses the inset rounded search surface without replacing keyboard focus", async () => {
+  await openFromFocusedInvoker();
+  const input = screen.getByRole("combobox");
+  const surface = input.parentElement;
+  expect(surface).toHaveClass("rounded-xl", "m-3", "border");
+  expect(surface).toHaveClass("has-[:focus-visible]:outline-2");
+  expect(surface).toHaveClass("has-[:focus-visible]:-outline-offset-2");
+  expect(surface).toHaveClass("has-[:focus-visible]:outline-foreground/60");
+  expect(surface).not.toHaveClass("border-b");
+  expect(input).toHaveFocus();
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(screen.getByRole("button", { name: "Open search" })).toHaveFocus();
 });

@@ -4,6 +4,7 @@ import { normalizeIdentifier } from "@/lib/normalize-identifier";
 import { useId, useState } from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import styles from "./settings-tables.module.css";
 
 import {
   Button,
@@ -17,7 +18,6 @@ import {
   Label,
   Switch,
   MarkdownEditor,
-  ListCard,
   DataTable,
   type Column,
 } from "@/components/ui";
@@ -30,11 +30,11 @@ import { DIALOG_BODY, DIALOG_COLUMN, DIALOG_WIDE } from "@/lib/dialog-sizes";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { useUnsavedChangesStore } from "@/stores/unsaved-changes-store";
 import { cn } from "@/lib/utils";
+import { SectionCard } from "@/components/settings/settings-section";
 
 interface CommandRow {
   name: string;
   description: string;
-  local: boolean;
   record: UserSlashCommandRecord | null;
 }
 
@@ -186,13 +186,11 @@ export function SlashCommandsManager() {
     ...BUILTIN_COMMAND_LIST.map((command) => ({
       name: command.name,
       description: tCommands(command.descriptionKey),
-      local: command.action.kind === "client",
       record: null,
     })),
     ...customs.map((record) => ({
       name: record.name,
       description: record.prompt ?? "",
-      local: false,
       record,
     })),
   ];
@@ -214,7 +212,7 @@ export function SlashCommandsManager() {
       header: t("commandKind"),
       cell: (row) => (
         <span className="text-muted-foreground text-xs">
-          {row.record ? t("customKind") : row.local ? t("local") : t("builtCommands")}
+          {row.record ? t("customKind") : t("builtCommands")}
         </span>
       ),
     },
@@ -251,7 +249,7 @@ export function SlashCommandsManager() {
             </Button>
             <Button
               type="button"
-              variant="ghost"
+              variant="destructive-ghost"
               size="icon-sm"
               disabled={pendingToggles.has(row.name)}
               onClick={() => setRemoving(row.record)}
@@ -275,21 +273,24 @@ export function SlashCommandsManager() {
         </div>
       )}
 
-      <ListCard
-        fill
-        contentClassName="p-0"
+      <SectionCard
+        framed
+        className="flex min-h-0 flex-1 flex-col"
+        contentClassName="border-border flex min-h-0 flex-1 flex-col border-t p-0"
         title={t("commandCatalog")}
-        counted={t("disableAnyYouDon")}
-        controls={
-          <Button size="sm" onClick={openCreate}>
-            <Plus className="size-4" aria-hidden />
+        description={t("disableAnyYouDon")}
+        action={
+          <Button onClick={openCreate}>
+            <Plus aria-hidden />
             {t("newCommand")}
           </Button>
         }
       >
         <DataTable
+          clientPagination
+          fillHeight
           columns={columns}
-          className="rounded-none border-0 bg-transparent"
+          className={`${styles.commands} rounded-none border-0 bg-transparent`}
           rows={rows}
           getRowKey={(row) => row.name}
           loading={isLoading}
@@ -298,7 +299,7 @@ export function SlashCommandsManager() {
             <EmptyState title={t("noCustomCommandsYet")} description={t("createOneSendLong")} />
           }
         />
-      </ListCard>
+      </SectionCard>
 
       <Dialog open={editingId !== null} onOpenChange={(o) => !o && closeDialog()}>
         <DialogContent dismissible={!submitting} className={cn(DIALOG_WIDE, DIALOG_COLUMN)}>
@@ -341,10 +342,10 @@ export function SlashCommandsManager() {
                   </p>
                 </div>
                 <div>
-                  <Label htmlFor="cmd-prompt">{t("prompt")}</Label>
                   <MarkdownEditor
                     id="cmd-prompt"
                     label={t("prompt")}
+                    toolbar={<Label htmlFor="cmd-prompt">{t("prompt")}</Label>}
                     value={draftPrompt}
                     onChange={setDraftPrompt}
                     placeholder={t("summarizeConversationAsChecklist")}

@@ -20,18 +20,18 @@ organization's to edit, and an edit may change how the agent judges but must not
 change whether its answer can be read.
 """
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
 from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
-from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import UsageLimitExceeded
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.capabilities.knowledge import FoundPassage
-from app.agents.factory import OUTPUT_RETRIES, OutputSchemaRetry
+from app.agents.failures import output_failure
 from app.agents.isolation import RunIsolation, RunKnowledge
 from app.agents.system_agents import system_agent
 from app.core.exceptions import (
@@ -99,26 +99,19 @@ def read_output[T](answer: object, output_type: type[T]) -> T:
     return TypeAdapter(output_type).validate_python(answer)
 
 
-def _output_failure(cause: BaseException | None) -> str | None:
-    """Recognize the pinned SDK's output budget, separately from tool/protocol failures."""
-    if not isinstance(cause, UnexpectedModelBehavior) or str(cause) != (
-        f"Exceeded maximum output retries ({OUTPUT_RETRIES})"
-    ):
-        return None
-    nested = cause.__cause__
-    while nested is not None:
-        if isinstance(nested, OutputSchemaRetry):
-            return nested.diagnosis
-        nested = nested.__cause__
-    return f"The answer did not match its output schema after {OUTPUT_RETRIES} retries"
-
-
 class SystemAgentRunner:
-    """Run an organization's system agent and read its answer as a typed result."""
+    """Run an organization's system agent and read its answer as a typed result.
+
+    Attributes:
+        failed_run_id: The recorded run of the last call that failed, also when the
+            failure is re-raised as its original exception rather than one carrying
+            a `run_id`, so a caller can still link or forget what the run kept.
+    """
 
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
         self.agents = SystemAgentService(db)
+        self.failed_run_id: UUID | None = None
 
     async def run[T](
         self,
@@ -134,6 +127,7 @@ class SystemAgentRunner:
         improvement_run_id: UUID | None = None,
         knowledge_base_ids: Sequence[UUID] = (),
         schema: dict[str, Any] | None = None,
+        on_run_open: Callable[[AgentRun], Awaitable[None]] | None = None,
     ) -> SystemAgentResult[T]:
         """Run system agent `key` on `prompt` as the caller, and validate its answer.
 
@@ -154,6 +148,11 @@ class SystemAgentRunner:
             knowledge_base_ids: What the run is about - the graded agent's
                 knowledge bases, a gap's, a generation's sources. An agent that
                 searches searches these alone, as far as the caller may read them.
+            on_run_open: Called with each recorded run before model IO and the
+                runner's opening commit, in this runner's database transaction.
+                Persist correlation here without committing; the runner commits
+                it with the run before calling the model. Delegated children also
+                invoke it; their cost is included in the root run's receipt.
             schema: The shape the run answers in, when this call narrows the
                 result type's own - the ids a verdict must grade. Whatever it
                 allows must still validate as `output_type`.
@@ -201,11 +200,13 @@ class SystemAgentRunner:
                     else None
                 ),
                 reports_failure=True,
+                on_run_open=on_run_open,
             )
         except RunFailedError as failure:
             cause = failure.__cause__
             recorded = failure.details or {}
-            diagnosis = _output_failure(cause)
+            self.failed_run_id = UUID(str(recorded["run_id"])) if "run_id" in recorded else None
+            diagnosis = output_failure(cause)
             if diagnosis is not None:
                 run_id = UUID(str(recorded["run_id"]))
                 failed_run = await agent_run_repo.get_run(

@@ -15,6 +15,7 @@
 //! only once the person is through the lock.
 
 mod apns;
+mod chrome;
 mod live;
 mod managed;
 mod navigation;
@@ -154,7 +155,8 @@ fn shell_script(version: &str) -> String {
         "android"
     };
     format!(
-        "Object.defineProperty(window, \"__AGENTICOS_SHELL__\", {{ value: Object.freeze({{\"platform\":\"{platform}\",\"version\":\"{version}\",\"window\":\"main\",\"vibrancy\":false}}) }});"
+        "Object.defineProperty(window, \"__AGENTICOS_SHELL__\", {{ value: Object.freeze({{\"platform\":\"{platform}\",\"version\":\"{version}\",\"window\":\"main\",\"vibrancy\":false,\"nativeDictation\":{0},\"widgetChats\":{0}}}) }});",
+        cfg!(target_os = "ios")
     )
 }
 
@@ -297,7 +299,7 @@ fn open_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow>
 
 /// What the console - a remote page - may ask of the app: the unlock prompt
 /// again, its live activities, what was shared with the app, the widget's
-/// counts, a pinned agent, push, and a haptic tap. Granted for the configured
+/// counts, a pinned agent, push, a haptic tap and the system chrome's theme. Granted for the configured
 /// server's origin only, as the desktop shell grants its console's commands.
 fn grant_console(app: &AppHandle, server: &Url) -> Result<(), String> {
     let pattern = format!("{}/*", server.origin().ascii_serialization());
@@ -328,6 +330,8 @@ fn grant_console(app: &AppHandle, server: &Url) -> Result<(), String> {
             .permission("allow-apns-status")
             .permission("allow-apns-register")
             .permission("allow-apns-unregister")
+            .permission("allow-set-interface-style")
+            .permission("allow-ios-dictation")
             // A tap under the finger when a swipe decides or a pull refreshes.
             .permission("haptics:allow-impact-feedback")
             .permission("haptics:allow-notification-feedback")
@@ -403,7 +407,7 @@ fn connect(app: AppHandle, url: String, name: Option<String>) -> Result<(), Stri
     let mut stored = settings(&app);
     stored.remember(server.clone(), name)?;
     save(&app, &stored)?;
-    let login = server.join("dashboard").map_err(|e| e.to_string())?;
+    let login = server.join("chat").map_err(|e| e.to_string())?;
     navigate_console(&app, login)
 }
 
@@ -507,9 +511,15 @@ async fn bind_push_session(app: AppHandle, session_id: String) -> Result<(), Str
 /// Forget the signed-in recipient and remove notification previews from the phone.
 #[tauri::command]
 async fn clear_push_session(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || clear_push_binding(&app))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let binding = clear_push_binding(&app);
+        // Revoke home screen links even if clearing notifications failed.
+        #[cfg(target_os = "ios")]
+        widget::clear(&app)?;
+        binding
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn clear_push_binding(app: &AppHandle) -> Result<(), String> {
@@ -719,10 +729,10 @@ async fn attach_sheet(
     ask_unless_locked(app, "openSheet", source).await
 }
 
-/// On opening the chat: a photo taken a moment ago, if the person adds it.
+/// Older consoles still ask on foreground. Photos now require opening a picker.
 #[tauri::command]
-async fn offer_recent_photo(app: AppHandle) -> Result<Option<share::Shared>, String> {
-    ask_unless_locked(app, "offerRecent", None).await
+fn offer_recent_photo() -> Option<share::Shared> {
+    None
 }
 
 /// Ask the attach plugin, off the main thread - it answers when the person
@@ -766,10 +776,23 @@ fn should_lock(lock_enabled: bool, unlocked_at: Option<Instant>, now: Instant) -
     lock_enabled && unlocked_at.map_or(true, |at| now.duration_since(at) >= LOCK_AFTER)
 }
 
+// The side-by-side iPhone build must never open the store copy. Only its
+// registered widget URLs use the alternate scheme. The same parser still
+// checks the host, path and action, including the lock on microphone use.
+fn widget_action(link: &Url) -> Option<ActivityAction> {
+    #[cfg(debug_assertions)]
+    if link.scheme() == "agenticos-dev" && link.host_str() == Some("activity") {
+        let mut canonical = link.clone();
+        canonical.set_scheme("agenticos").ok()?;
+        return activity_link(canonical.as_str());
+    }
+    activity_link(link.as_str())
+}
+
 fn on_deep_link(app: &AppHandle, links: Vec<Url>) {
     let stored = settings(app);
     for link in links {
-        if let Some(action) = activity_link(link.as_str()) {
+        if let Some(action) = widget_action(&link) {
             on_activity(app, action);
             return;
         }
@@ -802,6 +825,7 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_biometric::init())
         .plugin(privacy::init())
+        .plugin(chrome::init())
         .plugin(tauri_plugin_haptics::init())
         .plugin(apns::init())
         .plugin(live::init())
@@ -843,7 +867,9 @@ pub fn run() {
             push::push_unregister,
             apns::apns_status,
             apns::apns_register,
-            apns::apns_unregister
+            apns::apns_unregister,
+            chrome::set_interface_style,
+            chrome::ios_dictation
         ])
         .manage(PendingSignIn::default())
         .manage(SignInProof::default())
@@ -871,12 +897,13 @@ pub fn run() {
             }
             app.manage(Managed(policy));
             let start = match stored.server_url {
-                // The dashboard, not the root: the root sends everyone to the
+                // The chat, not the root: the root sends everyone to the
                 // sign-in form, and a session kept in the app's cookies would be
-                // asked to sign in again on every launch.
+                // asked to sign in again on every launch. The chat is where the
+                // console's own sign-in lands too.
                 Some(server) => {
                     grant_console(handle, &server)?;
-                    let destination = server.join("dashboard")?;
+                    let destination = server.join("chat")?;
                     watch_navigation(handle, &destination)?;
                     WebviewUrl::External(destination)
                 }
@@ -976,10 +1003,29 @@ mod tests {
     }
 
     #[test]
+    fn widget_links_follow_the_same_action_checks_in_the_dev_build() {
+        let read = |s: &str| super::widget_action(&tauri::Url::parse(s).unwrap());
+        assert_eq!(
+            read("agenticos://activity/open?path=%2Fchat"),
+            Some(ActivityAction::Open("/chat".into()))
+        );
+        assert_eq!(
+            read("agenticos-dev://activity/start?mode=call"),
+            cfg!(debug_assertions).then_some(ActivityAction::Start(Mode::Call))
+        );
+        assert_eq!(
+            read("agenticos-dev://activity/open?path=%2F%2Fexample.com"),
+            None
+        );
+        assert_eq!(read("agenticos-dev://pair/start?mode=call"), None);
+    }
+
+    #[test]
     fn the_shell_announces_itself_as_a_phone() {
         let script = shell_script("0.1.0");
         assert!(script.contains("__AGENTICOS_SHELL__"));
         assert!(script.contains("\"vibrancy\":false"));
+        assert!(script.contains(&format!("\"nativeDictation\":{}", cfg!(target_os = "ios"))));
         assert!(script.contains("\"window\":\"main\""));
     }
 }

@@ -58,6 +58,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
+from pydantic_ai.tools import ToolUIVisibility
 
 from app.agents.capabilities._overrides import ToolOverrides
 from app.core.exceptions import BadRequestError
@@ -85,13 +86,17 @@ FRAMEWORK_TOOL_NAMES = frozenset({LOAD_CAPABILITY, READ_SKILL})
 class ToolOverride(BaseModel):
     """How one binding presents one tool to its model.
 
-    Both fields are prompt surface. The description is what the model reads
-    before deciding whether to call the tool; the name is read alongside it and
-    steers just as hard - `search_refund_policy` is not `search_documents`.
-    An agent that needs different behaviour from the same tool usually needs
-    these reworded, not a second tool written.
+    `name` and `description` are prompt surface. The description is what the
+    model reads before deciding whether to call the tool; the name is read
+    alongside it and steers just as hard - `search_refund_policy` is not
+    `search_documents`. An agent that needs different behaviour from the same
+    tool usually needs these reworded, not a second tool written.
 
-    Neither field can reach the tool's identity: `id` stays what code declared
+    `ui_visibility` is not prompt surface: it decides what people who may not
+    configure the agent see of the tool's calls, and the model reads every
+    result whatever it says.
+
+    No field can reach the tool's identity: `id` stays what code declared
     it, which is what keeps an approval decision attached to a renamed tool.
 
     A field nobody set is *absent* from the serialised spec rather than stored
@@ -113,12 +118,24 @@ class ToolOverride(BaseModel):
         max_length=1024,
         description="What the model reads before deciding to call it",
     )
+    ui_visibility: ToolUIVisibility | None = Field(
+        default=None,
+        description=(
+            "What the people using the agent see of this tool's calls: 'public' the call "
+            "and its result, 'redacted' the call without its result, 'private' nothing. "
+            "Whoever may view the agent's configuration still sees every call"
+        ),
+    )
 
     @model_serializer
     def _only_what_was_set(self) -> dict[str, str]:
         return {
             field: value
-            for field, value in (("name", self.name), ("description", self.description))
+            for field, value in (
+                ("name", self.name),
+                ("description", self.description),
+                ("ui_visibility", self.ui_visibility),
+            )
             if value is not None
         }
 
@@ -325,6 +342,12 @@ class ProviderExecuted(BaseModel):
     tools: tuple[str, ...] = Field(description="Tool ids the provider may execute")
     field: str = Field(description="Which config field decides")
     equals: tuple[str, ...] = Field(description="Values of that field that hand execution over")
+    kept_local: str = Field(
+        description=(
+            "The value of that field that keeps every tool in this deployment, which an "
+            "isolated run builds the binding with so the guard sees each call"
+        )
+    )
 
     def tools_for(self, config: BaseModel | None) -> frozenset[str]:
         """The declared tools, when this configuration hands them to the provider."""
@@ -447,6 +470,19 @@ class CapabilityDef:
             return False
         condition = self.secret.required_when
         return condition is None or condition.is_met(config)
+
+    def secret_addresses(self, raw: dict[str, Any]) -> list[str]:
+        """The addresses a binding with this configuration sends its key to.
+
+        What every path that unseals a binding's key passes the vault, so a key
+        goes only where it is stored for, whichever path opens it.
+
+        Raises:
+            BadRequestError: If the configuration does not match the schema.
+        """
+        if self.secret is None or not self.secret.sent_to:
+            return []
+        return self.secret.addresses(self.validate_config(raw))
 
     @property
     def tool_ids(self) -> frozenset[str]:
@@ -601,7 +637,8 @@ def register(
     `describers` maps a tool id to the :data:`ApprovalDescriber` that names the
     ids in a parked call of it. A key that is not one of `tools` is a
     `RuntimeError`: it would describe a tool that cannot be parked under that id.
-    `private_approval_fields` and `always_asks_when` are keyed and checked the same way.
+    `private_approval_fields` and `always_asks_when` are keyed and checked the
+    same way.
     """
     declared_tools = tuple(tools)
     declared_ids = {tool.id for tool in declared_tools}
@@ -844,24 +881,47 @@ def load_builtins() -> None:
         code_execution,
         coding_agent,
         compaction,
+        completion_check,
         computer_use,
         context,
         conversation_search,
         drafts,
+        excel,
+        external_acp,
         follow_ups,
+        gmail,
+        google_calendar,
+        google_docs,
+        google_drive,
+        google_sheets,
+        google_slides,
         guardrails,
         image_generation,
+        imap_mail,
         knowledge,
         media,
         memory_files,
+        microsoft_files,
         mirage,
         monitor,
+        odoo_accounting,
+        odoo_contacts,
+        odoo_crm,
+        odoo_inventory,
+        odoo_projects,
+        odoo_sales,
+        outlook_calendar,
+        outlook_mail,
         phone_calls,
         planning,
+        require_verification,
+        run_limits,
         sandbox,
         skills,
+        slack,
         subagents,
         system_reminders,
+        teams,
         text_to_speech,
         thinking,
         tool_output_limits,
@@ -870,6 +930,7 @@ def load_builtins() -> None:
         visuals,
         web_fetch,
         web_research,
+        word,
         workflows,
     )
 

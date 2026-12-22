@@ -14,10 +14,13 @@ from app.api.deps import (
     AgentRunnerSvc,
     ApprovalSvc,
     Auth,
+    ChatCostVisibilitySvc,
     ConversationSvc,
     EvalRunSvc,
+    KnowledgeBaseSvc,
     ParkedRunSvc,
     RunExportSvc,
+    RunOutcomeSvc,
     SkillSvc,
     require,
 )
@@ -34,6 +37,7 @@ from app.db.models.agent_run import (
     RunStatus,
     RunSurface,
 )
+from app.db.models.rag_model_call import RagOperation
 from app.repositories.agent_run import ApprovalFilters, RunFilters
 from app.schemas.agent import AgentRunResult, ParkedCall, ParkedQuestion, QuestionAnswers
 from app.schemas.agent_run import (
@@ -52,8 +56,10 @@ from app.schemas.agent_run import (
     RunTranscriptMessage,
     ToolConsentRead,
 )
-from app.schemas.conversation import MessageList
+from app.schemas.conversation import MessageList, MessageRead
+from app.schemas.rag_activity import RagCallDetail, RagCallList
 from app.schemas.run_manifest import RunManifestRead
+from app.schemas.run_outcome import RunOutcomeCreate, RunOutcomeList, RunOutcomeRead
 from app.services.approvals import withhold
 from app.services.channels.handback import continues_in_chat
 
@@ -69,6 +75,14 @@ async def list_runs(
     status: str | None = Query(
         None, description="Comma-separated run statuses, e.g. failed,budget_exceeded"
     ),
+    partial: bool | None = Query(
+        None,
+        description=(
+            "`true` also matches completed runs whose answer is only partial: beside "
+            "`status` they are added to it, alone they are the only runs listed. `false` "
+            "leaves them out, so `status=completed&partial=false` is the clean completions"
+        ),
+    ),
     parent_run_id: UUID | None = Query(
         None, description="List one run's delegations instead of the top level"
     ),
@@ -80,12 +94,9 @@ async def list_runs(
         None, description="Leave out runs from this surface - the eval traffic, say"
     ),
     user_id: UUID | None = Query(None, description="Who the run ran as"),
-    conversation_id: UUID | None = Query(
-        None,
-        description=(
-            "Runs that ran inside this thread. How a trigger's own fires are listed: "
-            "every fire appends to one run-log conversation"
-        ),
+    conversation_id: UUID | None = Query(None, description="Runs that ran inside this thread"),
+    trigger_id: UUID | None = Query(
+        None, description="Runs of one scheduled/event routine, across all execution chats"
     ),
     model_label: str | None = Query(
         None,
@@ -165,10 +176,12 @@ async def list_runs(
         include_delegations=include_delegations,
         filters=RunFilters(
             statuses=RunStatus.parse_csv(status),
+            partial=partial,
             surface=None if surface is None else surface.value,
             exclude_surface=None if exclude_surface is None else exclude_surface.value,
             user_id=user_id,
             conversation_id=conversation_id,
+            trigger_id=trigger_id,
             model_label=model_label,
             started_from=started_from,
             started_to=started_to,
@@ -234,6 +247,10 @@ async def export_runs(
     started_to: datetime | None = Query(None, description="Window end, inclusive. Required"),
     agent_id: UUID | None = Query(None),
     status: str | None = Query(None, description="Comma-separated run statuses"),
+    partial: bool | None = Query(
+        None,
+        description="As on `GET /runs`: `true` adds the partial answers, `false` leaves them out",
+    ),
     parent_run_id: UUID | None = Query(None),
     include_delegations: bool = Query(False),
     surface: RunSurface | None = Query(None),
@@ -266,6 +283,7 @@ async def export_runs(
         include_delegations=include_delegations,
         filters=RunFilters(
             statuses=RunStatus.parse_csv(status),
+            partial=partial,
             surface=None if surface is None else surface.value,
             exclude_surface=None if exclude_surface is None else exclude_surface.value,
             user_id=user_id,
@@ -287,10 +305,68 @@ async def export_runs(
 
 
 @router.get(
+    "/runs/rag",
+    response_model=RagCallList,
+    openapi_extra=INTERNAL,
+    dependencies=[Depends(require(Perm.RUNS_VIEW))],
+)
+async def list_rag_calls(
+    service: KnowledgeBaseSvc,
+    ctx: Auth,
+    started_from: datetime | None = None,
+    started_to: datetime | None = None,
+    operation: RagOperation | None = None,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+) -> Any:
+    """List retrieval and summary model calls in Activity without loading prompts, pictures or vectors."""
+    return await service.list_model_calls(
+        ctx, since=started_from, until=started_to, operation=operation, skip=skip, limit=limit
+    )
+
+
+@router.get(
+    "/runs/rag/export",
+    response_model=None,
+    openapi_extra=INTERNAL,
+    dependencies=[Depends(require(Perm.RUNS_VIEW))],
+)
+async def export_model_calls(
+    service: KnowledgeBaseSvc,
+    ctx: Auth,
+    started_from: datetime | None = None,
+    started_to: datetime | None = None,
+    operation: RagOperation | None = None,
+) -> Any:
+    """Download model call metadata as CSV within a required date range."""
+    return csv_response(
+        await service.export_model_calls(
+            ctx, since=started_from, until=started_to, operation=operation
+        )
+    )
+
+
+@router.get(
+    "/runs/rag/{call_id}",
+    response_model=RagCallDetail,
+    openapi_extra=INTERNAL,
+    dependencies=[Depends(require(Perm.RUNS_VIEW))],
+)
+async def get_rag_call(call_id: UUID, service: KnowledgeBaseSvc, ctx: Auth) -> Any:
+    """Read the recorded exchange under current organization and collection access."""
+    return await service.model_call(ctx, call_id)
+
+
+@router.get(
     "/runs/{run_id}", response_model=AgentRunRead, dependencies=[Depends(require(Perm.RUNS_VIEW))]
 )
 async def get_run(
-    run_id: UUID, service: AgentRunnerSvc, evals: EvalRunSvc, skills: SkillSvc, ctx: Auth
+    run_id: UUID,
+    service: AgentRunnerSvc,
+    evals: EvalRunSvc,
+    skills: SkillSvc,
+    outcomes: RunOutcomeSvc,
+    ctx: Auth,
 ) -> Any:
     """One run, its trace link, and its neighbours in its conversation.
 
@@ -301,7 +377,8 @@ async def get_run(
     walks to its neighbours, a list already is the neighbours. `eval_case` names
     the eval run and the case an eval run's answer belongs to, which is where its
     answer and grade are read - such a run keeps no conversation. `skills_used`
-    names the skills it opened or read, at the version each was served.
+    names the skills it opened or read, at the version each was served, and
+    `outcomes` what was reported of it after it ended.
     """
     run = await service.get_run(ctx, run_id)
     evaluated = run.surface == RunSurface.EVAL.value
@@ -324,8 +401,46 @@ async def get_run(
             "eval_case": eval_case,
             "origin": origin,
             "skills_used": await skills.used_in_run(ctx, run.id),
+            "outcomes": [
+                RunOutcomeRead.model_validate(outcome)
+                for outcome in await outcomes.list_for_run(ctx, run.id)
+            ],
             "continues_in_chat": continues_in_chat(run, ctx),
         }
+    )
+
+
+@router.post(
+    "/runs/{run_id}/outcomes",
+    response_model=RunOutcomeRead,
+    dependencies=[Depends(require(Perm.RUNS_VIEW, Perm.AGENTS_RUN))],
+)
+async def report_run_outcome(
+    run_id: UUID, data: RunOutcomeCreate, service: RunOutcomeSvc, ctx: Auth
+) -> Any:
+    """Report what came of a run after it ended: a reply, a sale, a complaint.
+
+    One outcome per run and `label`: reporting the label again replaces it, so a
+    system that retries does not count twice. `bad` counts against the run as a
+    down-rating does - Improve reads it as evidence, with the label and the note
+    as its comment, and a case kept from the answer takes that as its note -
+    and `good` counts for it. Needs `agents:run` beside `runs:view`, so a
+    read-only key cannot write evidence. 400 for a run that has not ended, or
+    for a new label on a run that already holds `MAX_OUTCOMES_PER_RUN` (20).
+    """
+    return await service.report(ctx, run_id, data)
+
+
+@router.get(
+    "/runs/{run_id}/outcomes",
+    response_model=RunOutcomeList,
+    dependencies=[Depends(require(Perm.RUNS_VIEW))],
+)
+async def list_run_outcomes(run_id: UUID, service: RunOutcomeSvc, ctx: Auth) -> Any:
+    """The outcomes reported for a run, the latest observed first."""
+    items = await service.list_for_run(ctx, run_id)
+    return RunOutcomeList(
+        items=[RunOutcomeRead.model_validate(item) for item in items], total=len(items)
     )
 
 
@@ -400,6 +515,7 @@ async def get_conversation_transcript(
     conversation_id: UUID,
     conversations: ConversationSvc,
     ctx: Auth,
+    costs: ChatCostVisibilitySvc,
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
     for_model: bool = Query(
@@ -424,7 +540,12 @@ async def get_conversation_transcript(
         ctx=ctx,
         for_model=for_model,
     )
-    return MessageList(items=items, total=total, cost=cost)  # ty: ignore[invalid-argument-type]
+    return await costs.transcript(
+        ctx,
+        MessageList(
+            items=[MessageRead.model_validate(item) for item in items], total=total, cost=cost
+        ),
+    )
 
 
 @router.get("/runs/{run_id}/files/{file_id}", response_model=None)
@@ -488,7 +609,6 @@ async def get_run_manifest(run_id: UUID, service: AgentRunnerSvc, ctx: Auth) -> 
 @router.get(
     "/runs/{run_id}/parked",
     response_model=list[ParkedCall],
-    dependencies=[Depends(require(Perm.APPROVALS_DECIDE))],
 )
 async def get_parked_calls(run_id: UUID, service: AgentRunnerSvc, ctx: Auth) -> Any:
     """What this run is waiting on a decision for, right now.
@@ -501,19 +621,26 @@ async def get_parked_calls(run_id: UUID, service: AgentRunnerSvc, ctx: Auth) -> 
     page (#601). Empty for a run that is not parked - including one whose calls
     were all decided and which is now waiting to be resumed.
 
-    Gated on `approvals:decide` like the resume and the queue, because the rows
-    are offered here to be decided.
+    Needs `approvals:decide`, like the resume and the queue, because the rows are
+    offered here to be decided - or to be the run's own person, signed in as
+    themselves. Each row says whether the caller may decide it (`may_decide`) and
+    approve it (`may_approve`).
     """
     run = await service.get_run(ctx, run_id)
-    return await service.parked_calls(ctx, run)
+    return await service.parked_calls(ctx, run, for_decision=True)
 
 
 @router.post(
     "/runs/{run_id}/resume",
     response_model=AgentRunResult,
-    dependencies=[Depends(require(Perm.APPROVALS_DECIDE))],
 )
-async def resume_run(run_id: UUID, service: AgentRunnerSvc, parked: ParkedRunSvc, ctx: Auth) -> Any:
+async def resume_run(
+    run_id: UUID,
+    service: AgentRunnerSvc,
+    parked: ParkedRunSvc,
+    ctx: Auth,
+    costs: ChatCostVisibilitySvc,
+) -> Any:
     """Continue a run whose parked tool calls have all been decided.
 
     Separate from deciding on purpose: a decision is a click and should return
@@ -528,11 +655,16 @@ async def resume_run(run_id: UUID, service: AgentRunnerSvc, parked: ParkedRunSvc
     400 "This run is not waiting for approval", with the run's `status`. A key's
     decision continues nothing, and a person-started run is still not resumed
     with a key.
+
+    Needs `approvals:decide`, or to be the run's own person, signed in as
+    themselves, continuing it past their own platform call. Only that person may
+    continue a run past an approved platform call that always asks.
     """
     continued = await parked.resume(ctx, run_id)
-    return await run_result(
+    result = await run_result(
         service, ctx, continued.segment, continues_in_chat=continued.continues_in_chat
     )
+    return await costs.run_result(ctx, result)
 
 
 @router.get("/runs/{run_id}/can-stop", response_model=bool, openapi_extra=INTERNAL)
@@ -554,20 +686,30 @@ async def cancel_parked_run(run_id: UUID, service: AgentRunnerSvc, ctx: Auth) ->
 
 
 @router.get("/runs/{run_id}/questions", response_model=list[ParkedQuestion])
-async def get_parked_questions(run_id: UUID, service: AgentRunnerSvc, ctx: Auth) -> Any:
+async def get_parked_questions(
+    run_id: UUID, service: AgentRunnerSvc, ctx: Auth, conversation_id: UUID | None = None
+) -> Any:
     """The questions this run is waiting on you to answer (#2064).
 
     A run whose agent asked something you left unanswered parks, and reopening the
     conversation is where the card comes back - the frame that carried it live
     went with the page. Empty unless the run is waiting on *your* answer.
+    A conversation deep link can require the run to belong to that conversation.
     """
     run = await service.get_run(ctx, run_id)
+    if conversation_id is not None and run.conversation_id != conversation_id:
+        return []
     return await service.parked_questions(ctx, run)
 
 
 @router.post("/runs/{run_id}/answers", response_model=AgentRunResult)
 async def answer_run(
-    run_id: UUID, data: QuestionAnswers, service: AgentRunnerSvc, parked: ParkedRunSvc, ctx: Auth
+    run_id: UUID,
+    data: QuestionAnswers,
+    service: AgentRunnerSvc,
+    parked: ParkedRunSvc,
+    ctx: Auth,
+    costs: ChatCostVisibilitySvc,
 ) -> Any:
     """Answer the questions a run parked on, and continue it (#2064).
 
@@ -581,15 +723,15 @@ async def answer_run(
     under its current budget; this request does not run the model.
     """
     continued = await parked.answer(ctx, run_id, data.responses)
-    return await run_result(
+    result = await run_result(
         service, ctx, continued.segment, continues_in_chat=continued.continues_in_chat
     )
+    return await costs.run_result(ctx, result)
 
 
 @router.get(
     "/approvals",
     response_model=ApprovalList,
-    dependencies=[Depends(require(Perm.APPROVALS_DECIDE))],
 )
 async def list_approvals(
     service: ApprovalSvc,
@@ -604,6 +746,10 @@ async def list_approvals(
     outside_live_calls: bool = Query(
         False, description="Leave out the calls a live voice call is deciding"
     ),
+    run_id: Annotated[
+        list[UUID] | None,
+        Query(max_length=50, description="Only the calls these runs parked on"),
+    ] = None,
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
 ) -> Any:
@@ -618,6 +764,10 @@ async def list_approvals(
     Oldest first by default, and the default is load-bearing. Nothing expires a
     parked call, so the oldest row can be from months ago; a newest-first queue
     would bury exactly the row somebody needs to see.
+
+    Needs `approvals:decide` for the organization's queue. Without it, the
+    caller's own pending platform calls that always ask, the ones only they may
+    answer, signed in as themselves; `status` does not widen that.
     """
     items, total = await service.list_approvals(
         ctx,
@@ -627,6 +777,7 @@ async def list_approvals(
             created_from=created_from,
             created_to=created_to,
             outside_live_calls=outside_live_calls,
+            run_ids=run_id,
         ),
         oldest_first=oldest_first,
         skip=skip,
@@ -672,7 +823,6 @@ async def export_approvals(
 @router.post(
     "/approvals/{approval_id}",
     response_model=ApprovalRead,
-    dependencies=[Depends(require(Perm.APPROVALS_DECIDE))],
 )
 async def decide_approval(
     approval_id: UUID, data: ApprovalDecision, service: ParkedRunSvc, ctx: Auth
@@ -684,6 +834,12 @@ async def decide_approval(
     on an earlier call leaves the run waiting. The response says `continues_in_chat`
     for every person's decision on such a run, and a client must not resume the
     run itself then. A key's decision continues nothing.
+
+    Needs `approvals:decide`. A platform call that always asks - accepting an
+    improvement, publishing an agent - runs with its run's person's authority, so
+    only that person, signed in as themselves, may approve it, and they need no
+    permission beyond being that person. Anybody else holding `approvals:decide`
+    may reject it.
     """
     decided = await service.decide(
         ctx,
@@ -693,7 +849,11 @@ async def decide_approval(
         **({"remember_scope": data.remember_scope} if data.remember_scope else {}),
     )
     read = ApprovalRead.model_validate(decided.approval)
-    tool_args, context = withhold(decided.hidden, tool_args=read.tool_args, context=read.context)
+    tool_args, context = withhold(
+        decided.hidden,
+        tool_args=read.tool_args,
+        context=read.context if decided.described else None,
+    )
     return read.model_copy(
         update={
             "continues_in_chat": decided.continues_in_chat,
@@ -731,12 +891,15 @@ async def get_spend(
     """
     since = from_date if from_date is not None else datetime.now(UTC) - timedelta(days=days)
     agents = await service.spend_by_agent(ctx, since=since, until=to_date)
+    window = await service.window_spend(ctx, since=since, until=to_date)
     return CostSummary(
         # Null once a range is explicit: "30 days" beside a `from`/`to` that says
         # otherwise is a second answer to a question already answered.
         period_days=None if from_date is not None else days,
         from_date=since,
         to_date=to_date,
+        window_cost_usd=window.total,
+        window_retained_usd=window.retained,
         month_to_date_usd=await service.monthly_spend(ctx),
         # How much of everything below is a fact. Summed from the per-agent rows
         # rather than queried again, so this figure and `by_agent` cannot

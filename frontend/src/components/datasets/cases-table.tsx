@@ -158,13 +158,13 @@ export function CasesTable({
       key: "actions",
       header: <span className="sr-only">{t("table.actions")}</span>,
       align: "right",
-      className: "w-20",
+      className: "w-20 touch:w-32",
       cell: (item) => (
         <div className="flex items-center justify-end gap-1">
           <Button
             variant="ghost"
             size="icon"
-            className="text-muted-foreground size-7"
+            className="text-muted-foreground touch:size-12 touch:shrink-0 size-7"
             aria-label={t("openCase")}
             onClick={(event) => {
               event.stopPropagation();
@@ -179,7 +179,7 @@ export function CasesTable({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="text-muted-foreground size-7"
+                  className="text-muted-foreground touch:size-12 touch:shrink-0 size-7"
                   aria-label={t("caseActions")}
                   onClick={(event) => event.stopPropagation()}
                 >
@@ -207,6 +207,7 @@ export function CasesTable({
   ];
   return (
     <DataTable
+      fillHeight
       className="[&_thead]:bg-foreground/[0.025] [&_th]:text-muted-foreground [&_tbody_tr]:border-border/50 [&_td]:border-border/40 rounded-none border-0 bg-transparent [&_td]:border-r [&_td:last-child]:border-r-0 [&_th]:text-xs [&_th]:font-medium"
       columns={columns}
       rows={cases}

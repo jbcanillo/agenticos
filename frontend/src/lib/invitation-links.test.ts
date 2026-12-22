@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   invitationFlowFrom,
@@ -28,6 +28,8 @@ describe("reading a token out of a path", () => {
   it("finds one behind a locale prefix", () => {
     // `localePrefix: "as-needed"`, so both shapes are real.
     expect(invitationTokenFrom("/pl/invitations/abc123")).toBe("abc123");
+    expect(invitationTokenFrom("/zh-hans/invitations/abc123")).toBe("abc123");
+    expect(invitationTokenFrom("/zh-hant/invitations/abc123")).toBe("abc123");
   });
 
   it("tolerates a trailing slash", () => {
@@ -73,6 +75,7 @@ describe("the flow a staging is bound to", () => {
   it("is read back off the landing, behind a locale prefix too", () => {
     expect(invitationFlowFrom(pendingLandingFor(flow))).toBe(flow);
     expect(invitationFlowFrom(`/pl/invitations/pending?flow=${flow}`)).toBe(flow);
+    expect(invitationFlowFrom(`/zh-hans/invitations/pending?flow=${flow}`)).toBe(flow);
     expect(invitationFlowFrom(`/invitations/pending/?flow=${flow}&registered=true`)).toBe(flow);
   });
 
@@ -98,6 +101,23 @@ describe("the flow a staging is bound to", () => {
 
   it("is not read as a token, so the landing is never staged", () => {
     expect(invitationTokenFrom(pendingLandingFor(flow))).toBeNull();
+  });
+
+  it("rejects backslashes that the URL parser resolves to an external origin", () => {
+    expect(invitationFlowFrom(`/\\evil.example/invitations/pending?flow=${flow}`)).toBeNull();
+    expect(invitationFlowFrom("/\\[")).toBeNull();
+  });
+
+  it("propagates unexpected parser failures instead of treating them as invalid links", () => {
+    const failure = new Error("URL parser unavailable");
+    const parser = vi.spyOn(globalThis, "URL").mockImplementationOnce(function () {
+      throw failure;
+    });
+    try {
+      expect(() => invitationFlowFrom(pendingLandingFor(flow))).toThrow(failure);
+    } finally {
+      parser.mockRestore();
+    }
   });
 });
 

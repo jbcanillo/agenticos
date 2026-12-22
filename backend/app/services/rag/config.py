@@ -1,6 +1,7 @@
 """RAG configuration."""
 
 from enum import StrEnum
+from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -14,12 +15,17 @@ class DocumentExtensions(StrEnum):
     TXT = ".txt"
 
 
-# Extensions read by the built-in Python parsers, whichever PDF parser is
-# configured: `TextDocumentParser` and `DocxDocumentParser` handle these and
-# the parser choice never enters into it.
-NATIVE_FORMATS: set[str] = {".txt", ".md", ".docx"}
+# Extensions read by the built-in text reader, whichever parser is configured:
+# `TextDocumentParser` handles these and the parser choice never enters into it.
+TEXT_FORMATS: set[str] = {".txt", ".md"}
 
-# Extensions each PDF parser is routed for, *in addition* to the native ones.
+# Everything a built-in reader can take, so every parser accepts it: the text
+# formats always, and `.docx` when the chosen parser does not claim it -
+# `DocxDocumentParser` reads it then, tables as markdown. A parser that claims
+# `.docx` (LiteParse, LlamaParse, Docling) reads it itself.
+NATIVE_FORMATS: set[str] = TEXT_FORMATS | {".docx"}
+
+# Extensions each parser is routed for, *in addition* to the native ones.
 #
 # These sets are a promise, not a wish list: `/rag/supported-formats`
 # advertises them, `RAGDocumentService.upload` accepts on them, and
@@ -34,6 +40,8 @@ NATIVE_FORMATS: set[str] = {".txt", ".md", ".docx"}
 # `tests/services/test_supported_formats.py` pins each set against what the
 # pipeline actually routes, so widening one here without teaching the parser
 # fails the suite rather than the user's upload.
+# Not `.docx`: a free PyMuPDF lays a Word table out as a column of loose cells,
+# so the built-in reader takes `.docx` under PyMuPDF (see `DocxDocumentParser`).
 PYMUPDF_PDF_FORMATS: set[str] = {".pdf"}
 
 # LiteParse reads PDFs directly through PDFium and converts everything else to
@@ -62,8 +70,7 @@ LITEPARSE_IMAGE_FORMATS: set[str] = {
 # Mirrors OFFICE_EXTENSIONS + PRESENTATION_EXTENSIONS, then SPREADSHEET_EXTENSIONS,
 # in liteparse's `conversion.rs`. Kept in that order so the two can be diffed.
 # Split in two because the first set is paginated when a PDF parser reads it
-# and the second is not, which is what a citation's page rests on (#2489);
-# `.docx` is in the first but always reaches the native parser instead.
+# and the second is not, which is what a citation's page rests on (#2489).
 LITEPARSE_PAGED_OFFICE_FORMATS: set[str] = {
     ".doc",
     ".docx",
@@ -109,6 +116,7 @@ LITEPARSE_PDF_FORMATS: set[str] = {".pdf"} | LITEPARSE_IMAGE_FORMATS | LITEPARSE
 LLAMAPARSE_PDF_FORMATS: set[str] = {
     ".pdf",
     ".doc",
+    ".docx",
     ".pptx",
     ".ppt",
     ".rtf",
@@ -123,26 +131,61 @@ LLAMAPARSE_PDF_FORMATS: set[str] = {
     ".csv",
 }
 
+# Docling Serve converts these. The extensions are the ones its documented
+# input formats cover that this pipeline stores; `.md` and `.txt` stay with the
+# built-in reader.
+DOCLING_PDF_FORMATS: set[str] = {
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".tif",
+    ".tiff",
+    ".bmp",
+    ".webp",
+    ".docx",
+    ".pptx",
+    ".xlsx",
+    ".html",
+    ".htm",
+    ".csv",
+}
+
+# A vision model reads what can be drawn as pages: a PDF, a picture, and an office
+# document LibreOffice turns into a PDF first. A spreadsheet has no pages to draw.
+VISION_IMAGE_FORMATS: set[str] = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
+VISION_PDF_FORMATS: set[str] = {".pdf"} | VISION_IMAGE_FORMATS | LITEPARSE_PAGED_OFFICE_FORMATS
+
+# What a server answering the Markdown contract is sent. Which of these it actually
+# reads is its own answer: one it does not take is refused by the server.
+MARKDOWN_HTTP_PDF_FORMATS: set[str] = (
+    DOCLING_PDF_FORMATS | LITEPARSE_PAGED_OFFICE_FORMATS | {".xls", ".ods", ".gif", ".epub"}
+)
+
 PYMUPDF_FORMATS: set[str] = NATIVE_FORMATS | PYMUPDF_PDF_FORMATS
 LITEPARSE_FORMATS: set[str] = NATIVE_FORMATS | LITEPARSE_PDF_FORMATS
 LLAMAPARSE_FORMATS: set[str] = NATIVE_FORMATS | LLAMAPARSE_PDF_FORMATS
+DOCLING_FORMATS: set[str] = NATIVE_FORMATS | DOCLING_PDF_FORMATS
+VISION_FORMATS: set[str] = NATIVE_FORMATS | VISION_PDF_FORMATS
+MARKDOWN_HTTP_FORMATS: set[str] = NATIVE_FORMATS | MARKDOWN_HTTP_PDF_FORMATS
 
 PARSER_FORMATS: dict[str, set[str]] = {
     "pymupdf": PYMUPDF_FORMATS,
     "liteparse": LITEPARSE_FORMATS,
     "llamaparse": LLAMAPARSE_FORMATS,
-}
-
-PARSER_PDF_FORMATS: dict[str, set[str]] = {
-    "pymupdf": PYMUPDF_PDF_FORMATS,
-    "liteparse": LITEPARSE_PDF_FORMATS,
-    "llamaparse": LLAMAPARSE_PDF_FORMATS,
+    "docling": DOCLING_FORMATS,
+    "openai_vision": VISION_FORMATS,
+    "markdown_http": MARKDOWN_HTTP_FORMATS,
 }
 
 
 def get_supported_formats(parser_name: str = "pymupdf") -> set[str]:
-    """Get supported file formats for a given parser."""
-    return PARSER_FORMATS.get(parser_name, PYMUPDF_FORMATS)
+    """The formats a parser is routed for; an unknown name is an error, never PyMuPDF's set.
+
+    Raises:
+        KeyError: If `parser_name` names no parser.
+    """
+    return PARSER_FORMATS[parser_name]
 
 
 EMBEDDING_DIMENSIONS: dict[str, int] = {
@@ -160,6 +203,23 @@ EMBEDDING_DIMENSIONS: dict[str, int] = {
     "mistralai/codestral-embed-2505": 1536,
     "google/gemini-embedding-2": 3072,
     "google/gemini-embedding-001": 3072,
+    "amazon.titan-embed-text-v2:0": 1024,
+    "amazon.titan-embed-text-v1": 1536,
+    "cohere.embed-multilingual-v3": 1024,
+    "cohere.embed-english-v3": 1024,
+    "eu.cohere.embed-v4:0": 1536,
+    "us.cohere.embed-v4:0": 1536,
+    "cohere.embed-v4:0": 1536,
+    "global.cohere.embed-v4:0": 1536,
+    "amazon.titan-embed-image-v1": 1024,
+    "amazon.nova-2-multimodal-embeddings-v1:0": 3072,
+    "twelvelabs.marengo-embed-3-0-v1:0": 512,
+    "eu.twelvelabs.marengo-embed-3-0-v1:0": 512,
+    "us.twelvelabs.marengo-embed-3-0-v1:0": 512,
+    "eu.twelvelabs.marengo-embed-2-7-v1:0": 1024,
+    "us.twelvelabs.marengo-embed-2-7-v1:0": 1024,
+    "mistral-embed": 1024,
+    "codestral-embed": 1536,
     "all-MiniLM-L6-v2": 384,
     "all-mpnet-base-v2": 768,
     "bge-small-en-v1.5": 384,
@@ -197,7 +257,7 @@ class DocumentParser(BaseModel):
 class PdfParser(BaseModel):
     """PDF parsing settings."""
 
-    method: str = "pymupdf"  # Runtime: pymupdf, llamaparse, liteparse
+    method: str = "pymupdf"  # pymupdf, llamaparse, liteparse, docling, openai_vision, markdown_http
     api_key: str = ""
     tier: str = "agentic"
     # LiteParse-specific. ocr_server_url=None falls back to bundled Tesseract.
@@ -207,9 +267,25 @@ class PdfParser(BaseModel):
     liteparse_ocr_language: str = "eng"
     liteparse_timeout_seconds: float = 600.0
     liteparse_auto_ocr: bool = True
+    pymupdf_output_format: str = "markdown"
+    pymupdf_remove_headers_footers: bool = True
     liteparse_output_format: str = "markdown"
+    liteparse_remove_headers_footers: bool = True
     liteparse_dpi: float = 150.0
     liteparse_max_pages: int = 1000
+    # The document parser connection Docling, the vision parser and the Markdown
+    # parser send documents to, resolved: its address, key and (for a vision
+    # connection) model. Their page limit, deadline and drawing resolution are the
+    # `liteparse_*` values above; renaming them would touch every stored caller for
+    # no gain.
+    parser_connection_id: UUID | None = None
+    parser_base_url: str | None = None
+    parser_api_key: str = Field(default="", repr=False)
+    parser_model: str | None = None
+    vision_prompt: str | None = None
+    docling_ocr_languages: list[str] = Field(default_factory=list)
+    docling_ocr_preset: str = "auto"
+    docling_table_mode: str = "accurate"
 
 
 # The collection a caller gets when they name none: the `--collection` default on
@@ -264,5 +340,7 @@ class RAGSettings(BaseModel):
     document_parser: DocumentParser = Field(default_factory=DocumentParser)
     pdf_parser: PdfParser = Field(default_factory=PdfParser)
     enable_image_description: bool = True
+    min_image_area_percent: float = Field(default=0.5, ge=0.0, le=100.0)
+    max_image_area_percent: float = Field(default=90.0, ge=0.0, le=100.0)
     image_description_model: str = ""
     gdrive_ingestion: bool = True

@@ -1,5 +1,7 @@
 "use client";
 
+import { NativeDisclosure } from "@/components/ui/native-disclosure";
+
 import { toolLookupName } from "@/lib/tool-identity";
 
 import { useEffect, useRef, useState } from "react";
@@ -7,6 +9,7 @@ import type { ReactNode } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { ChevronRight, Paperclip, ThumbsDown } from "lucide-react";
 
+import { ReactionChips } from "@/components/chat/reaction-chips";
 import { CopyButton } from "@/components/chat/copy-button";
 import { TableCallReadout } from "@/components/chat/tool-results/table-call";
 import { MarkdownContent } from "@/components/chat/markdown-content";
@@ -347,14 +350,14 @@ function TimelineTurn({
             part.type === "tool" && part.toolCall !== undefined ? (
               <RawToolCall key={part.id} toolCall={part.toolCall} />
             ) : part.type === "thinking" ? (
-              <details key={part.id} className="text-muted-foreground text-sm">
+              <NativeDisclosure key={part.id} className="text-muted-foreground text-sm">
                 <summary className="cursor-pointer select-none">{t("reasoning")}</summary>
                 {/* The model's own reasoning is markdown too - it writes lists
                     and headings in here exactly as it does in an answer. */}
                 <div className="mt-1">
                   <MarkdownContent content={part.content ?? ""} inertImages />
                 </div>
-              </details>
+              </NativeDisclosure>
             ) : part.type === "ask_user" ? (
               <div
                 key={part.id}
@@ -386,6 +389,10 @@ function TimelineTurn({
       {message.files && message.files.length > 0 && (
         <TurnAttachments runId={runId} files={message.files} />
       )}
+
+      {/* What the people in the chat said with emoji, read-only here: a
+          reaction is not a rating, but it is what they made of the answer. */}
+      <ReactionChips groups={message.reactions ?? []} onToggle={null} className="mt-2" />
 
       {/* The words somebody left with a thumb down - the complaint, beside the
           answer it judged. */}
@@ -510,7 +517,7 @@ function RawToolCall({ toolCall }: { toolCall: ToolCall }) {
       ? toolCall.result
       : JSON.stringify(toolCall.result, null, 2);
   return (
-    <details
+    <NativeDisclosure
       className="group/tool bg-muted/40 rounded-lg"
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
@@ -518,10 +525,6 @@ function RawToolCall({ toolCall }: { toolCall: ToolCall }) {
           reader matching it against a trace - and how it ended as a dot and a
           word rather than the raw state name. */}
       <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs select-none">
-        <ChevronRight
-          className="text-muted-foreground h-3.5 w-3.5 shrink-0 transition-transform group-open/tool:rotate-90"
-          aria-hidden
-        />
         <span className="text-foreground font-medium">
           {toolDisplayName(toolLookupName(toolCall) || toolCall.name, tTools)}
         </span>
@@ -569,6 +572,6 @@ function RawToolCall({ toolCall }: { toolCall: ToolCall }) {
           </>
         )}
       </div>
-    </details>
+    </NativeDisclosure>
   );
 }

@@ -4,11 +4,9 @@
  * Two different things live here and the difference is the whole design:
  *
  * - The **catalog** (`GET /agents/mcp-catalog`) is the organization-level list
- *   of servers the platform vouches for. It is curated and read-only - there is
- *   no endpoint that adds to it, so nothing in the UI may pretend there is.
+ *   of curated servers and templates that the organization's MCP managers publish.
  * - A **connection** (`/me/mcp-connections`) is a user's own credentialed link
- *   to one of those servers. It is the only writable half, and the only half
- *   that has an id.
+ *   to one of those servers.
  *
  * `McpConnectionRecord` deliberately is not redefined here - it already lives in
  * `@/lib/mcp-connections-api` next to the calls that return it.
@@ -19,6 +17,16 @@ export type McpAuthKind = "none" | "token" | "oauth";
 
 /** One connectable server in the organization catalog. */
 export interface McpCatalogEntry {
+  personal_fields?: {
+    name: string;
+    label: string;
+    description: string;
+    type: "password" | "text";
+    required: boolean;
+    sensitive: boolean;
+    header: string;
+  }[];
+  field_revision?: string | null;
   key: string;
   name: string;
   description: string;
@@ -42,6 +50,7 @@ export interface McpCatalogEntry {
    */
   reviewed?: boolean;
   /** A saved server outside the curated catalog and mirrored registry. */
+  gallery_visible?: boolean;
   custom?: boolean;
   /** Accessible accounts grouped by the listing API; null uses legacy matching. */
   connection_ids?: string[] | null;
@@ -120,12 +129,17 @@ export interface PlatformMcpTool {
   description: string;
   /** What it works on, which is how the Builder groups the tools. */
   group: PlatformToolGroup;
-  /** Whether it changes something - held for approval under `approval: writes`. */
+  /** Whether it changes persisted state. Approval defaults are separate. */
   writes: boolean;
   /** Runs without approval under every policy: it changes only the caller's own preference. */
   ungated?: boolean;
-  /** Asks under every binding, its own `never` included: it widens who has authority. */
+  /** Runs under the default writes policy; explicit required/all policies still ask. */
+  default_approval_free?: boolean;
+  conditional_approval?: boolean;
+  /** Every call requires a fresh human answer, including under standing consent. */
   always_asks?: boolean;
+  /** An always-asking tool a `never` releases, only in a conversation with the person. */
+  waivable?: boolean;
   /** A read held for approval all the same: it releases a whole past conversation. */
   held?: boolean;
 }

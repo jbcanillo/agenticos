@@ -22,6 +22,7 @@ import pytest
 
 from app.core import background
 from app.db.vector_tables import VectorScope
+from app.repositories import rag_document_picture as document_picture_repo
 from app.repositories import rag_document_repo
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import (
@@ -198,6 +199,7 @@ class TestWhatTheUploadPathRecords:
                     document_id="vector-doc",
                     chunk_count=42,
                     replaced_document_id=None,
+                    warnings=None,
                 )
             ),
         )
@@ -220,6 +222,7 @@ class TestWhatTheUploadPathRecords:
             vector_document_id="vector-doc",
             chunk_count=42,
             replaced_document_id=None,
+            warnings=None,
             attempt=1,
         )
 
@@ -271,13 +274,16 @@ class TestWhatTheUploadPathRecords:
 
         assert bound == [scope]
 
-    @pytest.mark.parametrize("name", ["chunk_count", "replaced_document_id", "attempt"])
+    @pytest.mark.parametrize("name", ["chunk_count", "replaced_document_id", "warnings", "attempt"])
     def test_recording_an_ingest_cannot_omit_what_it_must_report(self, name):
         """The signature is the guard. Four call sites took a `chunk_count=0`
         default and nothing anywhere failed, so the number is keyword-only and
         required - a fifth caller does not compile rather than reporting zero.
         `replaced_document_id` is the same trap: omitting it leaves the replaced
         document's row behind and the collection over-reports by its size.
+        `warnings` is the same again: a completion that does not write the column
+        leaves the last attempt's count of undescribed pictures on a document
+        whose pictures are now all described.
         `attempt` (#1598) is the same trap one layer up: read back from
         `doc.ingestion_attempt` instead of carried from dispatch, a slow
         settlement could steal a later retry's notification dedup key.
@@ -333,7 +339,9 @@ class TestRetiringWhatAReplacementDeleted:
 
     async def test_completing_a_replacement_deletes_the_row_it_superseded(self, monkeypatch):
         stale_id = uuid.uuid4()
-        stale = MagicMock(id=stale_id, storage_path="rag/docs/handbook.md")
+        stale = MagicMock(
+            id=stale_id, storage_path="rag/docs/handbook.md", parsed_content_path=None
+        )
         # `organization_id=None` keeps this test scoped to retirement, not the
         # notification write `complete_ingestion` also makes (#1598) - covered
         # separately in `tests/test_notifications.py`.
@@ -344,6 +352,7 @@ class TestRetiringWhatAReplacementDeleted:
 
         monkeypatch.setattr(rag_document_repo, "update_status", AsyncMock())
         monkeypatch.setattr(rag_document_repo, "get_superseded", AsyncMock(return_value=[stale]))
+        monkeypatch.setattr(document_picture_repo, "storage_paths", AsyncMock(return_value=[]))
         monkeypatch.setattr(
             rag_document_repo,
             "delete",
@@ -359,6 +368,7 @@ class TestRetiringWhatAReplacementDeleted:
             vector_document_id="new-vector-doc",
             chunk_count=9,
             replaced_document_id="old-vector-doc",
+            warnings=None,
             attempt=1,
         )
 
@@ -372,11 +382,12 @@ class TestRetiringWhatAReplacementDeleted:
         and it is the path that accumulates them fastest - nothing to unlink, so no
         durable run is dispatched for it.
         """
-        stale = MagicMock(id=uuid.uuid4(), storage_path="")
+        stale = MagicMock(id=uuid.uuid4(), storage_path="", parsed_content_path=None)
         deleted: list[uuid.UUID] = []
 
         monkeypatch.setattr(rag_document_repo, "update_status", AsyncMock())
         monkeypatch.setattr(rag_document_repo, "get_superseded", AsyncMock(return_value=[stale]))
+        monkeypatch.setattr(document_picture_repo, "storage_paths", AsyncMock(return_value=[]))
         monkeypatch.setattr(
             rag_document_repo,
             "delete",
@@ -403,6 +414,7 @@ class TestRetiringWhatAReplacementDeleted:
             vector_document_id="new-vector-doc",
             chunk_count=9,
             replaced_document_id="old-vector-doc",
+            warnings=None,
             attempt=1,
         )
         await _run_deferred(db)
@@ -434,6 +446,7 @@ class TestRetiringWhatAReplacementDeleted:
             vector_document_id="new-vector-doc",
             chunk_count=9,
             replaced_document_id=None,
+            warnings=None,
             attempt=1,
         )
 

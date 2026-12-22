@@ -52,6 +52,8 @@ export function CapabilityGallery({
   const opened = shelves.flatMap((shelf) => shelf.entries).find((e) => e.id === openedId);
   return (
     <div className="space-y-6">
+      {/* Every shelf open, Advanced included: a folded shelf hid capabilities
+          an agent already had switched on. */}
       {shelves.map((shelf) => (
         <Shelf
           key={shelf.name}

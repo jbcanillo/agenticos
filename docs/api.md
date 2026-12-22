@@ -27,7 +27,8 @@ session. API clients read conversation messages through `GET /api/v1/conversatio
 ### Organization API keys
 
 A key is issued by a member, in one organization, from **Settings → API**
-(or `POST /api/v1/api-keys` from a signed-in session). It carries that member's
+(or `POST /api/v1/api-keys` from a signed-in session, which
+[confirms it is them](#confirming-its-you) first). It carries that member's
 authority, narrowed twice:
 
 - **To the permissions it was issued with.** Pick a preset — *Read-only*,
@@ -70,11 +71,13 @@ Approving personal routines and watches requires the explicit `personal:consent`
 **Setting up work that acts as you is yours to do with a key you issued.** A
 key you created, or an MCP client's token you authorized, may create and change
 your own [routines](triggers.md) that act as you (`runs_as_creator`) and your
-[watches](console.md), review a routine's sources, and publish an agent without
+[watches](console.md), review a routine's access, and publish an agent without
 withdrawing the consent of routines you made to act as you. The run those
-routines start is still the routine's, under its reviewed sources and budget.
+routines start is still the routine's, under its access review, current permissions and budget.
 An agent's own run credential cannot do this outside your private chat, and
 neither can an administrator impersonating you.
+
+Creating a routine reviews its access within the creator's authority; it does not approve later source growth. `GET /agents/{agent_id}/triggers/{trigger_id}/access` returns the routine's [access review](governance.md#routine-access): its sources, each tool's setting and a `review_token`. `PUT` the same path with that token saves a new one, and is refused with 409 if the sources, tools or routine changed since. A key you issued with `personal:consent` may set `ask`, `off` and `allow` on reads. `allow` on a tool that changes something, `delegates: allow` and `mode: trust_agent` need a console session, so a routine created through a key starts with those tools set to ask. The review separates `required_unavailable_sources` from optional MCP gaps in `unavailable_sources`.
 
 Conversations are public too: `GET /api/v1/conversations` lists the issuer's
 chats (`runs:view`), and `POST /api/v1/conversations` with a `title` and
@@ -159,6 +162,67 @@ next frame on a revoked session closes the socket, not only the next HTTP reques
 Refreshing does not start a new session — the refresh token rotates in place and
 the access token keeps naming the same one — so a long-lived connection is not cut
 off by a routine refresh.
+
+A refresh token the session has already rotated away ends the session when it is
+presented again, whichever rotation spent it, unless it was spent within the last
+`REFRESH_REUSE_GRACE_SECONDS`. Signing out with any token of the session's chain
+ends it. A session lasts `SESSION_MAX_LIFETIME_DAYS` from its sign-in however often
+it refreshes, and the device then signs in again. A sign-in link works once, the
+newest replaces any earlier one, and a password change revokes one already sent.
+
+Signing out everywhere ends sessions and nothing else. API keys a person issued,
+applications they connected, chat accounts linked to them and the signing secrets
+of event routines that run as them keep working. `GET /api/v1/users/me/credentials`
+lists them across every organization, and `POST /api/v1/users/me/credentials/revoke`
+ends them together only when you explicitly request it. Changing the password
+(`POST /auth/password/change`) or resetting it (`POST /auth/password-reset/confirm`)
+ends existing sessions while preserving these integrations.
+
+A routine's replaced secret is shown to
+nobody: rotate it again to read one to paste into the sender. Workflow webhooks
+that run as the person get a new secret the same way, event sources they own stop
+admitting deliveries, and their routines and workflows fed by a source somebody
+else owns are paused.
+
+The explicit revocation batch records `user.credentials_revoked` summaries for changed
+organization credentials and for the account, after all changes finish. It does
+not emit separate rotation, unlink or Discord sync entries from that batch.
+Manual operations keep their normal audit entries; summaries contain counts,
+never credential values.
+
+### Confirming it's you { #confirming-its-you }
+
+Sensitive actions from the same account wait for each other until the request commits. Ordinary chat, agent runs and API-key requests keep their existing concurrency.
+
+Changing the account's email, transferring an organization's ownership, deleting
+an organization, inviting people, issuing an API key and approving an application
+need a session that signed in within the last ten minutes. Older sessions are
+refused with `403` and `STEP_UP_REQUIRED`:
+
+```json
+{
+  "error": {
+    "code": "STEP_UP_REQUIRED",
+    "message": "Confirm it's you to continue",
+    "details": { "method": "password", "within_minutes": 10 }
+  }
+}
+```
+
+With `method` `password`, send the password to `POST /api/v1/auth/step-up`
+(`{"password": "..."}`) and repeat the request. With `sign_in`, the account has no
+password here, so sign in again. A refresh does not count as signing in. A device
+paired from another session and an impersonation are refused until they confirm.
+An API key cannot confirm, so it is refused too, except when inviting people.
+
+### An unconfirmed address { #an-unconfirmed-address }
+
+Where the deployment [requires confirmed email
+addresses](deployment.md#confirmed-email-addresses), an account whose address is
+not confirmed is refused with `403` and `EMAIL_CONFIRMATION_REQUIRED` - at sign-in,
+on a refresh, with an access token and with an API key it issued. Opening the
+sign-in link mailed to the address confirms it; the same requests then succeed.
+Application administrators are never refused this way.
 
 ### Work that runs after the request { #work-that-runs-after-the-request }
 
@@ -259,6 +323,13 @@ language for them on every device, and `PATCH /api/v1/users/me/agent-context`
 saves their role (`job_title`) and what they work on (`about`), which every
 agent is told. Each needs a key issued for `agents:run`.
 
+A key can also file an agent's answer in a dataset:
+`POST /api/v1/datasets/{dataset_id}/cases/from-message` with the answer's
+`message_id`, as **Add to dataset** does in Activity - for example a scheduled
+workflow collecting the answers people rated down. It needs `datasets:edit` on the
+dataset and `runs:view`, or access to the conversation, to read the answer. The
+same answer twice is refused with `409`. The rest of the datasets stay session-only.
+
 `POST /api/v1/agents` creates an agent from the spec in its body, and keeps an
 empty field empty. With `"from_starter": true` it fills what the spec leaves out -
 the instructions, skills, the platform's own tools and the budget - from the
@@ -282,11 +353,20 @@ the run as them and posts the answer to the chat. A key's decision continues
 nothing: a person has to resume that run from the console within about an hour of
 the last decision, or it is ended.
 
+A run asked in the console's web chat is continued by the server too, when a
+person decides its last pending approval, and its progress reaches the chat as
+a live turn. A proxy timeout on the approval request does not interrupt the
+worker once the decision commits. The chat starter can stop the continued run while following it. Other readers can close their live view.
+A call an MCP app asked for is still left to the app. A key's decision on such a
+run continues nothing either; unless the person resumes it, the run is ended 15
+minutes after that decision.
+
 `continues_in_chat` says so: it is on `ApprovalRead`, on `AgentRunRead` (the single
 read) and on the result of a resume and of an answer. It is always false on
-`POST /agents/{id}/run`, and for an API key. When it is true, do not call
-`/resume`. A `/resume` that arrives second gets the existing `400`, with the run's
-`status`. See [Decided outside the chat](channels.md#decided-outside-the-chat).
+`POST /agents/{id}/run`, and for an API key. On a person's decision about a web
+chat run it is true, while that run's own `AgentRunRead` keeps it false: there is
+no other chat to post to. When it is true, do not call `/resume`. A `/resume`
+that arrives second gets the existing `400`, with the run's `status`. See [Decided outside the chat](channels.md#decided-outside-the-chat).
 
 `GET /api/v1/conversations/{id}/transcript` reads one of the issuer's
 conversations turn by turn, with the tools each turn called and what it cost,
@@ -325,6 +405,35 @@ same body the synchronous call answers - or `failed` with `error`. Its
 `conversation_id` is known from the first answer, so a follow-up can be sent
 before the run ends. A worker runs it through the same runner, budget and
 approvals as every other surface.
+
+**Steer a running turn.** Send a text-only follow-up to the same endpoint with
+`Prefer: respond-async`, the `conversation_id` from the first response and
+`"steer": true`. Give each webhook delivery its own `Idempotency-Key` and reuse
+it when retrying that delivery. You do not need to check the run's status first.
+
+```json
+{
+  "conversation_id": "c41652a2-3bb4-44c4-9e5c-82065e62b0d6",
+  "prompt": "Use the revised forecast instead.",
+  "steer": true
+}
+```
+
+Before each model request the agent can take up to eight corrections, oldest
+first. The rest stay queued. A tool or model call in progress is not interrupted.
+
+Only a running asynchronous API request for the same conversation, agent and
+environment can take a correction. It must use the currently selected published
+version and the same API key (or the same signed-in user without a key).
+If no such run takes the message, the worker processes it as a separate turn.
+Leave out `steer` to always queue a separate turn.
+
+Poll the follow-up's own request. The terminal status `steered` means the
+run identified by `steered_into_run_id` took the correction for a model
+request, not that the run completed. There is no separate `result`, and a
+later failure of that run does not requeue the correction. A follow-up processed as its own turn returns the usual run
+status and result. Use an ordinary turn for attachments or a synchronous
+request.
 
 What can be checked at once is checked at once: an unknown conversation or
 attachment is a `404` on the `POST`, not a failure to poll for. The key's
@@ -415,6 +524,26 @@ The contract comes from the current published version, or from the draft for
 `"mode": "test"`. It applies equally over WebSocket and MCP and when another
 workflow calls it.
 
+A trigger's **file** and **files** fields take files uploaded with the start.
+`POST /api/v1/workflow-runs/with-files` is multipart: `start` is the JSON body above,
+as a string, and each `files` part has a `fields` part naming its field, in the same
+order.
+
+A `file` field takes one, a `files` field up to 20. Each file is a document,
+spreadsheet, text or image of up to `MAX_UPLOAD_SIZE_MB`, together at most
+`WORKFLOW_RUN_MAX_FILE_BYTES` (`413 FILE_QUOTA_EXCEEDED`), and becomes one of the
+run's own files, removed with them by run retention. A file for a field that takes
+none, or one too many, answers `422 WORKFLOW_RUN_INPUT_INVALID`; a reference written
+into `input` for a file field is refused with `file_not_supplied`.
+
+```bash
+curl -X POST "$BASE/api/v1/workflow-runs/with-files" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "X-Organization-Id: $ORG_ID" \
+  -F "start={\"workflow_id\": \"$WORKFLOW_ID\", \"input\": {\"brief\": \"Quote it\"}}" \
+  -F "fields=contract" -F "files=@contract.pdf"
+```
+
 `deadline_seconds` (up to thirty days) sets
 a deadline that is checked each time a node is about to be dispatched: the
 first node due after it passes fails the run with `DEADLINE_EXCEEDED`, while a
@@ -463,9 +592,11 @@ curl "$BASE/api/v1/workflows/$WORKFLOW_ID/logs/summary?days=30&tz=Europe/Warsaw"
 `GET /api/v1/workflows/{id}/logs` lists newest first - by `created_at`, then by `seq`,
 the position a line took in the log as it was written. Narrow it with `node_instance_id`
 (one step), `outcome` (a port, or `error`; repeat it to match any of several, and a
-line that left by several ports matches each of them), `run` (a run id, or its first 4 or more
-characters), `q` (text in the message) and the time window `from` (inclusive) and `to`
-(exclusive); `include_test=true` adds the lines test runs wrote. `skip` and `limit` page
+line that left by several ports matches each of them), `run` (a run id, its first 4 or more
+characters, or `last` for the newest run that wrote a line), `q` (text in the message) and the time window `from` (inclusive) and `to`
+(exclusive); `include_test=true` adds the lines test runs wrote.
+
+`skip` and `limit` page
 through it - `limit` is at most 100 - and `total` counts every matching line, so a
 client pages until `skip` reaches it.
 
@@ -639,7 +770,8 @@ in `$BASE`. Create the key under **Settings → API** with the permissions the
 example names; the console shows the key once.
 
 **Put a document into a knowledge base and search it** — a key with
-`collections:view` and `collections:edit` (the *Knowledge ingest* preset).
+`collections:view`, `collections:edit` and `collections:create` (the *Knowledge ingest*
+preset).
 Ingestion runs in the background, so a search right after the upload may not find
 the document yet; `GET /api/v1/kb/$KB_ID/documents` shows its status, and
 `GET /api/v1/kb/$KB_ID/ingestion` answers `complete` once none is still processing.
@@ -727,6 +859,11 @@ Two WebSocket endpoints, for two audiences.
 Both stream tokens as they arrive (an agent with an output guardrail streams a step
 at a time, see [Guardrails](reference/capabilities.md#guardrails)) and both produce
 an ordinary run, with the same books as everything else.
+
+When a later attempt replaces the response being streamed, both send
+`response_replaced`: discard what the request streamed since
+`model_request_start`. The frames are listed under
+[the socket's frames](channels.md#the-raw-websocket).
 
 A third, **`/api/v1/ws/events`**, only listens. It is how an open console
 [keeps up with changes made elsewhere](console.md#changes-made-elsewhere):
@@ -859,7 +996,8 @@ what lets a form mark the input instead of showing a sentence somebody has to
 re-scan the page for.
 
 A `401` carries `WWW-Authenticate: Bearer`. A cross-tenant read answers `404`,
-not `403`, for the reason above.
+not `403`, for the reason above. A `403` with `STEP_UP_REQUIRED` asks the person to
+[confirm it's them](#confirming-its-you) and try again.
 
 **A run that started and then failed names itself.** `POST /agents/{id}/run`
 answers `502` with `MODEL_CALL_FAILED` when the model provider refused or failed

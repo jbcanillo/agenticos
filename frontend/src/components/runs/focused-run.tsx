@@ -1,11 +1,12 @@
 "use client";
 
+import { useMoney } from "@/components/providers/currency-provider";
+
 import { useEffect } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 
-import { formatUsd } from "@/components/dashboard/format";
 import {
   FlaskConical,
   Activity,
@@ -22,6 +23,7 @@ import { ChatIcon as MessageSquare } from "@/components/icons/product-icons";
 
 import { AgentAvatar } from "@/components/agents/agent-avatar";
 import { RunStatusBadge } from "@/components/agents/status-badge";
+import { PartialBadge } from "@/components/runs/partial-badge";
 import { ModalityBadge, SurfaceIcon, surfaceLabel } from "@/components/runs/surface-icon";
 import { RunManifest } from "@/components/runs/run-manifest";
 import { RunMoreMenu } from "@/components/runs/run-more-menu";
@@ -29,22 +31,25 @@ import { RunTimeline } from "@/components/runs/run-timeline";
 import { ProviderIcon } from "@/components/vault/provider-icon";
 import { EmptyState, ErrorState, LoadingState } from "@/components/states";
 import { Button, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui";
-import {
-  useAgent,
-  useDelegatedRuns,
-  usePermissions,
-  usePrefetchRuns,
-  useResumeRun,
-  useRun,
-} from "@/hooks";
+import { useDelegatedRuns, usePermissions, usePrefetchRuns, useResumeRun, useRun } from "@/hooks";
+import { useAgentCard } from "@/hooks/use-agent-card";
 import { useRunsADataset } from "@/hooks/use-eval-runs";
 import { useAuthStore } from "@/stores";
 import { ApiError } from "@/lib/api-client";
 import { ROUTES } from "@/lib/constants";
 import { cn, formatDateTime, formatRunDuration, timeAgo } from "@/lib/utils";
 import { Perm } from "@/types/permissions";
-import type { AgentRun, EvalCaseLink, RunSkillUse } from "@/types/runs";
+import type { AgentRun, EvalCaseLink, RunOutcome, RunSkillUse } from "@/types/runs";
 import { RunTable } from "./run-table";
+
+/** What `undelivered_reason` says; a reason this build does not know reads `undeliveredOther`. */
+const UNDELIVERED_KEY: Record<
+  string,
+  "undeliveredWindowNoTemplate" | "undeliveredWindowTemplateFailed" | undefined
+> = {
+  window_no_template: "undeliveredWindowNoTemplate",
+  window_template_failed: "undeliveredWindowTemplateFailed",
+};
 
 /**
  * One run as a trace: what went in, what the agent did, what it cost, and the
@@ -96,9 +101,11 @@ export function FocusedRun({
   const t = useTranslations("pages.runs");
   const tTime = useTranslations("time");
   const locale = useLocale();
+  const { format: formatMoney } = useMoney();
   const { can } = usePermissions();
   const meId = useAuthStore((state) => state.user?.id ?? null);
-  const { run, isLoading, error } = useRun(runId);
+  const { run, isLoading, error, refetch } = useRun(runId);
+  const common = useTranslations("common");
   // Scoring a run takes `datasets:run` on the dataset scored against, which a grant on
   // one widens past the role - so the menu is for who may run a dataset with a case.
   const scoresRuns = useRunsADataset({ enabled: run?.conversation_id != null });
@@ -154,6 +161,21 @@ export function FocusedRun({
     return () => window.removeEventListener("keydown", step);
   }, [prevRunId, nextRunId, onFocusRun]);
 
+  const unavailableHeader = onClose !== undefined && (
+    <div className="border-border flex items-center justify-between border-b px-4 py-3">
+      <h2 className="text-sm font-medium">{t("runDetail")}</h2>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        aria-label={t("closeRunDetail")}
+        onClick={onClose}
+      >
+        <X className="size-4" aria-hidden />
+      </Button>
+    </div>
+  );
+
   // Before the wait, because holding the previous run's row means `isLoading` is
   // false while a failure for *this* one is already known - and the held row
   // would otherwise be drawn as though it were the answer to the id in the URL.
@@ -163,15 +185,29 @@ export function FocusedRun({
     // the link. Anything else is a fact about the request, and saying "no such
     // run" for a refused permission sends somebody looking for a run that is
     // there.
-    return error instanceof ApiError && error.status === 404 ? (
-      <EmptyState icon={Activity} title={t("noSuchRun")} description={t("theRunNamedIn")} />
-    ) : (
-      <ErrorState title={t("runCouldNotBeRead")} />
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        {unavailableHeader}
+        {error instanceof ApiError && error.status === 404 ? (
+          <EmptyState icon={Activity} title={t("noSuchRun")} description={t("theRunNamedIn")} />
+        ) : (
+          <ErrorState
+            title={t("runCouldNotBeRead")}
+            cta={{ label: common("retry"), onClick: () => void refetch() }}
+          />
+        )}
+      </div>
     );
   }
   if (isLoading || run === undefined) {
-    return <LoadingState variant="skeleton-table" columns={6} rows={2} />;
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        {unavailableHeader}
+        <LoadingState variant="skeleton-table" columns={6} rows={2} />
+      </div>
+    );
   }
+  const usedTokens = run.input_tokens > 0 || run.output_tokens > 0;
 
   return (
     // `Tabs` is the shell rather than a section of it, because the strip belongs
@@ -200,6 +236,7 @@ export function FocusedRun({
               header simply starts at the status - never a request that 403s. */}
             {can(Perm.agentsView) && <AgentIdentity agentId={run.agent_id} />}
             <RunStatusBadge status={run.status} />
+            <PartialBadge reason={run.partial_reason} status={run.status} />
             {run.eval_case && (
               <Link
                 href={evalCaseHref(run.eval_case)}
@@ -296,19 +333,24 @@ export function FocusedRun({
         {/* The three numbers somebody opens a run to check, on one filled
             strip rather than four columns of capitals - a date there wrapped
             onto two lines and set the strip's height. */}
+        {/* A run that never reached the model has no tokens to report, and
+            "0 → 0" beside its error only reads as a second failure. */}
         <dl
           className={cn(
-            "bg-muted/50 divide-foreground/[0.06] grid grid-cols-3 divide-x rounded-xl",
+            "bg-muted/50 divide-foreground/[0.06] grid divide-x rounded-xl",
+            usedTokens ? "grid-cols-3" : "grid-cols-2",
             settling && "opacity-60",
           )}
         >
-          <Fact label={t("tokens")}>
-            {run.input_tokens.toLocaleString(locale)}
-            <span className="text-muted-foreground"> → </span>
-            {run.output_tokens.toLocaleString(locale)}
-          </Fact>
+          {usedTokens && (
+            <Fact label={t("tokens")}>
+              {run.input_tokens.toLocaleString(locale)}
+              <span className="text-muted-foreground"> → </span>
+              {run.output_tokens.toLocaleString(locale)}
+            </Fact>
+          )}
           <Fact label={t("cost")}>
-            {formatUsd(run.cost_usd, locale, 4)}
+            {formatMoney(run.cost_usd, locale)}
             {run.cost_is_partial && (
               <span className="text-muted-foreground" title={t("modelRunHadNo")}>
                 {" +"}
@@ -318,10 +360,18 @@ export function FocusedRun({
           <Fact label={t("took")}>{formatRunDuration(run.started_at, run.ended_at, locale)}</Fact>
         </dl>
 
+        {run.outcomes && run.outcomes.length > 0 && <RunOutcomes outcomes={run.outcomes} />}
+
         {!!run.tool_args_repaired && (
           <p className="text-muted-foreground flex items-center gap-1.5 text-xs">
             <Wrench className="size-3.5 shrink-0" aria-hidden />
             {t("toolArgsRepaired", { count: run.tool_args_repaired })}
+          </p>
+        )}
+
+        {run.undelivered_reason && (
+          <p role="status" className="text-warning text-xs">
+            {t(UNDELIVERED_KEY[run.undelivered_reason] ?? "undeliveredOther")}
           </p>
         )}
 
@@ -395,6 +445,17 @@ export function FocusedRun({
         data-run-scrollport
         className="min-h-0 flex-1 scrollbar-thin space-y-6 overflow-y-auto px-4 py-4"
       >
+        {run.error && (
+          <section
+            aria-label={t("recordedFailure")}
+            className="border-destructive/40 space-y-1 border-l-2 pl-3"
+          >
+            <h3 className="text-sm font-medium">{t("recordedFailure")}</h3>
+            <p className="text-muted-foreground text-sm break-words whitespace-pre-wrap">
+              {run.error}
+            </p>
+          </section>
+        )}
         <TabsContent value="timeline">
           {/* An eval case keeps no conversation: its answer and grade live on
               the eval run, so the timeline says where rather than that nothing
@@ -439,7 +500,7 @@ function evalCaseHref(link: EvalCaseLink): string {
 
 function AgentIdentity({ agentId }: { agentId: string }) {
   const t = useTranslations("pages.runs");
-  const { agent } = useAgent(agentId);
+  const { data: agent } = useAgentCard(agentId);
   if (!agent) return null;
   return (
     <Link
@@ -466,6 +527,38 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
       <dt className="text-muted-foreground text-xs">{label}</dt>
       <dd className="text-foreground truncate text-sm font-medium tabular-nums">{children}</dd>
     </div>
+  );
+}
+
+const VERDICT_TONE: Record<RunOutcome["verdict"], string> = {
+  good: "text-success",
+  bad: "text-destructive",
+  neutral: "text-muted-foreground",
+};
+
+/** What came of the run, as reported after it ended. */
+function RunOutcomes({ outcomes }: { outcomes: RunOutcome[] }) {
+  const t = useTranslations("pages.runs");
+  const locale = useLocale();
+  return (
+    <section aria-label={t("outcomes")} className="space-y-1.5">
+      <h3 className="text-muted-foreground text-xs">{t("outcomes")}</h3>
+      <ul className="space-y-1 text-sm">
+        {outcomes.map((outcome) => (
+          <li key={outcome.id} className="flex flex-wrap items-baseline gap-x-2">
+            <span className="font-mono">{outcome.label}</span>
+            <span className={cn("text-xs font-medium", VERDICT_TONE[outcome.verdict])}>
+              {t("outcomeVerdict", { verdict: outcome.verdict })}
+            </span>
+            {outcome.value !== null && <span className="tabular-nums">{outcome.value}</span>}
+            {outcome.note && <span className="text-muted-foreground">{outcome.note}</span>}
+            <span className="text-muted-foreground text-xs">
+              {formatDateTime(outcome.observed_at, locale)}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 

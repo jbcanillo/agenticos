@@ -696,7 +696,9 @@ class TestGithubEvents:
         ids=["main", "other-branch", "tag", "deleted"],
     )
     def test_a_push_fires_on_its_branches_only(self, payload, fires):
-        assert _github("push", payload, {"event": "push", "branches": ["main"]}) is fires
+        stored = GithubTriggerConfig(event="push", branches=["main"]).model_dump(mode="json")
+        assert stored["actions"] == []  # The shape already stored on existing routines.
+        assert _github("push", payload, stored) is fires
 
 
 class TestGithubConfigRefusals:
@@ -705,6 +707,7 @@ class TestGithubConfigRefusals:
         [
             {"event": "pull_request", "actions": ["published"]},
             {"event": "push", "actions": ["opened"]},
+            {"event": "issues", "actions": []},
             {"event": "issues", "mention": "@agent"},
             {"event": "release", "branches": ["main"]},
             {"event": "issues", "conclusions": ["failure"]},
@@ -712,6 +715,7 @@ class TestGithubConfigRefusals:
         ids=[
             "foreign-action",
             "push-action",
+            "empty-issue-actions",
             "mention-on-issues",
             "branches-on-release",
             "conclusion-on-issues",
@@ -829,6 +833,21 @@ def test_a_plain_sender_fragment_narrows_the_address(source, fragment, matches):
             source, headers={}, payload=payload, config={"sender_contains": fragment}
         )
         is matches
+    )
+
+
+def test_odoo_changes_only_match_the_selected_business_area():
+    assert trigger_events.event_matches(
+        "odoo",
+        headers={},
+        payload={"product_id": "odoo_projects"},
+        config={"product_id": "odoo_projects"},
+    )
+    assert not trigger_events.event_matches(
+        "odoo",
+        headers={},
+        payload={"product_id": "odoo_inventory"},
+        config={"product_id": "odoo_projects"},
     )
 
 

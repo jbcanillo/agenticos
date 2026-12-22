@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useTranslations } from "next-intl";
 
 import { Badge, Button, Textarea } from "@/components/ui";
+import { writtenOut } from "@/lib/hidden-characters";
 import { cn } from "@/lib/utils";
 import type { MergeText as MergeTextValue } from "@/types/skill-merge";
 
@@ -40,7 +41,7 @@ export function MergeText({
     <>
       <Textarea
         aria-label={t("resultOf", { label })}
-        className="min-h-24 font-mono text-xs"
+        className="min-h-24 font-mono text-xs max-md:min-h-[32dvh] max-md:rounded-xl max-md:p-4 max-md:text-base"
         value={value}
         maxLength={maxLength}
         required={maxLength !== undefined}
@@ -48,6 +49,7 @@ export function MergeText({
       />
       <Button
         size="sm"
+        className="max-md:min-h-11 max-md:w-full"
         disabled={
           draft === null ||
           draft === (text.result ?? "") ||
@@ -109,7 +111,7 @@ function Side({ title, text }: { title: string; text: string }) {
 function Body({ text }: { text: string }) {
   return (
     <pre className="bg-muted/40 rounded-md p-2 font-mono text-xs break-words whitespace-pre-wrap">
-      {text}
+      {writtenOut(text)}
     </pre>
   );
 }

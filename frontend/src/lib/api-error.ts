@@ -28,6 +28,14 @@
 import type { Translate } from "@/lib/agent-step-captions";
 import { bffErrorKey } from "@/lib/bff-errors";
 
+/** Local work cancelled because its observed session was replaced. */
+export class SessionChangedError extends DOMException {
+  constructor() {
+    // i18n-exempt: diagnostic reason; getErrorMessage localizes this cancellation.
+    super("The session changed.", "AbortError");
+  }
+}
+
 /** A problem the server attributed to a named field. */
 export type FieldProblem = {
   /** Dotted path below the request body, e.g. `name` or `spec.capabilities.2.id`. */
@@ -155,6 +163,16 @@ export class ApiError extends Error {
   }
 }
 
+/** A credential-specific refusal, excluding disabled accounts and session failures. */
+export function credentialsRejected(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 401 &&
+    (error.code === "DIRECTORY_CREDENTIALS_REJECTED" ||
+      (error.code === "AUTHENTICATION_ERROR" && error.details?.reason === "invalid_credentials"))
+  );
+}
+
 /**
  * The sentence a refusal shows, in the caller's locale.
  *
@@ -184,6 +202,7 @@ export function isTimeout(err: unknown): boolean {
 }
 
 export function getErrorMessage(err: unknown, t: Translate, fallback?: string): string {
+  if (err instanceof SessionChangedError) return t("sessionExpired");
   if (err instanceof ApiError) return localizedMessage(err, t);
   if (err instanceof Error) return err.message;
   return fallback ?? t("unexpected");

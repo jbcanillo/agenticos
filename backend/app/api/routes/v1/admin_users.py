@@ -1,7 +1,7 @@
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from pydantic import StringConstraints
 
 from app.api.deps import (
@@ -10,11 +10,14 @@ from app.api.deps import (
     ImpersonationSvc,
     PersonalDataSvc,
     UserSvc,
+    enforce_auth_limit,
     limit_personal_data_export,
 )
 from app.core.audit import record_audit
+from app.schemas.password_reset import AdminPasswordResetRead, AdminPasswordResetRequest
 from app.schemas.personal_data import PersonalDataExport
 from app.schemas.user import (
+    AdminAddressConfirmationUpdate,
     AdminUserDetail,
     AdminUserList,
     ImpersonateResponse,
@@ -69,6 +72,27 @@ async def get_user_detail(
     return await service.admin_detail(user_id)
 
 
+@router.post("/{user_id}/password-reset", response_model=AdminPasswordResetRead)
+async def issue_user_password_reset(
+    user_id: UUID,
+    body: AdminPasswordResetRequest,
+    request: Request,
+    response: Response,
+    admin: CurrentAppAdmin,
+    service: UserSvc,
+) -> Any:
+    """Email a password reset to the account or return a short-lived recovery link."""
+    await enforce_auth_limit(request, surface="admin_password_reset", identifier=str(admin.id))
+    url = await service.admin_password_reset(
+        user_id,
+        actor_id=admin.id,
+        delivery=body.delivery,
+        ip_address=request.client.host if request.client else None,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return AdminPasswordResetRead(reset_url=url)
+
+
 @router.patch("/{user_id}", response_model=UserRead)
 async def update_user(
     user_id: UUID,
@@ -103,6 +127,42 @@ async def update_user(
     )
     await notifications.security_event(entry, recipients=audience)
     return user
+
+
+@router.put(
+    "/{user_id}/email-confirmation",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+)
+async def set_user_email_confirmation(
+    user_id: UUID,
+    body: AdminAddressConfirmationUpdate,
+    request: Request,
+    admin: CurrentAppAdmin,
+    db: DBSession,
+    service: UserSvc,
+) -> None:
+    """Mark a person's email address confirmed, or not.
+
+    Confirming vouches for the address and ends nothing the account had. Where
+    the deployment requires confirmed addresses, it lets the person in.
+    Unconfirming makes their next sign-in link the address's first proof again.
+    """
+    notifications = NotificationService(db)
+    audience = await notifications.hold_security_audience(None)
+    await service.admin_set_address_confirmed(
+        user_id, confirmed=body.confirmed, acting_admin_id=admin.id
+    )
+    entry = await record_audit(
+        db,
+        actor_user_id=admin.id,
+        action="admin.user.email_confirmation",
+        target_type="user",
+        target_id=str(user_id),
+        details={"confirmed": body.confirmed},
+        ip_address=request.client.host if request.client else None,
+    )
+    await notifications.security_event(entry, recipients=audience)
 
 
 @router.get(

@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   useApprovals,
+  useDecideApproval,
   useDelegatedRuns,
   usePrefetchRuns,
   useRunManifest,
@@ -38,6 +39,24 @@ describe("useRuns", () => {
     const { result } = renderHook(() => useRuns(), { wrapper });
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     expect(apiClient.get).toHaveBeenCalledWith("/runs", undefined);
+  });
+
+  it("reads a routine across all of its execution chats", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue({ items: [], total: 0 });
+    const { result } = renderHook(() => useRuns(undefined, { triggerId: "routine-1" }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(apiClient.get).toHaveBeenCalledWith("/runs", { params: { trigger_id: "routine-1" } });
+  });
+
+  it("can still narrow ordinary run history to one conversation", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue({ items: [], total: 0 });
+    const { result } = renderHook(() => useRuns(undefined, { conversationId: "chat-1" }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(apiClient.get).toHaveBeenCalledWith("/runs", { params: { conversation_id: "chat-1" } });
   });
 
   it("narrows to one agent, and counts what it did as a delegate", async () => {
@@ -114,6 +133,20 @@ describe("useRuns", () => {
         model_label: "gpt-4o-mini",
       },
     });
+  });
+
+  it("passes the partial-answer filter in both directions", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue({ items: [], total: 0 });
+    for (const partial of [true, false]) {
+      const { result } = renderHook(
+        () => useRuns(undefined, { statuses: ["completed"], partial }),
+        { wrapper },
+      );
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      expect(apiClient.get).toHaveBeenCalledWith("/runs", {
+        params: { status: "completed", partial: String(partial) },
+      });
+    }
   });
 
   it("asks for voice calls only", async () => {
@@ -297,6 +330,31 @@ describe("useDelegatedRuns", () => {
 describe("useApprovals", () => {
   beforeEach(() => vi.clearAllMocks());
 
+  it.each([
+    [true, 2],
+    [false, 1],
+  ])(
+    "keeps polling a hidden page only when asked to (background %s)",
+    async (refetchInBackground, calls) => {
+      // The desktop console closes to the tray hidden, and still has to see a
+      // new approval to notify it.
+      vi.useFakeTimers();
+      focusManager.setFocused(false);
+      try {
+        vi.mocked(apiClient.get).mockResolvedValue({ items: [], total: 0 });
+        renderHook(() => useApprovals({ refetchInBackground }), { wrapper });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(apiClient.get).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(apiClient.get).toHaveBeenCalledTimes(calls);
+      } finally {
+        focusManager.setFocused(undefined);
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("lists what is waiting on a person", async () => {
     vi.mocked(apiClient.get).mockResolvedValue({
       items: [{ id: "ap1", tool_id: "send_email", tool_args: { to: "a@b.c" } }],
@@ -326,7 +384,7 @@ describe("useApprovals", () => {
     });
   });
 
-  it("says which way a decision went", async () => {
+  it("decides without a toast: the approval leaves the queue", async () => {
     const { toast } = await import("sonner");
     vi.mocked(apiClient.get).mockResolvedValue({ items: [], total: 0 });
     vi.mocked(apiClient.post).mockResolvedValue({ status: "approved" });
@@ -334,20 +392,11 @@ describe("useApprovals", () => {
     await waitFor(() => expect(result.current.isLoading).toBe(false));
 
     await result.current.decide.mutateAsync({ id: "ap1", approved: true });
-
-    expect(toast.success).toHaveBeenCalledWith("Approved");
-  });
-
-  it("says a rejection as a rejection, in the catalog's words", async () => {
-    const { toast } = await import("sonner");
-    vi.mocked(apiClient.get).mockResolvedValue({ items: [], total: 0 });
-    vi.mocked(apiClient.post).mockResolvedValue({ status: "rejected" });
-    const { result } = renderHook(() => useApprovals(), { wrapper });
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
-
     await result.current.decide.mutateAsync({ id: "ap1", approved: false });
 
-    expect(toast.success).toHaveBeenCalledWith("Rejected");
+    expect(apiClient.post).toHaveBeenCalledWith("/approvals/ap1", { approved: false });
+    expect(toast.success).not.toHaveBeenCalledWith("Approved");
+    expect(toast.success).not.toHaveBeenCalledWith("Rejected");
   });
 
   it("leaves a decision on a chat run to the server and says so", async () => {
@@ -845,5 +894,44 @@ describe("useRunManifest", () => {
     renderHook(() => useRunManifest("run-1", { enabled: false }), { wrapper });
 
     expect(apiClient.get).not.toHaveBeenCalled();
+  });
+});
+
+describe("MCP Apps approval decisions", () => {
+  it.each([true, false])(
+    "does not resume the completed source run after deciding a page request (%s)",
+    async (approved) => {
+      vi.clearAllMocks();
+      vi.mocked(apiClient.post).mockResolvedValue({
+        status: approved ? "approved" : "rejected",
+        mcp_app_tool_call_id: "source-call",
+        run_id: "completed-run",
+      });
+      const { result } = renderHook(() => useDecideApproval(), { wrapper });
+      await result.current.mutateAsync({ id: "approval", approved });
+      expect(apiClient.post).toHaveBeenCalledTimes(1);
+      expect(apiClient.post).toHaveBeenCalledWith("/approvals/approval", {
+        approved,
+        note: undefined,
+      });
+    },
+  );
+});
+
+describe("deciding a call a workflow's agent step parked on", () => {
+  it("decides without resuming the run, which its workflow continues", async () => {
+    vi.clearAllMocks();
+    vi.mocked(apiClient.post).mockResolvedValue({
+      status: "approved",
+      continues_in_chat: false,
+      run_id: "workflow-agent-run",
+    });
+    const { result } = renderHook(() => useDecideApproval({ resumesRun: false }), { wrapper });
+    await result.current.mutateAsync({ id: "approval", approved: true });
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+    expect(apiClient.post).toHaveBeenCalledWith("/approvals/approval", {
+      approved: true,
+      note: undefined,
+    });
   });
 });

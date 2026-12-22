@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useChatStore } from "./chat-store";
+import { messageMark, useChatStore } from "./chat-store";
 import type { ChatMessage, ToolCall } from "@/types";
 
 function message(overrides: Partial<ChatMessage> = {}): ChatMessage {
@@ -395,6 +395,90 @@ it("reconciles a persisted prompt and answer when the acknowledgement was lost",
   expect(store().messages[1]?.content).toBe("finished");
 });
 
+it("replaces the answer a dropped socket left behind with the saved one", () => {
+  // The question was acknowledged before the socket went, so it already carries
+  // its saved id; the answer never will - its `message_saved` was due on the
+  // socket that is gone.
+  store().addMessage(submitted({ id: "saved-question", isTemporaryId: false }));
+  store().addMessage(
+    message({
+      id: "local-answer",
+      content: "partial",
+      isTemporaryId: true,
+      runId: "run",
+      socketDropped: true,
+    }),
+  );
+  const history = [
+    submitted({ id: "saved-question", isTemporaryId: false }),
+    message({ id: "saved-answer", content: "finished", runId: "run" }),
+  ];
+  store().rereadMessages(history);
+  expect(store().messages.map((item) => item.id)).toEqual(["saved-question", "saved-answer"]);
+  expect(store().messages[1]?.content).toBe("finished");
+  expect(store().messages[1]?.renderKey).toBe("local-answer");
+  // Read again: still the saved answer, not the local one coming back.
+  store().rereadMessages(history);
+  expect(store().messages.map((item) => item.id)).toEqual(["saved-question", "saved-answer"]);
+});
+
+it("keeps a dropped answer when another turn's answer is saved after its prompt", () => {
+  // A turn asked earlier, still being written when this one was asked, saves its
+  // answer after this prompt. It belongs to another run: it is not this answer.
+  store().addMessage(submitted({ id: "saved-question", isTemporaryId: false, runId: "this" }));
+  store().addMessage(
+    message({ id: "local-answer", content: "partial", isTemporaryId: true, socketDropped: true }),
+  );
+  store().rereadMessages([
+    submitted({ id: "saved-question", isTemporaryId: false, runId: "this" }),
+    message({ id: "earlier-answer", content: "the earlier turn", runId: "earlier" }),
+  ]);
+  const ids = store().messages.map((item) => item.id);
+  expect(ids).toContain("local-answer");
+  expect(ids).toContain("earlier-answer");
+});
+
+it("replaces a dropped continuation once its run saves a new row", () => {
+  // A continuation streamed after a question card has no prompt beside it; its
+  // run is what ties it to the rows that land.
+  const history = [
+    submitted({ id: "saved-question", isTemporaryId: false, runId: "run" }),
+    message({ id: "before-card", content: "Which region?", runId: "run" }),
+  ];
+  store().addMessage(history[0]!);
+  store().addMessage(history[1]!);
+  store().addMessage(
+    message({
+      id: "continuation",
+      content: "partial",
+      isTemporaryId: true,
+      runId: "run",
+      socketDropped: true,
+    }),
+  );
+  store().rereadMessages(history);
+  expect(store().messages.map((item) => item.id)).toContain("continuation");
+
+  store().rereadMessages([
+    ...history,
+    message({ id: "after-card", content: "EU it is", runId: "run" }),
+  ]);
+  expect(store().messages.map((item) => item.id)).toEqual([
+    "saved-question",
+    "before-card",
+    "after-card",
+  ]);
+});
+
+it("keeps the answer a dropped socket left behind while its turn is still running", () => {
+  store().addMessage(submitted({ id: "saved-question", isTemporaryId: false }));
+  store().addMessage(
+    message({ id: "local-answer", content: "partial", isTemporaryId: true, socketDropped: true }),
+  );
+  store().rereadMessages([submitted({ id: "saved-question", isTemporaryId: false })]);
+  expect(store().messages.map((item) => item.id)).toEqual(["saved-question", "local-answer"]);
+});
+
 it("keeps a live reconciled answer addressable across repeated transcript reads", () => {
   store().addMessage(submitted());
   store().addMessage(
@@ -609,4 +693,105 @@ it("does not duplicate an acknowledged prompt's final answer when history beats 
   expect(store().messages[1]?.toolCalls?.[0]?.id).toBe("publish-deck");
   store().updateMessage("live", (item) => ({ ...item, id: "saved", isTemporaryId: false }));
   expect(store().messages.map((item) => item.id)).toEqual(["question", "saved"]);
+});
+
+it("uses authoritative saved question corrections while keeping receipts scoped to invocation identity", () => {
+  const question = toolCall({
+    id: "question-call",
+    name: "ask_user_question",
+    status: "completed",
+    args: { questions: [{ header: "Day", question: "Which day?" }] },
+    result: JSON.stringify({ Day: ["Thursday"] }),
+  });
+  store().addMessage(message({ toolCalls: [question] }));
+  store().rereadMessages([
+    message({ toolCalls: [{ ...question, result: JSON.stringify({ Day: ["Friday"] }) }] }),
+  ]);
+  expect(store().messages[0]?.toolCalls?.[0]?.result).toBe(JSON.stringify({ Day: ["Friday"] }));
+  store().rereadMessages([
+    message({ toolCalls: [{ ...question, result: JSON.stringify({ cancelled: true }) }] }),
+  ]);
+  expect(store().messages[0]?.toolCalls?.[0]?.result).toBe(JSON.stringify({ cancelled: true }));
+  store().rereadMessages([
+    message({ toolCalls: [{ ...question, id: "different-call", result: "{}" }] }),
+  ]);
+  expect(store().messages[0]?.toolCalls?.[0]?.result).toBe("{}");
+});
+
+it("keeps witnessed outcomes through a partial reread without restoring omitted output", () => {
+  const done = toolCall({ status: "completed", result: "live" });
+  const pending = toolCall({ status: "unfinished" });
+  store().addMessage(message({ toolCalls: [done] }));
+  store().rereadMessages([
+    message({
+      toolCalls: [pending, { ...pending, id: "different" }],
+      parts: [{ type: "tool", id: "part", toolCall: pending }],
+    }),
+  ]);
+  const saved = store().messages[0];
+  expect(saved?.toolCalls?.map((call) => call.status)).toEqual(["completed", "unfinished"]);
+  expect(saved?.parts?.[0]?.toolCall?.status).toBe("completed");
+  expect(saved?.toolCalls?.[0]?.result).toBeUndefined();
+  store().rereadMessages([message({ toolCalls: [toolCall({ status: "error" })] })]);
+  expect(store().messages[0]?.toolCalls?.[0]?.status).toBe("error");
+});
+
+describe("taking back a replaced model response", () => {
+  it("cuts the part it extended back to where the request began", () => {
+    store().addMessage(message());
+    store().appendThinkingDelta("m-1", "Kept reasoning.");
+    const mark = messageMark(store().messages[0]!);
+    store().appendThinkingDelta("m-1", " Replaced reasoning.");
+    store().appendTextDelta("m-1", "Replaced text.");
+    store().addToolCallPart("m-1", toolCall());
+
+    store().rewindMessage("m-1", mark);
+
+    expect(timeline()).toEqual(["thinking:Kept reasoning."]);
+    expect(store().messages[0]).toMatchObject({
+      content: "",
+      thinking: "Kept reasoning.",
+      toolCalls: [],
+    });
+  });
+
+  it("keeps a tool call that came before the mark whole", () => {
+    store().addMessage(message({ parts: [] }));
+    store().addToolCallPart("m-1", toolCall());
+    const mark = messageMark(store().messages[0]!);
+    store().appendTextDelta("m-1", "Replaced.", true);
+
+    store().rewindMessage("m-1", mark);
+
+    expect(timeline()).toEqual(["tool:tc-1"]);
+    expect(store().messages[0]?.thinking).toBeUndefined();
+  });
+
+  it("keeps a correction that reached the model during the replaced response", () => {
+    store().addMessage(message());
+    store().appendTextDelta("m-1", "Before. ");
+    const mark = messageMark(store().messages[0]!);
+    store().appendTextDelta("m-1", "A draft.");
+    store().updateMessage("m-1", (msg) => ({
+      ...msg,
+      parts: [...(msg.parts ?? []), { id: "s-1", type: "steer", content: "Use metric units." }],
+    }));
+
+    store().rewindMessage("m-1", mark);
+
+    expect(timeline()).toEqual(["text:Before. ", "steer:Use metric units."]);
+    expect(store().messages[0]?.content).toBe("Before. ");
+  });
+
+  it("empties a message that had nothing when the request began", () => {
+    store().addMessage(message());
+    store().addMessage(message({ id: "m-2", content: "Another turn." }));
+    const mark = messageMark(store().messages[0]!);
+    store().appendTextDelta("m-1", "Replaced.");
+
+    store().rewindMessage("m-1", mark);
+
+    expect(timeline()).toEqual([]);
+    expect(store().messages[1]?.content).toBe("Another turn.");
+  });
 });

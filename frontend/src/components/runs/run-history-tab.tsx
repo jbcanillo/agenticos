@@ -4,8 +4,8 @@ import type { ReactNode } from "react";
 
 import { useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Activity, ThumbsDown } from "lucide-react";
-import { useRouter } from "next/navigation";
+import { Activity, Columns3, ThumbsDown } from "lucide-react";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 
 import { getErrorMessage } from "@/lib/api-error";
 import { ExportMenu } from "@/components/runs/export-menu";
@@ -34,13 +34,9 @@ import { useAgents, useMembers, usePermissions, useRuns } from "@/hooks";
 import { useJudges } from "@/hooks/use-agents";
 import { useOrgStore } from "@/stores";
 import { formatPeriodParam, periodEnd, periodStart, type Period } from "@/lib/dashboard/period";
-import { isNarrowed, type RunFilters } from "@/lib/runs/filter-params";
+import { isNarrowed, runStatusQuery, type RunFilters } from "@/lib/runs/filter-params";
 import { setUrlParam } from "@/lib/utils";
 import { Perm } from "@/types/permissions";
-import type { RunStatus } from "@/types/runs";
-
-/** "What went wrong" as one choice - the query the statuses exist apart for. */
-const PROBLEM_STATUSES: RunStatus[] = ["failed", "budget_exceeded", "loop_stopped"];
 
 /** One server page - `GET /runs`' own default, so an unpaged call reads the same. */
 const PAGE_SIZE = 50;
@@ -96,7 +92,11 @@ export function RunHistoryTab({
   focusedRunId?: string | null;
   initialDurationSort?: boolean;
 }) {
-  const [detailColumns, setDetailColumns] = useState<RunDetailColumn[]>(["surface"]);
+  const [detailColumns, setDetailColumns] = useState<RunDetailColumn[]>([
+    "user",
+    "surface",
+    "model",
+  ]);
   const tErrors = useTranslations("errors");
   const t = useTranslations("pages.runs");
   const router = useRouter();
@@ -169,12 +169,7 @@ export function RunHistoryTab({
     orderBy: sort.by,
     descending: sort.dir === "desc",
     rated: filters.rated === "all" ? undefined : filters.rated,
-    statuses:
-      filters.status === "all"
-        ? undefined
-        : filters.status === "problems"
-          ? PROBLEM_STATUSES
-          : [filters.status],
+    ...runStatusQuery(filters.status),
     surface: filters.surface === "all" ? undefined : filters.surface,
     source: filters.source === "all" ? undefined : filters.source,
     modality: filters.modality === "all" ? undefined : filters.modality,
@@ -197,10 +192,9 @@ export function RunHistoryTab({
     exportParams.agent_id = agentId;
     exportParams.include_delegations = "true";
   }
-  if (filters.status !== "all") {
-    exportParams.status =
-      filters.status === "problems" ? PROBLEM_STATUSES.join(",") : filters.status;
-  }
+  const { statuses, partial } = runStatusQuery(filters.status);
+  if (statuses) exportParams.status = statuses.join(",");
+  if (partial !== undefined) exportParams.partial = String(partial);
   if (filters.surface !== "all") exportParams.surface = filters.surface;
   if (filters.source !== "all") exportParams.source = filters.source;
   if (filters.modality !== "all") exportParams.modality = filters.modality;
@@ -228,7 +222,11 @@ export function RunHistoryTab({
             {canView && (
               <>
                 {periodControl}
-                <ListFilters active={activeFilterCount(filters) + (agentId === null ? 0 : 1)}>
+                <ListFilters
+                  compact
+                  mobilePopover
+                  active={activeFilterCount(filters) + (agentId === null ? 0 : 1)}
+                >
                   <RunFilterBar
                     filters={filters}
                     period={period}
@@ -239,7 +237,12 @@ export function RunHistoryTab({
                 </ListFilters>
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <Button variant="outline">{t("visibleColumns")}</Button>
+                    {/* Not on a phone, where the row folds to status and cost
+                        and there are no detail columns to choose. */}
+                    <Button variant="outline" size="sm" className="h-9 gap-1.5 max-sm:hidden">
+                      <Columns3 className="size-3.5" aria-hidden />
+                      {t("visibleColumns")}
+                    </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
                     {(

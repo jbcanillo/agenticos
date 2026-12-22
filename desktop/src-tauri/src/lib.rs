@@ -27,6 +27,7 @@ mod diagnostics;
 mod docker_install;
 mod docker_runtime;
 mod dropped;
+mod external_agents;
 #[cfg(all(test, target_os = "linux"))]
 mod glib_soundness;
 mod local_agents;
@@ -67,8 +68,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agenticos_shell_core::device::{Endpoints, EndpointsAnswer};
 use agenticos_shell_core::{
-    browser_consent_url, external_sign_in_url, is_oauth_start, mint_nonce, parse_server_url, PendingSignIn, SignInProof,
+    browser_consent_url, external_sign_in_url, is_oauth_login_path, mint_nonce, parse_server_url, PendingSignIn,
+    SignInProof,
 };
 use base64::Engine;
 
@@ -78,6 +81,7 @@ use tauri::webview::PageLoadEvent;
 use tauri::window::Color;
 use tauri::{AppHandle, Emitter, Manager, Theme, Url, WebviewUrl, WebviewWindow, WindowEvent, Wry};
 use tauri_plugin_deep_link::DeepLinkExt;
+#[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -97,6 +101,12 @@ const QUICK_ASK: &str = "quick-ask";
 const NEW_CHAT: &str = "new-chat";
 const OPEN_CONSOLE: &str = "open-console";
 const BACK: &str = "back";
+const ZOOM_IN: &str = "zoom-in";
+const ZOOM_OUT: &str = "zoom-out";
+const ZOOM_RESET: &str = "zoom-reset";
+const TOGGLE_SIDEBAR: &str = "toggle-sidebar";
+/// The console's zoom steps, Safari's: each press of ⌘= or ⌘- moves one.
+const ZOOM_STEPS: [f64; 11] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 const FORWARD: &str = "forward";
 const DOCUMENTATION: &str = "documentation";
 const EXPORT_DIAGNOSTICS: &str = "export-diagnostics";
@@ -108,6 +118,7 @@ const LOCAL_STOP: &str = "local-stop";
 const LOCAL_UPDATE: &str = "local-update";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const PROBE_DEADLINE: Duration = Duration::from_secs(2);
+const OAUTH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const PENDING_SCREENSHOT_TTL: Duration = Duration::from_secs(120);
 /// Where the traffic lights sit on macOS: inset into the console's own sidebar
 /// header, vertically centred on its 56px row, the way Finder and Notes put them.
@@ -231,12 +242,12 @@ fn reachable(server: &Url) -> Result<(), String> {
     }
 }
 
-/// The console's own first page. Not the server's root, which sends everyone to
+/// The console's own first page, the chat, where signing in lands too. Not the server's root, which sends everyone to
 /// the sign-in form whether or not they are signed in: the shell keeps its
 /// session in its cookies, and opening on the form made a signed-in person sign
 /// in again on every launch. Somebody signed out is sent on to the form from here.
 fn home(server: &Url) -> Url {
-    server.join("dashboard").unwrap_or_else(|_| server.clone())
+    server.join("chat").unwrap_or_else(|_| server.clone())
 }
 
 /// The stored server when it answers; otherwise the connect page, with the reason.
@@ -465,7 +476,7 @@ fn oauth_verifier(app: AppHandle, code: String) -> Result<String, String> {
 
 fn connection_setup_path(language: Option<&str>) -> String {
     language
-        .filter(|language| ["en", "pl", "de", "tr"].contains(language))
+        .filter(|language| ["en", "pl", "de", "tr", "nl", "pt", "uk", "vi", "zh-hans", "zh-hant"].contains(language))
         .map(|language| format!("{language}/{CONNECTION_SETUP}"))
         .unwrap_or_else(|| CONNECTION_SETUP.to_string())
 }
@@ -481,7 +492,14 @@ fn connection_target(typed: &str) -> Result<(Url, Option<String>), String> {
     let segments: Vec<_> = server.path().trim_matches('/').split('/').collect();
     let invitation = match segments.as_slice() {
         ["invitations", token] => Some(*token),
-        [locale, "invitations", token] if ["en", "pl", "de", "tr"].contains(locale) => Some(*token),
+        [locale, "invitations", token]
+            if [
+                "en", "pl", "de", "tr", "fr", "nl", "pt", "uk", "vi", "zh-hans", "zh-hant",
+            ]
+            .contains(locale) =>
+        {
+            Some(*token)
+        }
         _ => None,
     };
     if let Some(token) = invitation {
@@ -515,6 +533,20 @@ mod onboarding_language_tests {
         let (server, destination) = connection_target("https://team.example/pl/invitations/abc_DEF-123").unwrap();
         assert_eq!(server.as_str(), "https://team.example/");
         assert_eq!(destination.as_deref(), Some("pl/invitations/abc_DEF-123"));
+        let (_, destination) = connection_target("https://team.example/fr/invitations/abc_DEF-123").unwrap();
+        assert_eq!(destination.as_deref(), Some("fr/invitations/abc_DEF-123"));
+        let (_, destination) = connection_target("https://team.example/nl/invitations/abc_DEF-123").unwrap();
+        assert_eq!(destination.as_deref(), Some("nl/invitations/abc_DEF-123"));
+        let (_, destination) = connection_target("https://team.example/pt/invitations/abc_DEF-123").unwrap();
+        assert_eq!(destination.as_deref(), Some("pt/invitations/abc_DEF-123"));
+        let (_, destination) = connection_target("https://team.example/uk/invitations/abc_DEF-123").unwrap();
+        assert_eq!(destination.as_deref(), Some("uk/invitations/abc_DEF-123"));
+        let (_, destination) = connection_target("https://team.example/vi/invitations/abc_DEF-123").unwrap();
+        assert_eq!(destination.as_deref(), Some("vi/invitations/abc_DEF-123"));
+        let (_, destination) = connection_target("https://team.example/zh-hans/invitations/abc_DEF-123").unwrap();
+        assert_eq!(destination.as_deref(), Some("zh-hans/invitations/abc_DEF-123"));
+        let (_, destination) = connection_target("https://team.example/zh-hant/invitations/abc_DEF-123").unwrap();
+        assert_eq!(destination.as_deref(), Some("zh-hant/invitations/abc_DEF-123"));
         assert_eq!(connection_target("team.example").unwrap().1, None);
         assert!(connection_target("https://team.example/invitations/pending?flow=secret").is_err());
         assert!(connection_target("https://team.example/invitations/%2F%2Fevil.example").is_err());
@@ -529,6 +561,18 @@ mod onboarding_language_tests {
     #[test]
     fn supported_language_follows_the_connection_without_changing_its_origin() {
         assert_eq!(connection_setup_path(Some("pl")), format!("pl/{CONNECTION_SETUP}"));
+        assert_eq!(connection_setup_path(Some("nl")), format!("nl/{CONNECTION_SETUP}"));
+        assert_eq!(connection_setup_path(Some("pt")), format!("pt/{CONNECTION_SETUP}"));
+        assert_eq!(connection_setup_path(Some("uk")), format!("uk/{CONNECTION_SETUP}"));
+        assert_eq!(connection_setup_path(Some("vi")), format!("vi/{CONNECTION_SETUP}"));
+        assert_eq!(
+            connection_setup_path(Some("zh-hans")),
+            format!("zh-hans/{CONNECTION_SETUP}")
+        );
+        assert_eq!(
+            connection_setup_path(Some("zh-hant")),
+            format!("zh-hant/{CONNECTION_SETUP}")
+        );
         assert_eq!(connection_setup_path(None), CONNECTION_SETUP);
         assert_eq!(connection_setup_path(Some("https://example.com")), CONNECTION_SETUP);
         assert_eq!(connection_setup_path(Some("../other")), CONNECTION_SETUP);
@@ -537,7 +581,7 @@ mod onboarding_language_tests {
 
 #[tauri::command]
 fn set_onboarding_language(app: AppHandle, language: String) -> Result<(), String> {
-    if !["en", "pl", "de", "tr"].contains(&language.as_str()) {
+    if !["en", "pl", "de", "tr", "nl", "pt", "uk", "vi", "zh-hans", "zh-hant"].contains(&language.as_str()) {
         return Err("Unsupported language".into());
     }
     settings::update(&app, |settings| settings.onboarding_language = Some(language))?;
@@ -1019,8 +1063,123 @@ fn is_first_window(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
+fn console_popup_web_url(url: &Url) -> Option<&str> {
+    (matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none())
+        .then(|| url.as_str())
+}
+
+fn is_desktop_oauth_candidate(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && is_oauth_login_path(url)
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn is_desktop_oauth_start(console: &Url, api: Option<&Url>, url: &Url) -> bool {
+    is_desktop_oauth_candidate(url)
+        && (url.origin() == console.origin() || api.is_some_and(|api| url.origin() == api.origin()))
+}
+
+async fn fetch_oauth_endpoints(discovery_url: Url) -> Option<EndpointsAnswer> {
+    let client = reqwest::Client::builder()
+        .timeout(OAUTH_DISCOVERY_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let response = client.get(discovery_url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().await.ok()
+}
+
+/// The API origin the console last published, for the connection it was read for.
+/// The navigation callback has to decide synchronously, so it only reads this cache;
+/// discovery runs ahead of it, when the console window opens and after each page load.
+#[derive(Default)]
+struct OAuthApiOrigin {
+    entry: Mutex<Option<OAuthApiEntry>>,
+}
+
+struct OAuthApiEntry {
+    console: Url,
+    revision: String,
+    api: Url,
+}
+
+impl OAuthApiOrigin {
+    /// The cached API origin, only if it was read for this console and connection revision.
+    fn get(&self, console: &Url, revision: &str) -> Option<Url> {
+        let entry = self.entry.lock().ok()?;
+        let entry = entry.as_ref()?;
+        (entry.console == *console && entry.revision == revision).then(|| entry.api.clone())
+    }
+
+    fn set(&self, console: Url, revision: String, api: Url) {
+        if let Ok(mut entry) = self.entry.lock() {
+            *entry = Some(OAuthApiEntry { console, revision, api });
+        }
+    }
+}
+
+/// Asks the console for its deployment's public API origin and caches it for the
+/// current connection. A result that arrives after a server switch is dropped.
+fn refresh_oauth_api_origin(app: &AppHandle) {
+    let settings = settings::current(app);
+    let Some(console) = settings.server_url else {
+        return;
+    };
+    let revision = settings.connection_revision;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(api) = fetch_oauth_endpoints(Endpoints::discovery_url(&console))
+            .await
+            .and_then(|answer| browser_consent_url(&answer.api_url).ok())
+        else {
+            return;
+        };
+        let current = settings::current(&handle);
+        if current.server_url.as_ref() != Some(&console) || current.connection_revision != revision {
+            return;
+        }
+        handle.state::<OAuthApiOrigin>().set(console, revision, api);
+    });
+}
+
+/// Decides a navigation synchronously. A login on the console's origin, or on the
+/// API origin discovered for this connection, goes to the system browser. Every
+/// other navigation, including an OAuth-shaped URL on another origin, loads as it
+/// is: it is never cancelled and replayed, so a subframe request or a POST keeps
+/// its frame, method and body.
+fn oauth_navigation(
+    url: &Url,
+    connection: Option<(Url, String)>,
+    cached_api: impl FnOnce(&Url, &str) -> Option<Url>,
+    open_browser: impl FnOnce(Url, String),
+) -> bool {
+    if !is_desktop_oauth_candidate(url) {
+        return true;
+    }
+    let Some((console, revision)) = connection else {
+        return true;
+    };
+    let api = if url.origin() == console.origin() {
+        None
+    } else {
+        cached_api(&console, &revision)
+    };
+    if !is_desktop_oauth_start(&console, api.as_ref(), url) {
+        return true;
+    }
+    let nonce = mint_nonce();
+    open_browser(external_sign_in_url(url, &nonce), nonce);
+    false
+}
+
 fn open_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow> {
     let handle = app.clone();
+    refresh_oauth_api_origin(app);
     let appearance = settings::current(app).appearance;
     let version = app.package_info().version.to_string();
     let mut builder = webview_profile::window(app, WINDOW, url)?
@@ -1037,26 +1196,29 @@ fn open_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow>
         // what keeps the desktop from showing through before the page paints.
         .transparent(appearance::VIBRANCY)
         .background_color(loading_color(appearance, Theme::Light))
-        // The one navigation this window refuses. Everything else - including
-        // the provider's *return* to the console - loads here as it always did.
         .on_navigation(move |url| {
-            let server = settings::current(&handle).server_url;
-            if !is_oauth_start(server.as_ref(), url) {
-                return true;
-            }
-            if let Err(error) = handle.state::<SignInProof>().clear() {
-                eprintln!("Could not start sign-in: {error}");
-                return false;
-            }
-            let nonce = mint_nonce();
-            if let Ok(mut pending) = handle.state::<PendingSignIn>().0.lock() {
-                *pending = Some(nonce.clone());
-            }
-            let opened = external_sign_in_url(url, &nonce);
-            if let Err(e) = handle.opener().open_url(opened.as_str(), None::<&str>) {
-                eprintln!("Could not open the sign-in in your browser: {e}");
-            }
-            false
+            let settings_handle = handle.clone();
+            let browser_handle = handle.clone();
+            oauth_navigation(
+                url,
+                {
+                    let settings = settings::current(&settings_handle);
+                    settings.server_url.map(|url| (url, settings.connection_revision))
+                },
+                |console, revision| settings_handle.state::<OAuthApiOrigin>().get(console, revision),
+                move |opened, nonce| {
+                    if let Err(error) = browser_handle.state::<SignInProof>().clear() {
+                        eprintln!("Could not start sign-in: {error}");
+                        return;
+                    }
+                    if let Ok(mut pending) = browser_handle.state::<PendingSignIn>().0.lock() {
+                        *pending = Some(nonce);
+                    }
+                    if let Err(e) = browser_handle.opener().open_url(opened.as_str(), None::<&str>) {
+                        eprintln!("Could not open the sign-in in your browser: {e}");
+                    }
+                },
+            )
         });
     if is_first_window(app) {
         if let Some(monitor) = app.primary_monitor()? {
@@ -1067,7 +1229,25 @@ fn open_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow>
     }
     #[cfg(target_os = "macos")]
     {
+        let app = app.clone();
         builder = builder
+            // WKWebView drops new-window requests by default, including link context menu actions.
+            .on_new_window(move |url, _| {
+                if let Some(url) = console_popup_web_url(&url) {
+                    if let Err(error) = app.opener().open_url(url, None::<&str>) {
+                        // The launcher error can include the command line and its full URL.
+                        match error {
+                            tauri_plugin_opener::Error::Io(error) => eprintln!(
+                                "Could not open the link in your browser: {} (OS code: {:?}).",
+                                error.kind(),
+                                error.raw_os_error()
+                            ),
+                            _ => eprintln!("Could not open the link in your browser: opener failed."),
+                        }
+                    }
+                }
+                tauri::webview::NewWindowResponse::Deny
+            })
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true)
             .traffic_light_position(tauri::LogicalPosition::new(TRAFFIC_LIGHTS.0, TRAFFIC_LIGHTS.1));
@@ -1101,6 +1281,8 @@ fn open_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow>
             if !matches!(payload.event(), PageLoadEvent::Finished) {
                 return;
             }
+            // A server switch or a changed deployment can move the API origin.
+            refresh_oauth_api_origin(window.app_handle());
             let pending_state = window.app_handle().state::<PendingScreenshot>();
             let Ok(mut slot) = pending_state.0.lock() else {
                 return;
@@ -1346,6 +1528,12 @@ impl ShellMenu {
             "View",
             true,
             &[
+                &MenuItem::with_id(app, TOGGLE_SIDEBAR, "Toggle Sidebar", true, Some("Ctrl+Cmd+S"))?,
+                &separator()?,
+                &MenuItem::with_id(app, ZOOM_RESET, "Actual Size", true, Some("CmdOrCtrl+0"))?,
+                &MenuItem::with_id(app, ZOOM_IN, "Zoom In", true, Some("CmdOrCtrl+="))?,
+                &MenuItem::with_id(app, ZOOM_OUT, "Zoom Out", true, Some("CmdOrCtrl+-"))?,
+                &separator()?,
                 &MenuItem::with_id(app, RELOAD, "Reload", true, Some("CmdOrCtrl+R"))?,
                 &separator()?,
                 &PredefinedMenuItem::fullscreen(app, None)?,
@@ -1396,6 +1584,39 @@ impl ShellMenu {
             ],
         )
     }
+}
+
+/// The console's zoom, as View → Zoom In, Zoom Out and Actual Size last set it:
+/// an index into `ZOOM_STEPS`. A webview cannot be asked for its zoom, so the
+/// shell keeps it.
+struct ConsoleZoom(std::sync::Mutex<usize>);
+
+/// Where `ZOOM_STEPS` holds 100%.
+const ACTUAL_SIZE: usize = 5;
+
+impl Default for ConsoleZoom {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(ACTUAL_SIZE))
+    }
+}
+
+/// The step a zoom command lands on, from the one it starts at.
+fn zoom_step(current: usize, id: &str) -> usize {
+    match id {
+        ZOOM_IN => (current + 1).min(ZOOM_STEPS.len() - 1),
+        ZOOM_OUT => current.saturating_sub(1),
+        _ => ACTUAL_SIZE,
+    }
+}
+
+fn zoom_console(app: &AppHandle, id: &str) -> Result<(), String> {
+    let Some(console) = app.get_webview_window(WINDOW) else {
+        return bring_console(app);
+    };
+    let state = app.state::<ConsoleZoom>();
+    let mut current = state.0.lock().map_err(|e| e.to_string())?;
+    *current = zoom_step(*current, id);
+    console.set_zoom(ZOOM_STEPS[*current]).map_err(|e| e.to_string())
 }
 
 /// The tray icon's menu, under blobby's right mouse button.
@@ -1532,6 +1753,13 @@ fn install_menu(app: &AppHandle, settings: &Settings) -> tauri::Result<TrayIcon>
                 Ok(())
             }
             CHANGE_SERVER => change_server(app.clone()),
+            ZOOM_IN | ZOOM_OUT | ZOOM_RESET => zoom_console(app, id),
+            TOGGLE_SIDEBAR => match app.get_webview_window(WINDOW) {
+                Some(console) => console
+                    .eval("window.dispatchEvent(new Event('agenticos:toggle-sidebar'))")
+                    .map_err(|e| e.to_string()),
+                None => bring_console(app),
+            },
             RELOAD | BACK | FORWARD => match native_browser::handle_menu(app, id) {
                 Ok(true) => Ok(()),
                 Err(error) => Err(error),
@@ -1595,6 +1823,7 @@ pub fn run() {
         }))
         .manage(local_browser::Browsers::default())
         .manage(agent_session::Sessions::default())
+        .manage(agent_session::accounts::AccountFlows::default())
         .manage(native_browser::NativeBrowsers::default())
         .plugin({
             let builder = tauri_plugin_updater::Builder::new();
@@ -1689,9 +1918,16 @@ pub fn run() {
             routine_access::routine_revoke,
             local_work::local_files,
             local_work::local_file,
+            agent_session::accounts::external_muse_account,
+            agent_session::accounts::external_cli_account,
+            agent_session::accounts::external_cancel_muse_account,
+            external_agents::external_agents,
+            external_agents::external_save_agent,
+            external_agents::external_remove_agent,
             local_agents::local_agents,
             local_agents::local_agent_prepare,
             coding_options::local_agent_options,
+            coding_options::external_agent_options,
             local_agents::local_agent_sign_in,
             local_agents::local_agent_sign_out,
             local_skills::local_skills,
@@ -1699,6 +1935,7 @@ pub fn run() {
             local_services::local_save_service,
             local_services::local_remove_service
         ])
+        .manage(ConsoleZoom::default())
         .manage(PendingSignIn::default())
         .manage(SignInProof::default())
         .manage(console::Granted::default())
@@ -1710,6 +1947,7 @@ pub fn run() {
         .manage(context::CapturedFiles::default())
         .manage(dropped::Dropped::default())
         .manage(device::Device::default())
+        .manage(OAuthApiOrigin::default())
         .manage(computer_access::Access::default())
         .manage(routine_access::Access::default())
         .setup(|app| {
@@ -1766,9 +2004,16 @@ pub fn run() {
             device::start(handle);
             open_window(handle, start)?;
             shortcuts::register_all(handle, &settings.shortcuts);
-            let actions = handle.clone();
-            app.notification()
-                .on_action(move |performed| notify::on_action(&actions, performed))?;
+            // macOS delivers and answers notifications through
+            // UserNotifications itself; the plugin's legacy path is refused there.
+            #[cfg(target_os = "macos")]
+            notify::install(handle);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let actions = handle.clone();
+                app.notification()
+                    .on_action(move |performed| notify::on_action(&actions, performed))?;
+            }
             // The return leg. A deep link is something any process on this
             // machine can fire, so all it is allowed to do is send the console
             // to one path on the server the user already chose.
@@ -1841,6 +2086,139 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use super::{zoom_step, ACTUAL_SIZE, ZOOM_IN, ZOOM_OUT, ZOOM_RESET, ZOOM_STEPS};
+
+    #[test]
+    fn split_origin_microsoft_login_is_handed_to_the_browser() {
+        let console = Url::parse("https://console.example.test/pl/").unwrap();
+        let api = Url::parse("https://api.example.test").unwrap();
+        let login = Url::parse("https://api.example.test/api/v1/oauth/microsoft/login?invitation_handle=abc").unwrap();
+        let cache = super::OAuthApiOrigin::default();
+        cache.set(console.clone(), "connection".into(), api);
+
+        let mut opened = None;
+        assert!(!super::oauth_navigation(
+            &login,
+            Some((console, "connection".into())),
+            |console, revision| cache.get(console, revision),
+            |url, verifier| opened = Some((url, verifier)),
+        ));
+        let (opened, verifier) = opened.expect("the split-host login opens in the browser");
+        let challenge = agenticos_shell_core::sign_in_challenge(&verifier);
+        assert_eq!(
+            opened.as_str(),
+            format!("{login}&client=desktop&desktop_nonce={challenge}")
+        );
+    }
+
+    #[test]
+    fn unrelated_oauth_shaped_navigation_loads_unchanged() {
+        let console = Url::parse("https://console.example.test").unwrap();
+        let api = Url::parse("https://api.example.test").unwrap();
+        let other = Url::parse("https://other.example.test/api/v1/oauth/microsoft/login").unwrap();
+        let cache = super::OAuthApiOrigin::default();
+        cache.set(console.clone(), "connection".into(), api);
+
+        // Allowed straight away, so the WebView keeps the request's frame, method and body.
+        assert!(super::oauth_navigation(
+            &other,
+            Some((console.clone(), "connection".into())),
+            |console, revision| cache.get(console, revision),
+            |_, _| panic!("An unrelated URL must stay in the WebView"),
+        ));
+        // Not discovered yet: the split-host login is not cancelled either.
+        let login = api_login();
+        assert!(super::oauth_navigation(
+            &login,
+            Some((console, "connection".into())),
+            |_, _| None,
+            |_, _| panic!("An unverified API origin must not open the browser"),
+        ));
+    }
+
+    fn api_login() -> Url {
+        Url::parse("https://api.example.test/api/v1/oauth/microsoft/login").unwrap()
+    }
+
+    #[test]
+    fn discovered_api_origin_is_only_used_for_its_own_connection() {
+        let console = Url::parse("https://console.example.test").unwrap();
+        let next = Url::parse("https://next.example.test").unwrap();
+        let api = Url::parse("https://api.example.test").unwrap();
+        let cache = super::OAuthApiOrigin::default();
+        cache.set(console.clone(), "before-switch".into(), api.clone());
+
+        assert_eq!(cache.get(&console, "before-switch"), Some(api.clone()));
+        // The server switch saved a new revision, or moved to another console.
+        assert_eq!(cache.get(&console, "after-switch"), None);
+        assert_eq!(cache.get(&next, "before-switch"), None);
+
+        // A login found while discovery was in flight is not handed off for the new connection.
+        assert!(super::oauth_navigation(
+            &api_login(),
+            Some((console, "after-switch".into())),
+            |console, revision| cache.get(console, revision),
+            |_, _| panic!("The previous connection's API origin must not be used"),
+        ));
+    }
+
+    #[test]
+    fn desktop_oauth_handoff_checks_the_deployments_origins() {
+        let console = Url::parse("https://console.example.test").unwrap();
+        let api = Url::parse("https://api.example.test").unwrap();
+        let path = "/api/v1/oauth/microsoft/login";
+        assert!(super::is_desktop_oauth_start(
+            &console,
+            None,
+            &console.join(path).unwrap()
+        ));
+        assert!(!super::is_desktop_oauth_start(&console, None, &api.join(path).unwrap()));
+
+        for url in [
+            console.join("/api/oauth/microsoft/login?flow=abc").unwrap(),
+            api.join("/api/v1/oauth/microsoft/callback?code=abc").unwrap(),
+            Url::parse(&format!("https://api.example.test.other.test{path}")).unwrap(),
+            Url::parse(&format!("https://api.example.test:444{path}")).unwrap(),
+            Url::parse(&format!("http://api.example.test{path}")).unwrap(),
+            Url::parse(&format!("https://user@api.example.test{path}")).unwrap(),
+            Url::parse(&format!("https://:password@console.example.test{path}")).unwrap(),
+        ] {
+            assert!(!super::is_desktop_oauth_start(&console, Some(&api), &url), "{url}");
+        }
+    }
+
+    #[test]
+    fn zoom_moves_one_step_and_stops_at_either_end() {
+        assert_eq!(ZOOM_STEPS[ACTUAL_SIZE], 1.0);
+        assert_eq!(zoom_step(ACTUAL_SIZE, ZOOM_IN), ACTUAL_SIZE + 1);
+        assert_eq!(zoom_step(ACTUAL_SIZE, ZOOM_OUT), ACTUAL_SIZE - 1);
+        assert_eq!(zoom_step(ZOOM_STEPS.len() - 1, ZOOM_IN), ZOOM_STEPS.len() - 1);
+        assert_eq!(zoom_step(0, ZOOM_OUT), 0);
+        assert_eq!(zoom_step(2, ZOOM_RESET), ACTUAL_SIZE);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn console_popups_only_forward_web_addresses_without_credentials() {
+        for address in ["https://example.com/path?q=one#anchor", "http://example.com/"] {
+            let url = Url::parse(address).unwrap();
+            assert_eq!(super::console_popup_web_url(&url), Some(address));
+        }
+        for address in [
+            "about:blank",
+            "file:///tmp/example",
+            "agenticos://settings",
+            "javascript:alert(1)",
+            "data:text/html,example",
+            "https://user@example.com/",
+            "https://:password@example.com/",
+            "https://user:password@example.com/",
+        ] {
+            let url = Url::parse(address).unwrap();
+            assert_eq!(super::console_popup_web_url(&url), None);
+        }
+    }
+
     #[test]
     fn first_window_takes_four_fifths_of_the_screen() {
         // A 14" MacBook Pro at its default scale: 3024x1964 physical, factor 2.
@@ -2019,9 +2397,9 @@ mod tests {
     }
 
     #[test]
-    fn the_console_opens_on_its_dashboard_not_the_sign_in_form() {
+    fn the_console_opens_on_its_chat_not_the_sign_in_form() {
         let server = Url::parse("https://agenticos.acme.com/").unwrap();
-        assert_eq!(super::home(&server).as_str(), "https://agenticos.acme.com/dashboard");
+        assert_eq!(super::home(&server).as_str(), "https://agenticos.acme.com/chat");
     }
 
     #[test]

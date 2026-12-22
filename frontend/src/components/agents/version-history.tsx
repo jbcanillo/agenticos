@@ -25,7 +25,10 @@ import {
   useMembers,
   VERSIONS_PAGE_SIZE,
 } from "@/hooks";
+import { usePermissions } from "@/hooks/use-permissions";
+import { Perm } from "@/types/permissions";
 import { useOrgStore } from "@/stores";
+import { getErrorMessage } from "@/lib/api-error";
 import { cn, formatDate, timeAgo } from "@/lib/utils";
 import type { AgentEnvironment, AgentSpec, AgentVersion } from "@/types/agents";
 import type { PromotionOverride } from "@/types/promotion-gate";
@@ -56,6 +59,8 @@ interface VersionHistoryProps {
    * as it was then, which the draft may no longer be.
    */
   testedSpec?: { spec: AgentSpec; label: string } | null;
+  /** Why the spec an eval run tested could not be read, when a link asked to compare with it. */
+  testedSpecError?: Error | null;
 }
 
 /** The draft is a comparison target with no version id of its own. */
@@ -69,14 +74,8 @@ const TESTED = "__tested__";
  * environments, and the row must say which one is being repointed.
  */
 /**
- * Who published a version, drawn the way this application draws a person.
- *
- * It was the bare address - `admin@example.com`, repeated down every row of the
- * table - where the members list, the run table and the org pickers all show a
- * face and a name. `published_by_email` is what the version itself stores, and
- * it is the fallback rather than the answer: an account that has since left the
- * organization is not in the member list, and its address is then the only
- * thing left that identifies the publisher.
+ * A directory name can load after the history. Use the address returned with
+ * the version until then, and a neutral label when neither is available.
  */
 function Publisher({
   userId,
@@ -92,7 +91,7 @@ function Publisher({
 
   if (member === undefined) {
     return (
-      <span className="text-muted-foreground hidden shrink-0 text-xs sm:inline">
+      <span className="text-muted-foreground hidden max-w-full truncate text-xs sm:inline">
         {email ?? t("unknownAuthor")}
       </span>
     );
@@ -100,17 +99,18 @@ function Publisher({
 
   return (
     <span
-      className="text-muted-foreground hidden shrink-0 items-center gap-1.5 text-xs sm:flex"
+      className="text-muted-foreground hidden max-w-full items-center gap-1.5 text-xs sm:flex"
       title={member.email}
     >
       <EntityAvatar
         seed={member.user_id}
+        colorSlot={member.avatar_color}
         name={member.full_name || member.email}
         imageSrc={`/api/users/avatar/${member.user_id}`}
         className="h-5 w-5 shrink-0 text-[9px]"
         ariaHidden
       />
-      {displayName(member)}
+      <span className="truncate">{displayName(member)}</span>
     </span>
   );
 }
@@ -119,7 +119,14 @@ function Publisher({
  * A promotion made past eval suites that had not passed, on the version it put
  * in front of users - who did it and why, one hover away.
  */
-function OverrideBadge({ override }: { override: PromotionOverride }) {
+function OverrideBadge({
+  override,
+  canViewMembers,
+}: {
+  override: PromotionOverride;
+  canViewMembers: boolean;
+}) {
+  const tAgents = useTranslations("agents");
   const t = useTranslations("promotionGate");
   const locale = useLocale();
   const suites = new Intl.ListFormat(locale, { type: "conjunction" }).format(
@@ -128,9 +135,11 @@ function OverrideBadge({ override }: { override: PromotionOverride }) {
   return (
     <Badge
       variant="warning"
-      className="shrink-0 gap-1"
+      className="max-w-full gap-1 wrap-anywhere whitespace-normal"
       title={t("overrideDetail", {
-        who: override.user_email ?? t("someoneWhoLeft"),
+        who: canViewMembers
+          ? (override.user_email ?? t("someoneWhoLeft"))
+          : tAgents("unknownAuthor"),
         suites,
         reason: override.reason,
       })}
@@ -206,16 +215,17 @@ export function VersionHistory({
   compareFrom = null,
   compareTo = "draft",
   testedSpec = null,
+  testedSpecError = null,
 }: VersionHistoryProps) {
   const t = useTranslations("agents");
+  const tErrors = useTranslations("errors");
   // `timeAgo` reads its words from the shared `time` namespace, not this one.
   const tTime = useTranslations("time");
   const locale = useLocale();
-  // Faces and names for the publisher column. The member list is any member's
-  // to read - the same lookup `RunHistoryTab` builds for its own User column -
-  // and the row falls back to the stored address when it answers with nothing.
+  // A previous role may have cached both the member list and the timeline.
   const activeOrgId = useOrgStore((state) => state.activeOrgId);
-  const { members } = useMembers(activeOrgId ?? "");
+  const canViewMembers = usePermissions().can(Perm.membersView);
+  const { members } = useMembers(canViewMembers ? (activeOrgId ?? "") : "");
   const membersById = useMemo(
     () => new Map(members.map((member) => [member.user_id, member])),
     [members],
@@ -279,10 +289,8 @@ export function VersionHistory({
 
   return (
     <div className="space-y-4">
-      {/* A rail rather than a table: this is a timeline, and the version a
-          reader is looking for is found by its place in it as often as by its
-          number. The row is one line at any width - the note truncates and the
-          controls keep their place, so twenty rows scan as twenty rows. */}
+      {/* Give the note a line on narrow screens. A long environment badge
+          must leave the compare, promote and restore controls reachable. */}
       <ol className="relative rounded-md border">
         {versions.map((version, index) => {
           const live = version.id === currentVersionId;
@@ -293,7 +301,7 @@ export function VersionHistory({
             <li
               key={version.id}
               className={cn(
-                "relative flex items-center gap-3 py-2.5 pr-3 pl-11 text-sm",
+                "relative flex flex-wrap items-center gap-x-3 gap-y-1.5 py-2.5 pr-3 pl-11 text-sm",
                 index > 0 && "border-t",
                 live && "bg-brand-subtle/40",
               )}
@@ -316,24 +324,23 @@ export function VersionHistory({
                   live ? "border-brand bg-brand" : "border-border bg-card",
                 )}
               />
-              <span className="w-10 shrink-0 font-mono text-xs font-semibold">
-                v{version.version}
-              </span>
-              {/* The note is the row's headline - the "why" somebody wrote at
-                  publish. Who and when follow it on the same line now: stacked,
-                  every row was two lines tall to carry one fact each. */}
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate",
-                  !version.note && "text-muted-foreground italic",
-                )}
-                title={version.note ?? undefined}
-              >
-                {version.note ?? t("noNote")}
-              </span>
+              <div className="flex min-w-0 grow basis-full items-center gap-3 sm:basis-48">
+                <span className="w-10 shrink-0 font-mono text-xs font-semibold">
+                  v{version.version}
+                </span>
+                <span
+                  className={cn(
+                    "min-w-0 flex-1 truncate",
+                    !version.note && "text-muted-foreground italic",
+                  )}
+                  title={version.note ?? undefined}
+                >
+                  {version.note ?? t("noNote")}
+                </span>
+              </div>
               <Publisher
-                userId={version.published_by_user_id}
-                email={version.published_by_email}
+                userId={canViewMembers ? version.published_by_user_id : null}
+                email={canViewMembers ? version.published_by_email : null}
                 membersById={membersById}
               />
               {version.created_at && (
@@ -347,15 +354,23 @@ export function VersionHistory({
               {/* Which environments serve this exact version - the fact that
                   turns "is dev ahead of prod" from archaeology into a glance. */}
               {serving.map((environment) => (
-                <Badge key={environment.id} variant="secondary" className="shrink-0 font-mono">
+                <Badge
+                  key={environment.id}
+                  variant="secondary"
+                  className="max-w-full font-mono wrap-anywhere whitespace-normal"
+                >
                   {environment.name}
                 </Badge>
               ))}
               {version.overrides?.map((override) => (
-                <OverrideBadge key={override.id} override={override} />
+                <OverrideBadge
+                  key={override.id}
+                  override={override}
+                  canViewMembers={canViewMembers}
+                />
               ))}
               {live && <Badge className="shrink-0">{t("live")}</Badge>}
-              <div className="flex shrink-0 items-center gap-1">
+              <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
                 <Button
                   size="sm"
                   variant="ghost"
@@ -406,6 +421,11 @@ export function VersionHistory({
       )}
 
       <div className="space-y-2 rounded-md border p-3">
+        {compareTo === "tested" && testedSpecError && (
+          <p role="alert" className="text-destructive-ink text-sm">
+            {t("testedSpecUnread", { reason: getErrorMessage(testedSpecError, tErrors) })}
+          </p>
+        )}
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <span className="text-muted-foreground">{t("comparing")}</span>
           <Select value={leftId ?? ""} onValueChange={setLeftId}>

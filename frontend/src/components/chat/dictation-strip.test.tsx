@@ -1,6 +1,7 @@
 import { forwardRef, type ReactNode } from "react";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Mic } from "lucide-react";
 import { createTranslator, useTranslations } from "next-intl";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -11,7 +12,7 @@ import en from "../../../messages/en.json";
 import pl from "../../../messages/pl.json";
 
 import {
-  browserDictationHint,
+  browserFailureHint,
   dictationHint,
   DictationStrip,
   movesOn,
@@ -117,6 +118,41 @@ describe("DictationStrip", () => {
     expect(screen.getByTestId("dictation-strip")).toBeEmptyDOMElement();
     expect(screen.getByTestId("dictation-strip")).toHaveAttribute("aria-live", "polite");
   });
+
+  it("keeps a detached phone hint in its own panel above the composer", () => {
+    const hint = {
+      key: "permission",
+      tone: "hint",
+      icon: Mic,
+      message: "Allow recording",
+    } as const;
+    const view = render(<DictationStrip detached placement="above" hint={hint} />);
+    expect(screen.getByTestId("dictation-strip")).toHaveClass("mb-2");
+    expect(panel()).toHaveClass("rounded-xl", "bg-muted/40");
+    view.rerender(<DictationStrip detached placement="above" hint={null} />);
+    expect(screen.getByTestId("dictation-strip")).not.toHaveClass("mb-2");
+  });
+
+  it.each(["network", "noSpeech"] as const)(
+    "dismisses a hosted %s failure above the composer",
+    async (failure) => {
+      const dismiss = vi.fn();
+      function Visitor() {
+        const t = useTranslations("hosted.dictation");
+        return <DictationStrip placement="above" hint={browserFailureHint(failure, dismiss, t)} />;
+      }
+      render(<Visitor />);
+      expect(panel()).toHaveClass("rounded-t-2xl");
+      if (failure === "network")
+        expect(screen.getByRole("alert")).toHaveTextContent("Couldn't reach the speech service");
+      else {
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(panel()).toHaveTextContent("No speech heard");
+      }
+      await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      expect(dismiss).toHaveBeenCalledOnce();
+    },
+  );
 
   it("puts a hint into a live region that was already there, so it is read out", () => {
     const input = {
@@ -240,6 +276,12 @@ describe("dictationHint", () => {
       ["Dismiss"],
     ],
     [
+      "iOS speech permission is denied, independent of microphone access",
+      { state: { phase: "failed", reason: "speech_denied" } },
+      /Allow Speech Recognition for this app in iOS Settings/,
+      ["Dismiss"],
+    ],
+    [
       "a blocked microphone, and how to unblock it",
       { state: { phase: "failed", reason: "mic_denied" } },
       /Microphone blocked for this site\. Click the icon left of the address bar/,
@@ -314,13 +356,13 @@ describe("dictationHint", () => {
     [
       "a person who may not dictate to this agent, keeping nothing",
       { state: { phase: "failed", reason: "forbidden" } },
-      /^You're not allowed to dictate to this agent\. Ask an admin for access to it\./,
+      /^You're not allowed to dictate to this agent\. Ask an organization admin for access to it\./,
       ["Dismiss"],
     ],
     [
       "a server not set up, to a member",
       { state: { phase: "failed", reason: "not_configured" } },
-      /Dictation isn't set up\. This agent's speech-to-text provider has no usable key any more\. Ask an admin to set it up\./,
+      /Dictation isn't set up\. This agent's speech-to-text provider has no usable key any more\. Ask an organization admin to set it up\./,
       ["Dismiss"],
     ],
   ])("says %s", (_label, input, text, buttons) => {
@@ -478,7 +520,7 @@ describe("dictationHint", () => {
       "href",
       "/orgs/o1/members#org-voice",
     );
-    expect(screen.queryByText(/Ask an admin/)).not.toBeInTheDocument();
+    expect(panel()).not.toHaveTextContent(/Ask an (?:organization )?admin/);
   });
 
   it("offers both the organization's settings and this agent's, side by side", () => {
@@ -504,7 +546,7 @@ describe("dictationHint", () => {
 
     expect(screen.getByRole("link", { name: "Set one for this agent" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Open Voice settings" })).not.toBeInTheDocument();
-    expect(screen.queryByText(/Ask an admin/)).not.toBeInTheDocument();
+    expect(panel()).not.toHaveTextContent(/Ask an (?:organization )?admin/);
   });
 
   it("holds the rate-limited retry until the wait has passed, under a name that does not tick", () => {
@@ -574,28 +616,6 @@ describe("dictationHint", () => {
     await userEvent.click(within(document.body).getByRole("button", { name: button }));
 
     expect(actions[action]).toHaveBeenCalledOnce();
-  });
-});
-
-describe("browserDictationHint", () => {
-  function Browser({ agentHref }: { agentHref: string | null }) {
-    const t = useTranslations("chat.dictation");
-    return <DictationStrip hint={browserDictationHint(agentHref, t)} />;
-  }
-
-  it("says the browser transcribes and links an agent editor to the agent's Dictation tab", () => {
-    render(<Browser agentHref="/agents/a1#agent-voice-dictation" />);
-    expect(panel().textContent).toContain("Dictation isn't turned on for this agent");
-    expect(screen.getByRole("link", { name: "Open in the Agent Builder" })).toHaveAttribute(
-      "href",
-      "/agents/a1#agent-voice-dictation",
-    );
-  });
-
-  it("only informs somebody who cannot edit the agent", () => {
-    render(<Browser agentHref={null} />);
-    expect(panel().textContent).toContain("your browser transcribes what you say");
-    expect(screen.queryByRole("link")).toBeNull();
   });
 });
 

@@ -22,6 +22,7 @@ The claims:
 
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock
@@ -36,7 +37,7 @@ from app.core.exceptions import (
     NotFoundError,
     SystemAgentUnavailableError,
 )
-from app.core.permissions import AuthContext, OrgRoleName
+from app.core.permissions import AuthContext, OrgRoleName, Perm, Scope
 from app.db.models.agent import Agent
 from app.db.models.agent_run import AgentRun
 from app.db.models.background_job import BackgroundJob
@@ -45,6 +46,7 @@ from app.db.models.conversation import Message
 from app.db.models.credential import ModelProfile
 from app.db.models.message_rating import MessageRating
 from app.db.models.organization import Organization
+from app.db.models.resource_grant import GrantLevel, ResourceGrant
 from app.db.models.user import User
 from app.repositories import agent_repo
 from app.schemas.dataset import DatasetCreate
@@ -107,6 +109,16 @@ async def _world(db, *, models: int = 2):
             "model_profile_id": str(profiles[0].id),
         },
     )
+    db.add(
+        ResourceGrant(
+            organization_id=org.id,
+            subject_user_id=colleague.user_id,
+            resource_type="agent",
+            resource_id=agent.id,
+            level=GrantLevel.READ,
+        )
+    )
+    await db.flush()
     return org, owner, colleague, agent, profiles
 
 
@@ -244,6 +256,38 @@ async def _rated_at(db, conversation_id, at: datetime) -> None:
     ).scalar_one()
     rating.created_at = at
     await db.flush()
+
+
+@pytest.mark.security
+async def test_estimate_and_build_reuse_an_editable_set_without_create_permission(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, owner, _, agent, _ = await _world(db)
+    _generator(monkeypatch)
+    service = _service(db)
+    editor = replace(
+        owner,
+        role="custom",
+        role_perms=(
+            (Perm.AGENTS_VIEW, Scope.ALL),
+            (Perm.AGENTS_CONFIGURATION, Scope.ALL),
+            (Perm.DATASETS_EDIT, Scope.OWN),
+        ),
+    )
+    creator = replace(
+        editor, role_perms=((Perm.DATASETS_VIEW, Scope.OWN), (Perm.DATASETS_CREATE, Scope.ALL))
+    )
+    for attempt in (service.estimate_bootstrap, service.bootstrap_for_agent):
+        for caller in (editor, creator):
+            with pytest.raises(AuthorizationError, match="create and edit"):
+                await attempt(caller, agent.id)
+    first = await service.bootstrap_for_agent(owner, agent.id, more=1)
+    estimate = await service.estimate_bootstrap(editor, agent.id, more=2)
+    again = await service.bootstrap_for_agent(editor, agent.id, more=2)
+    assert estimate.generate == 2
+    assert again.dataset_id == first.dataset_id
+    assert not again.created
+    assert again.counts.generated_requested == 2
 
 
 async def test_an_agent_with_a_test_set_gets_a_new_version_keeping_its_cases(
@@ -413,6 +457,16 @@ async def test_a_test_set_the_caller_may_not_edit_is_left_for_one_of_their_own(
     assert (await db.execute(select(Agent).where(Agent.kind == "judge"))).first() is None
     monkeypatch.setattr(agent_test_set, "_NAME_TRIES", 1)
     stranger = await world.member(db, org, OrgRoleName.MEMBER)
+    db.add(
+        ResourceGrant(
+            organization_id=org.id,
+            subject_user_id=stranger.user_id,
+            resource_type="agent",
+            resource_id=agent.id,
+            level=GrantLevel.READ,
+        )
+    )
+    await db.flush()
     with pytest.raises(BadRequestError, match="Every name for this agent's test set is taken"):
         await _service(db).bootstrap_for_agent(stranger, agent.id)
 

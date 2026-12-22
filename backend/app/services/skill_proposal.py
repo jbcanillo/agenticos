@@ -2,7 +2,7 @@
 
 The recording half runs inside a run, with no user watching: it takes what
 `skill_workspace.collect_changes` found and stores it. The deciding half runs from
-a form, needs `skills:edit`, and is the only path by which an agent's writing
+a form, checks the target permission, and is the only path by which an agent's writing
 reaches the skill every other agent reads.
 
 Two properties hold the design together.
@@ -20,8 +20,7 @@ happened to the run.
 *Whoever reads a proposal is whoever may decide it.* A proposal carries the full
 body an agent wrote for a skill, so it is listed and read only by a caller who may
 edit that skill - grants included, as `resolve_access` decides - and is reported
-as missing to anyone else (#2422). A proposal for a new skill has no skill to ask,
-and is anyone's who holds `skills:edit`, which the routes already require.
+as missing to anyone else (#2422). A new skill requires `skills:create`.
 """
 
 import logging
@@ -34,10 +33,13 @@ from app.core.audit import record_audit
 from app.core.exceptions import (
     AlreadyExistsError,
     AuthorizationError,
+    BadRequestError,
     ConcurrentChangeError,
     NotFoundError,
 )
+from app.core.hidden_text import holds_refused
 from app.core.permissions import AuthContext, Perm
+from app.core.redaction import holds_credential
 from app.db.models.skill import Skill
 from app.db.models.skill_proposal import ProposalStatus, SkillProposal
 from app.db.models.skill_version import SkillFork, SkillVersionSource
@@ -47,12 +49,38 @@ from app.schemas.skill import SkillUpdate
 from app.schemas.skill_proposal import SkillProposalRead
 from app.services import proposal_reach
 from app.services.access import SKILL, accessible_ids, resolve_access
+from app.services.authz import PrincipalService
+from app.services.dataset import redact_credentials
 from app.services.notifications import NotificationService
 from app.services.skill_versions import SkillVersionService, manifest_of
 from app.services.skill_workspace import SkillChange
-from app.services.skills import SkillService
+from app.services.skills import SkillService, SkillUpload
 
 logger = logging.getLogger(__name__)
+
+PROPOSAL_HIDES_TEXT = (
+    "This change holds characters a person cannot see, so it is neither checked nor "
+    "applied. Dismiss it and ask again."
+)
+
+
+def proposal_hides_text(proposal: SkillProposal) -> bool:
+    """Whether a proposed skill change holds a character a person cannot see, anywhere in it."""
+    return holds_refused(
+        [proposal.name, proposal.description, proposal.content, dict(proposal.resources or {})]
+    )
+
+
+PROPOSAL_QUOTES_CREDENTIAL = (
+    "This change quotes a credential; discard it and make the change by hand"
+)
+
+
+def proposal_quotes_credential(proposal: SkillProposal) -> bool:
+    """Whether a proposed skill change would write a credential into the skill."""
+    return holds_credential(
+        [proposal.name, proposal.description, proposal.content, dict(proposal.resources or {})]
+    )
 
 
 class SkillProposalService:
@@ -138,12 +166,8 @@ class SkillProposalService:
     async def list_proposals(
         self, ctx: AuthContext, *, status: str | None = None
     ) -> list[SkillProposal]:
-        """The proposals the caller could decide: those for skills they may edit.
-
-        A proposal for a skill nobody has written yet is one anybody who may create
-        skills could accept - the route's own `skills:edit` - so it is listed for them.
-        """
-        if not ctx.has(Perm.RUNS_VIEW):
+        """Return new skills to creators and proposed edits to editors of each target."""
+        if not PrincipalService.holds(ctx, Perm.RUNS_VIEW):
             return []
         proposals = await skill_proposal_repo.list_for_organization(
             self.db, organization_id=ctx.organization_id, status=status
@@ -156,10 +180,11 @@ class SkillProposalService:
         editable = await accessible_ids(
             self.db, ctx, list(skills.values()), Perm.SKILLS_EDIT, resource_type=SKILL
         )
+        can_create = PrincipalService.holds(ctx, Perm.SKILLS_CREATE)
         return [
             proposal
             for proposal in proposals
-            if proposal.skill_id is None or proposal.skill_id in editable
+            if (can_create if proposal.skill_id is None else proposal.skill_id in editable)
         ]
 
     async def list_read(
@@ -213,6 +238,18 @@ class SkillProposalService:
         reaches: dict[UUID, list[proposal_reach.Reach]],
     ) -> SkillProposalRead:
         read = SkillProposalRead.model_validate(proposal)
+        read = read.model_copy(
+            update={
+                "name": redact_credentials(read.name)[0] or read.name,
+                "description": redact_credentials(read.description)[0] or read.description,
+                "content": redact_credentials(read.content)[0] or read.content,
+                "resources": {
+                    redact_credentials(name)[0] or name: redact_credentials(body)[0] or body
+                    for name, body in read.resources.items()
+                },
+                "contains_credential": proposal_quotes_credential(proposal),
+            }
+        )
         skill_id = proposal.skill_id
         pending = proposal.status == ProposalStatus.PENDING.value
         if skill_id is not None and pending:
@@ -236,13 +273,13 @@ class SkillProposalService:
             raise NotFoundError(
                 message="Skill change not found", details={"proposal_id": str(proposal_id)}
             )
-        if not ctx.has(Perm.RUNS_VIEW):
+        if not PrincipalService.holds(ctx, Perm.RUNS_VIEW):
             raise AuthorizationError(message="Reading assistant suggestions requires runs:view")
         return proposal
 
     async def _may_decide(self, ctx: AuthContext, proposal: SkillProposal) -> bool:
         if proposal.skill_id is None:
-            return True
+            return PrincipalService.holds(ctx, Perm.SKILLS_CREATE)
         skill = await skill_repo.get(
             self.db, proposal.skill_id, organization_id=ctx.organization_id
         )
@@ -284,6 +321,15 @@ class SkillProposalService:
         """
         proposal = await self.get(ctx, proposal_id)
         self._refuse_second_decision(proposal, decision.revision)
+        if proposal_quotes_credential(proposal):
+            raise BadRequestError(
+                message=PROPOSAL_QUOTES_CREDENTIAL, details={"proposal_id": proposal.id}
+            )
+        if proposal_hides_text(proposal):
+            raise BadRequestError(
+                message=PROPOSAL_HIDES_TEXT,
+                details={"proposal_id": proposal.id, "reason": "hidden_characters"},
+            )
         if proposal.skill_id is not None and decision.check_id is not None and not checked:
             from app.schemas.skill_check import SkillCheckApply
             from app.services.skill_check import SkillCheckService
@@ -342,7 +388,8 @@ class SkillProposalService:
                 name=proposal.name,
                 description=proposal.description,
                 content=proposal.content,
-                source=None if files else source,
+                initial_files=[SkillUpload(name, raw) for name, raw in files],
+                source=source,
                 proposal_id=proposal.id,
             )
         else:
@@ -353,12 +400,14 @@ class SkillProposalService:
                 source=None if files or removed else source,
                 proposal_id=proposal.id,
             )
-        if files and fork is None:
-            await self.skills.put_resources(
-                ctx, skill.id, files, source=source, proposal_id=proposal.id
-            )
-        elif removed:
-            await self.skills.record_files(ctx, skill.id, source=source, proposal_id=proposal.id)
+            if files:
+                await self.skills.put_resources(
+                    ctx, skill.id, files, source=source, proposal_id=proposal.id
+                )
+            elif removed:
+                await self.skills.record_files(
+                    ctx, skill.id, source=source, proposal_id=proposal.id
+                )
 
         reaches = (
             await proposal_reach.reach(

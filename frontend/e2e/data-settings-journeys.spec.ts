@@ -1,5 +1,12 @@
 import { expect, test } from "./fixtures";
-import { AUTH_STATE, nowListed, nowMatching, submitDialog } from "./helpers";
+import {
+  AUTH_STATE,
+  confirmItIsYou,
+  nowListed,
+  nowMatching,
+  submitDialog,
+  readWithoutModel,
+} from "./helpers";
 
 test.use({ storageState: AUTH_STATE });
 
@@ -11,6 +18,10 @@ test("CSV mapping preserves the chosen value across import, views and reload", a
   test.setTimeout(60_000);
   await page.goto("/tables");
   await page.getByRole("button", { name: "New table", exact: true }).first().click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: /^Blank table/ })
+    .click();
   const create = page.getByRole("dialog");
   const name = `CSV journey ${Date.now().toString(36)}`;
   await create.getByRole("textbox", { name: /^Name/ }).fill(name);
@@ -99,14 +110,22 @@ test("CSV mapping preserves the chosen value across import, views and reload", a
     expect(bounds, `${label} must remain visible on a narrow phone`).not.toBeNull();
     expect(bounds?.width).toBeGreaterThan(200);
   }
-  await filters.getByPlaceholder("Value", { exact: true }).fill("Reviewed");
-  await page.keyboard.press("Tab");
-  await page.keyboard.press("Escape");
+  const addCondition = filters.getByRole("button", { name: "Add condition", exact: true });
+  await addCondition.click();
+  const values = filters.getByPlaceholder("Value", { exact: true });
+  await expect(values).toHaveCount(2);
+  await expect(values.last()).toBeInViewport({ ratio: 1 });
+  await expect(addCondition).toBeInViewport({ ratio: 1 });
+  await values.first().fill("Reviewed");
+  const done = filters.getByRole("button", { name: "Done", exact: true });
+  await done.click();
+  await expect(filters).toHaveCount(0);
   await expect(page.getByRole("main")).toContainText("Reviewed value");
   await expect(page.getByRole("main")).not.toContainText("Manual record");
   await page.getByRole("button", { name: "Filter", exact: false }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "Clear all", exact: true }).click();
-  await page.keyboard.press("Escape");
+  await filters.getByRole("button", { name: "Clear all", exact: true }).click();
+  await done.click();
+  await expect(filters).toHaveCount(0);
   await expect(page.getByRole("main")).toContainText("Manual record");
   expect((await page.request.post(`/api${tablePath}/archive`)).ok()).toBe(true);
 });
@@ -117,7 +136,7 @@ test("a knowledge base indexes a file, searches its source and recovers from a r
   test.setTimeout(90_000);
   await page.goto("/rag");
   const serverName = `Embedding fixture ${Date.now().toString(36)}`;
-  const createdServer = await page.request.post("/api/local-services", {
+  const createdServer = await page.request.post("/api/service-connections", {
     data: {
       name: serverName,
       kind: "embedding",
@@ -135,6 +154,7 @@ test("a knowledge base indexes a file, searches its source and recovers from a r
   await page.getByRole("option", { name: "Ollama", exact: true }).click();
   await create.getByLabel("Server", { exact: true }).click();
   await page.getByRole("option", { name: serverName, exact: true }).click();
+  await readWithoutModel(create);
   await submitDialog(page, {
     dialog: create,
     submit: create.getByRole("button", { name: "Create", exact: true }),
@@ -159,6 +179,8 @@ test("a knowledge base indexes a file, searches its source and recovers from a r
       buffer: Buffer.from(policy),
     });
   expect((await upload).ok()).toBe(true);
+  // A file added on the page is stored and shown in the upload preview first.
+  await page.getByRole("dialog").getByRole("button", { name: "Index 1 file", exact: true }).click();
   await expect(page.getByRole("row").filter({ hasText: "refund-policy.txt" })).toContainText(
     "Done",
     { timeout: 45_000 },
@@ -167,11 +189,9 @@ test("a knowledge base indexes a file, searches its source and recovers from a r
   await expect(page.getByRole("row").filter({ hasText: "refund-policy.txt" })).toContainText(
     "Done",
   );
-  await page.goto("/rag?tab=search");
+  await page.goto(`/rag/${kbId}?tab=search`);
   const query = page.getByRole("textbox", { name: "Search query", exact: true });
   await query.fill(policy);
-  await page.getByRole("combobox", { name: "Search scope" }).click();
-  await page.getByRole("option", { name, exact: true }).click();
   await page.route("**/api/rag/search", (route) =>
     route.fulfill({ status: 409, json: { detail: "Search temporarily refused" } }),
   );
@@ -187,7 +207,7 @@ test("a knowledge base indexes a file, searches its source and recovers from a r
   await query.fill("Annual leave entitlement");
   await expect(page.getByRole("main").getByText(policy, { exact: true })).toHaveCount(0);
   expect((await page.request.delete(`/api/kb/${kbId}`)).ok()).toBe(true);
-  expect((await page.request.delete(`/api/local-services/${server.id}`)).ok()).toBe(true);
+  expect((await page.request.delete(`/api/service-connections/${server.id}`)).ok()).toBe(true);
 });
 
 test("organization name, budget and voice settings survive guarded navigation", async ({
@@ -203,6 +223,7 @@ test("organization name, budget and voice settings survive guarded navigation", 
   await page.getByRole("button", { name: /^Switch organization/ }).click();
   await page.getByRole("menuitem", { name: new RegExp(name) }).click();
   const path = `/orgs/${org.id}/members`;
+  const sections = page.getByRole("navigation", { name: "Organizations", exact: true });
   await page.goto(`${path}?tab=profile`);
   const field = page.getByRole("textbox", { name: "Organization name", exact: true });
   const edited = `${name} edited`;
@@ -237,9 +258,9 @@ test("organization name, budget and voice settings survive guarded navigation", 
   await leave();
   await expect(page).toHaveURL(/\/orgs$/);
   await page.goto(`${path}?tab=governance`);
-  const budget = page.getByRole("spinbutton", { name: "Limit (USD)", exact: true });
+  const budget = page.getByRole("textbox", { name: "Limit (USD)", exact: true });
   await budget.fill("75.5");
-  await page.getByRole("tab", { name: "AI & services", exact: true }).click();
+  await sections.getByRole("link", { name: "AI & services", exact: true }).click();
   await page.getByRole("button", { name: "Speech to text", exact: true }).click();
   const length = page.getByRole("textbox", { name: "Max recording length", exact: true });
   await length.fill("8");
@@ -252,12 +273,13 @@ test("organization name, budget and voice settings survive guarded navigation", 
     .getByRole("dialog", { name: "Edit workspace", exact: true })
     .getByRole("button", { name: "Close", exact: true })
     .click();
-  await page.getByRole("tab", { name: "AI & services", exact: true }).click();
+  await sections.getByRole("link", { name: "AI & services", exact: true }).click();
   await page.getByRole("button", { name: "Speech to text", exact: true }).click();
   await expect(length).toHaveValue("8");
-  await page.getByRole("tab", { name: "Budget and approvals", exact: true }).click();
+  await sections.getByRole("link", { name: "Budget and approvals", exact: true }).click();
   await expect(budget).toHaveValue("75.5");
   await page.getByRole("button", { name: /^Switch organization/ }).click();
   await page.getByRole("menuitem", { name: /Personal/, exact: false }).click();
+  await confirmItIsYou(page);
   expect((await page.request.delete(`/api/orgs/${org.id}`)).ok()).toBe(true);
 });

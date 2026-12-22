@@ -42,6 +42,7 @@ it("counts what the server says waits on the reader, past the rows it lists", as
   await waitFor(() => expect(result.current.isLoading).toBe(false));
 
   expect(result.current.count).toBe(3 + 60);
+  expect(result.current.decidesAll).toBe(true);
   expect(result.current.tools.map((call) => call.id)).toEqual(["t1"]);
   expect(result.current.steps.map((step) => step.id)).toEqual(["s1"]);
   expect(state.get).toHaveBeenCalledWith("/approvals", {
@@ -50,19 +51,21 @@ it("counts what the server says waits on the reader, past the rows it lists", as
   expect(state.decidable).toHaveBeenCalledWith(5);
 });
 
-it("asks neither queue for somebody who may not decide, and waits on nothing", async () => {
+it("includes directly assigned workflow steps alongside personal tool calls for a member", async () => {
   state.allowed = false;
   const { result } = renderHook(() => usePendingApprovals(), { wrapper });
+  await waitFor(() => expect(result.current.isLoading).toBe(false));
+
   expect(result.current).toMatchObject({
-    tools: [],
-    steps: [],
-    count: 0,
-    isLoading: false,
+    decidesAll: false,
+    steps: [{ id: "s1" }],
+    count: 63,
     error: null,
   });
+  expect(result.current.tools.map((call) => call.id)).toEqual(["t1"]);
   await result.current.refetch();
-  expect(state.get).not.toHaveBeenCalled();
-  expect(state.decidable).not.toHaveBeenCalled();
+  expect(state.get).toHaveBeenCalledTimes(2);
+  expect(state.decidable).toHaveBeenCalledTimes(2);
   expect(state.refetchPermissions).not.toHaveBeenCalled();
 });
 
@@ -93,4 +96,22 @@ it("reports a queue that failed to load, and reads both again on a retry", async
   await result.current.refetch();
   expect(state.get).toHaveBeenCalledTimes(2);
   expect(state.decidable).toHaveBeenCalledTimes(2);
+});
+
+it("reuses both approval queues across mounts without a second loading state", async () => {
+  state.get.mockResolvedValue({ items: [], total: 2 });
+  state.decidable.mockResolvedValue({ items: [], total: 1 });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const shared = ({ children }: { children: ReactNode }) =>
+    createElement(QueryClientProvider, { client }, children);
+  const first = renderHook(() => usePendingApprovals(), { wrapper: shared });
+  await waitFor(() => expect(first.result.current.count).toBe(3));
+  first.unmount();
+  const second = renderHook(() => usePendingApprovals(), { wrapper: shared });
+  expect(second.result.current.isLoading).toBe(false);
+  expect(second.result.current.count).toBe(3);
+  expect(state.get).toHaveBeenCalledOnce();
+  expect(state.decidable).toHaveBeenCalledOnce();
+  second.unmount();
+  client.clear();
 });

@@ -5,8 +5,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   ListChecks,
+  ListTree,
   Keyboard,
-  LayoutGrid,
   Map as MapIcon,
   Palette,
   Plus,
@@ -19,6 +19,8 @@ import {
   Button,
   Dialog,
   DialogContent,
+  DialogTrigger,
+  DialogClose,
   DialogHeader,
   DialogTitle,
   DropdownMenu,
@@ -34,7 +36,7 @@ import { isAddableInScope } from "@/components/workflows/palette/scope";
 import { NodePicker } from "@/components/workflows/picker";
 import { ProblemsFooter, nodeNames } from "@/components/workflows/property-panel/problems";
 import type { ValidationProblem } from "@/components/workflows/validation";
-import type { NodeDefinition, Uuid } from "@/lib/workflows/types";
+import type { NodeDefinition, NodeInstance, Uuid } from "@/lib/workflows/types";
 import { cn } from "@/lib/utils";
 import { useWorkflowNodeStyleStore } from "@/stores/workflow-node-style-store";
 import { useNarrowScreen } from "@/hooks/use-narrow-screen";
@@ -47,10 +49,8 @@ interface CanvasToolbarProps {
   problems: readonly ValidationProblem[];
   readOnly: boolean;
   /** Whether the graph in view has no steps - the picker then opens from its middle. */
-  empty: boolean;
+  steps: readonly NodeInstance[];
   onAdd: (definition: NodeDefinition, config?: Record<string, unknown>) => void;
-  /** Arrange the steps in view left to right. */
-  onTidy: () => void;
 }
 
 /**
@@ -63,14 +63,8 @@ interface CanvasToolbarProps {
  * graph's way; the step picker and the problem list open from them rather than
  * sitting beside the graph.
  */
-export function CanvasToolbar({
-  catalog,
-  problems,
-  readOnly,
-  empty,
-  onAdd,
-  onTidy,
-}: CanvasToolbarProps) {
+export function CanvasToolbar({ catalog, problems, readOnly, steps, onAdd }: CanvasToolbarProps) {
+  const empty = steps.length === 0;
   const t = useTranslations("workflows");
   const problemsRevealed = useWorkflowEditorStore((state) => state.problemsRevealed);
   const graph = useWorkflowEditorStore((state) => state.graph);
@@ -110,7 +104,7 @@ export function CanvasToolbar({
     <PopoverContent
       align="start"
       sideOffset={8}
-      className="w-[22rem] p-0"
+      className="w-[min(22rem,calc(100vw-1.5rem))] p-0 max-md:flex max-md:flex-col"
       onCloseAutoFocus={(event) => event.preventDefault()}
     >
       <NodePicker
@@ -129,7 +123,7 @@ export function CanvasToolbar({
   return (
     <>
       <div className="pointer-events-none absolute inset-x-3 top-3 z-10 flex items-start justify-between gap-3">
-        <div className="bg-card/95 border-border pointer-events-auto flex flex-wrap items-center gap-1 rounded-xl border p-1 shadow-sm">
+        <div className="panel pointer-events-auto flex flex-wrap items-center gap-1 rounded-2xl p-1.5">
           {!readOnly && !empty && (
             <Popover open={adding} onOpenChange={setAdding}>
               <PopoverTrigger asChild>
@@ -138,26 +132,62 @@ export function CanvasToolbar({
                   variant="outline"
                   aria-label={t("toolbarAddStep")}
                   title={t("toolbarAddStep")}
-                  className="h-8 rounded-lg"
+                  data-tour="workflow-add-step"
+                  className="touch:min-h-11 h-8 rounded-lg"
                 >
                   <Plus className="h-4 w-4" />
-                  {t("toolbarAddStep")}
+                  <span className="max-sm:sr-only">{t("toolbarAddStep")}</span>
                 </Button>
               </PopoverTrigger>
               {picker}
             </Popover>
           )}
-          {!readOnly && !empty && (
-            <ToolbarIcon label={t("toolbarTidy")} onClick={onTidy}>
-              <LayoutGrid className="h-4 w-4" />
-            </ToolbarIcon>
+          {onPhone && !empty && (
+            <Dialog>
+              <DialogTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="size-11"
+                  aria-label={t("summarySteps")}
+                >
+                  <ListTree aria-hidden className="size-4" />
+                </Button>
+              </DialogTrigger>
+              <DialogContent aria-describedby={undefined}>
+                <DialogHeader>
+                  <DialogTitle>{t("summarySteps")}</DialogTitle>
+                </DialogHeader>
+                <ul className="divide-border min-h-0 divide-y overflow-y-auto">
+                  {steps.map((step) => (
+                    <li key={step.id}>
+                      <DialogClose asChild>
+                        <button
+                          type="button"
+                          className="active:bg-accent flex min-h-12 w-full items-center gap-3 text-start text-sm font-medium wrap-anywhere"
+                          onClick={() => {
+                            focusNode(step.id);
+                            editNode(step.id);
+                          }}
+                        >
+                          <span className="flex-1">{names.get(step.id) ?? step.definition_id}</span>
+                          {selected.includes(step.id) && (
+                            <CheckCircle2 className="size-4 shrink-0" aria-hidden />
+                          )}
+                        </button>
+                      </DialogClose>
+                    </li>
+                  ))}
+                </ul>
+              </DialogContent>
+            </Dialog>
           )}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
                 size="icon"
                 variant="outline"
-                className="size-8 rounded-lg border-transparent bg-transparent shadow-none"
+                className="touch:size-11 size-8 rounded-lg border-transparent bg-transparent shadow-none"
                 aria-label={t("toolbarDisplay")}
               >
                 <Settings2 className="size-4" />
@@ -201,7 +231,7 @@ export function CanvasToolbar({
                   <button
                     type="button"
                     className={cn(
-                      "bg-background/90 border-border hover:bg-accent flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium shadow-sm backdrop-blur",
+                      "bg-background/90 border-border hover:bg-accent touch:min-h-11 flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium shadow-sm backdrop-blur",
                       problemsRevealed ? "text-destructive" : "text-muted-foreground",
                     )}
                   >
@@ -215,7 +245,11 @@ export function CanvasToolbar({
                     })}
                   </button>
                 </PopoverTrigger>
-                <PopoverContent align="end" sideOffset={8} className="w-96 p-3">
+                <PopoverContent
+                  align="end"
+                  sideOffset={8}
+                  className="w-[min(24rem,calc(100vw-1.5rem))] p-3"
+                >
                   <p className="text-muted-foreground mb-2 text-xs">{t("toolbarProblemsHint")}</p>
                   {tableDrift.length > 0 && (
                     // One click for every step whose table changed under it, rather
@@ -269,7 +303,10 @@ export function CanvasToolbar({
           {!readOnly && (
             <Popover open={startOpen} onOpenChange={setStartOpen}>
               <PopoverTrigger asChild>
-                <Button className="pointer-events-auto shadow-sm">
+                <Button
+                  className="touch:min-h-11 pointer-events-auto shadow-sm"
+                  data-tour="workflow-add-step"
+                >
                   <Plus className="h-4 w-4" />
                   {t("toolbarAddStep")}
                 </Button>
@@ -281,7 +318,8 @@ export function CanvasToolbar({
         </div>
       )}
       {!readOnly && selected.length > 1 && (
-        <div className="bg-background/95 border-border absolute bottom-4 left-1/2 z-10 flex -translate-x-1/2 items-center gap-3 rounded-xl border px-3 py-2 shadow-md backdrop-blur">
+        // Above the zoom bar, which holds the bottom centre.
+        <div className="panel absolute bottom-16 left-1/2 z-10 flex -translate-x-1/2 items-center gap-3 rounded-2xl px-3 py-2">
           <span className="text-sm">{t("panelMultiSelected", { count: selected.length })}</span>
           <Button
             size="sm"
@@ -295,35 +333,6 @@ export function CanvasToolbar({
         </div>
       )}
     </>
-  );
-}
-
-function ToolbarIcon({
-  label,
-  pressed,
-  onClick,
-  children,
-}: {
-  label: string;
-  pressed?: boolean;
-  onClick: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <Button
-      size="icon"
-      variant="outline"
-      aria-label={label}
-      aria-pressed={pressed}
-      title={label}
-      onClick={onClick}
-      className={cn(
-        "size-8 rounded-lg border-transparent bg-transparent shadow-none",
-        pressed && "bg-accent",
-      )}
-    >
-      {children}
-    </Button>
   );
 }
 
@@ -363,7 +372,7 @@ export function ShortcutSheet() {
   const setOverlay = useWorkflowEditorStore((state) => state.setOverlay);
   return (
     <Dialog open={overlay === "shortcuts"} onOpenChange={(open) => !open && setOverlay(null)}>
-      <DialogContent className="max-w-md">
+      <DialogContent data-workflow-fields className="max-w-md">
         <DialogHeader>
           <DialogTitle>{t("shortcutsTitle")}</DialogTitle>
         </DialogHeader>

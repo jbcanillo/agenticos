@@ -1,5 +1,12 @@
 "use client";
 
+import { MonetaryInput } from "@/components/money/monetary-input";
+import { useMonetaryInputs } from "@/hooks/use-monetary-inputs";
+import { useMoney } from "@/components/providers/currency-provider";
+
+import { SourceSelector } from "@/components/event-sources/source-selector";
+import { NativeDisclosure } from "@/components/ui/native-disclosure";
+
 import { useState } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, Plus, Trash2 } from "lucide-react";
 import { useTranslations } from "next-intl";
@@ -17,6 +24,12 @@ import {
 import { AnswerFormatForm } from "@/components/agents/answer-format-form";
 import { CodeEditor } from "@/components/workflows/property-panel/code-editor";
 import { argKeysOf } from "@/components/workflows/property-panel/code-keys";
+import {
+  type ActionEditorSelection,
+  PythonActions,
+  PythonActionsGuide,
+  pythonCallOptions,
+} from "./python-actions";
 import { CurlImport } from "@/components/workflows/property-panel/curl-import";
 import type { CodeLanguage } from "@/lib/workflows/code-editing";
 import { useWorkflowEditorStore } from "@/stores/workflow-editor-store";
@@ -42,11 +55,13 @@ import {
 } from "@/hooks";
 import { ModelProfilePicker } from "@/components/agents/model-profile-picker";
 import { useOrgStore } from "@/stores";
-import { COMPUTED_TYPES, type ColumnDef } from "@/types/tables";
+import { READ_ONLY_TYPES, type ColumnDef } from "@/types/tables";
+import { columnLabelFold } from "@/lib/workflows/column-label-fold";
 import { cn } from "@/lib/utils";
 import { Perm } from "@/types/permissions";
 import {
   bindingFieldPath,
+  parseBindingFieldPath,
   type Binding,
   type NodeCatalog,
   type NodeDefinition,
@@ -67,6 +82,7 @@ import {
 } from "@/lib/workflows/triggers";
 
 import { BindingField } from "./binding-field";
+import { ExpressionInput } from "./expression-input";
 import { type ConditionRoot, ConditionField, useConditionFields } from "./condition-field";
 import { AgentSourceField } from "@/components/workflows/agent-step/agent-source-field";
 import {
@@ -75,8 +91,9 @@ import {
   useMcpToolSchema,
 } from "@/components/workflows/pickers/mcp-tool-picker";
 import { newFilter } from "@/components/tables/record-filters";
-import { FilterColumnField } from "./filter-column-field";
+import { FilterColumnField, SortColumnField } from "./filter-column-field";
 import { FilterValueField } from "./filter-value-field";
+import { TeamsCardFields } from "./teams-card-fields";
 import { ReplyMailboxPicker } from "./reply-mailbox-picker";
 import { NotificationChannels } from "./notification-channels";
 import { FormPageForm } from "./form-page-form";
@@ -97,6 +114,7 @@ import {
   classify,
   defsOf,
   isBindable,
+  isPythonConfigInput,
   isRecord,
   labelOf,
   ownTitle,
@@ -155,6 +173,7 @@ const FILTER_ONLY_TABLE_STEPS: ReadonlySet<string> = new Set([
 
 /** Optional in the API does not mean secondary in a person's task. */
 const PRIMARY_CONFIG: Readonly<Record<string, readonly string[]>> = {
+  "code.python.actions": ["actions"],
   "http.request": ["method", "auth", "headers"],
   "http.upload": ["method", "auth", "headers"],
   "http.download": ["auth", "headers"],
@@ -198,6 +217,8 @@ const PRIMARY_INPUT: Readonly<Record<string, readonly string[]>> = {
 
 /** Everything a recursive field needs beyond its own schema, value and path. */
 interface FieldCtx {
+  /** Static configuration for one function called by Python, never a graph binding. */
+  actionAlias?: string;
   node: NodeInstance;
   graph: WorkflowGraph;
   catalog: NodeCatalog;
@@ -235,6 +256,11 @@ function setKey(
   if (value === undefined) delete next[key];
   else next[key] = value;
   return next;
+}
+
+function operandShape(op: unknown) {
+  if (op === "in") return "list";
+  return op === "is_null" ? "boolean" : "scalar";
 }
 
 /** Replace one element of an array immutably. */
@@ -312,7 +338,7 @@ function ModelProfilePin({
       purpose={purpose}
       profiles={profiles}
       profilesStatus={profilesStatus}
-      allowAdd={can(Perm.connectionsManage)}
+      allowAdd={can(Perm.modelsManage)}
       value={strOrNull(value)}
       onChange={(id) => onChange(id ?? undefined)}
       disabled={disabled}
@@ -349,6 +375,7 @@ function MemberPin({
 /** A static config leaf whose value is a pinned resource, edited through a picker. */
 function ResourcePin({
   nodeId,
+  actionAlias,
   kind,
   schema,
   label,
@@ -359,6 +386,7 @@ function ResourcePin({
   onChange,
 }: {
   nodeId: Uuid;
+  actionAlias?: string;
   kind: ResourceKind;
   schema: Schema;
   /** The field's own title, for a picker that labels its control; its own label when none. */
@@ -372,7 +400,11 @@ function ResourcePin({
 }) {
   const requiresReview = useWorkflowEditorStore((state) =>
     state.tableDrift.some(
-      (entry) => entry.nodeId === nodeId && entry.site.binding === null && entry.requiresReview,
+      (entry) =>
+        entry.nodeId === nodeId &&
+        entry.site.binding === null &&
+        entry.site.action === actionAlias &&
+        entry.requiresReview,
     ),
   );
   if (kind === "group") {
@@ -383,6 +415,7 @@ function ResourcePin({
     const current: AgentVersionRef = {
       agent_id: strOrNull(ref["agent_id"]),
       version_id: strOrNull(ref["version_id"]),
+      ...(ref["follow_live"] === true ? { follow_live: true } : {}),
     };
     return (
       <AgentVersionPicker value={current} onChange={onChange} disabled={disabled} error={error} />
@@ -502,6 +535,10 @@ function ConfigLeaf({
   const label = labelOf(schema, name);
   const resource = resourceKind(schema);
 
+  if (name === "max_cost_usd" && path.length === 1) {
+    return <ConfigMoney schema={schema} ctx={ctx} value={value} error={error} />;
+  }
+
   if (ctx.node.definition_id === "notification.send" && name === "channels") {
     return <NotificationChannels value={value} disabled={ctx.disabled} onChange={onChange} />;
   }
@@ -517,6 +554,7 @@ function ConfigLeaf({
         {!labelled && <Label>{label}</Label>}
         <ResourcePin
           nodeId={ctx.node.id}
+          actionAlias={ctx.actionAlias}
           kind={resource}
           schema={schema}
           label={ownTitle(schema, name)}
@@ -530,6 +568,27 @@ function ConfigLeaf({
     );
   }
 
+  const root = schema["x-expression"];
+  if (root === "source" || root === "item") {
+    return (
+      <>
+        <ExpressionInput
+          root={root}
+          label={labelOf(schema, name)}
+          context={{
+            graph: ctx.graph,
+            catalog: ctx.catalog,
+            bindings: ctx.bindings,
+            nodeId: ctx.node.id,
+          }}
+          value={typeof value === "string" ? value : ""}
+          disabled={ctx.disabled}
+          onChange={(next) => onChange(next || undefined)}
+        />
+        {error && <p className="text-destructive text-xs">{error}</p>}
+      </>
+    );
+  }
   const condition = schema["x-condition"];
   if (condition === "item" || condition === "value") {
     return (
@@ -561,7 +620,7 @@ function ConfigLeaf({
     );
   }
 
-  if (isBindable(schema)) {
+  if (!ctx.actionAlias && isBindable(schema)) {
     return (
       <BindingField
         targetNodeId={ctx.node.id}
@@ -575,7 +634,13 @@ function ConfigLeaf({
         error={error}
         disabled={ctx.disabled}
         onUpsert={ctx.upsertBinding}
-        onRemove={ctx.removeBinding}
+        onRemove={(nodeId, target) => {
+          ctx.removeBinding(nodeId, target);
+          // The configured value is what the field showed: clearing the field
+          // has to clear it too, or a run still uses it.
+          if (value !== undefined) onChange(undefined);
+        }}
+        configValue={value}
       />
     );
   }
@@ -584,11 +649,59 @@ function ConfigLeaf({
     <SchemaForm
       schema={singleFieldSchema(name, schema, required)}
       value={value === undefined ? {} : { [name]: value }}
-      idPrefix={`cfg-${field.replace(/[^a-zA-Z0-9]+/g, "-")}`}
+      idPrefix={`cfg-${ctx.actionAlias ? ctx.actionAlias + "-" : ""}${field.replace(/[^a-zA-Z0-9]+/g, "-")}`}
       disabled={ctx.disabled}
       errors={error === undefined ? undefined : { [name]: error }}
       onChange={(next) => onChange(next[name])}
     />
+  );
+}
+
+function ConfigMoney({
+  schema,
+  ctx,
+  value,
+  error,
+}: {
+  schema: Schema;
+  ctx: FieldCtx;
+  value: unknown;
+  error?: string;
+}) {
+  const money = useMoney();
+  const monetary = useMonetaryInputs(`${ctx.node.id}|${ctx.actionAlias ?? ""}`);
+  const t = useTranslations("currencies");
+  const id = `cfg-${ctx.actionAlias ? ctx.actionAlias + "-" : ""}max-cost-usd`;
+  const effectiveSchema = unwrapOptional(schema);
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id}>{t("limitLabel", { currency: money.currency ?? "—" })}</Label>
+      <MonetaryInput
+        id={id}
+        field="max_cost_usd"
+        monetary={monetary}
+        positive
+        maxUsd={typeof effectiveSchema.maximum === "number" ? effectiveSchema.maximum : undefined}
+        value={typeof value === "string" || typeof value === "number" ? value : null}
+        disabled={ctx.disabled}
+        aria-invalid={Boolean(error)}
+        onInvalidValueChange={(value) =>
+          ctx.updateNodeConfig(ctx.node.id, {
+            ...ctx.node.config,
+            max_cost_usd: value,
+            monetary_inputs: { max_cost_usd: { amount: value, currency: money.currency } },
+          })
+        }
+        onValueChange={(usd, input) =>
+          ctx.updateNodeConfig(ctx.node.id, {
+            ...ctx.node.config,
+            max_cost_usd: usd === "" ? null : usd,
+            monetary_inputs: usd === "" ? {} : { max_cost_usd: input },
+          })
+        }
+      />
+      {error && <p className="text-destructive text-xs">{error}</p>}
+    </div>
   );
 }
 
@@ -615,6 +728,12 @@ function ConfigCondition({
   const fields = useConditionFields(root, ctx.node.id, ctx.graph, ctx.catalog, ctx.bindings);
   return (
     <ConditionField
+      context={{
+        graph: ctx.graph,
+        catalog: ctx.catalog,
+        bindings: ctx.bindings,
+        nodeId: ctx.node.id,
+      }}
       root={root}
       label={labelOf(schema, name)}
       required={required}
@@ -648,18 +767,27 @@ function ConfigCode({
 }) {
   const stepData = useWorkflowEditorStore((state) => state.stepData);
   const field = bindingFieldPath(path);
-  const id = `cfg-${field.replace(/[^a-zA-Z0-9]+/g, "-")}`;
+  const id = `cfg-${ctx.actionAlias ? ctx.actionAlias + "-" : ""}${field.replace(/[^a-zA-Z0-9]+/g, "-")}`;
   const error = ctx.errors.get(field);
   const label = labelOf(schema, name);
   const description = schema["description"];
   // A description that only says the label again is its hover hint instead.
   const hinted = typeof description === "string" && repeatsLabel(label, description);
   const placeholder = schema["x-placeholder"];
+  const pythonActions = ctx.node.definition_id === "code.python.actions";
+  const argKeys = ctx.actionAlias ? [] : argKeysOf(ctx.graph, ctx.catalog, stepData, ctx.node.id);
   return (
     <div className="space-y-1.5">
       <Label htmlFor={id} title={hinted ? description : undefined}>
         {label}
       </Label>
+      {pythonActions && (
+        <PythonActionsGuide
+          catalog={ctx.catalog}
+          value={record(ctx.node.config.actions)}
+          argKeys={argKeys}
+        />
+      )}
       <CodeEditor
         id={id}
         language={language}
@@ -668,7 +796,13 @@ function ConfigCode({
         onChange={(next) => onChange(next === "" ? undefined : next)}
         placeholder={typeof placeholder === "string" ? placeholder : undefined}
         disabled={ctx.disabled}
-        argKeys={argKeysOf(ctx.graph, ctx.catalog, stepData, ctx.node.id)}
+        compact={pythonActions}
+        actionCalls={
+          ctx.node.definition_id === "code.python.actions"
+            ? pythonCallOptions(ctx.catalog, record(ctx.node.config.actions))
+            : undefined
+        }
+        argKeys={argKeys}
       />
       {typeof description === "string" && !hinted && (
         <p className="text-muted-foreground text-xs">{description}</p>
@@ -748,6 +882,7 @@ function ConfigUnion({
 
 /** An array of objects: add / remove / reorder repeatable rows over the recursive renderer. */
 function ConfigArray({
+  bindFilterValues,
   shape,
   label,
   path,
@@ -756,6 +891,7 @@ function ConfigArray({
   value,
   onChange,
 }: {
+  bindFilterValues: boolean;
   shape: { items: Schema };
   label: string;
   path: (string | number)[];
@@ -837,13 +973,32 @@ function ConfigArray({
           </div>
           {fields.map((child) => {
             const childPath = [...path, index, child.name];
-            const childValue = record(row)[child.name];
-            const childChange = (next: unknown) =>
-              onChange(replaceAt(rows, index, setKey(record(row), child.name, next)));
-            const node = (
+            const field = bindingFieldPath(childPath);
+            const operandSource =
+              bindFilterValues && child.name === "value"
+                ? bindingFor(ctx.bindings, ctx.node.id, field)?.source
+                : undefined;
+            const childValue =
+              operandSource?.kind === "literal" ? operandSource.value : record(row)[child.name];
+            const childChange = (next: unknown) => {
+              if (operandSource?.kind === "literal") ctx.removeBinding(ctx.node.id, field);
+              let updated = setKey(record(row), child.name, next);
+              if (
+                prefix.join("/") === "filters" &&
+                child.name === "op" &&
+                operandShape(childValue) !== operandShape(next)
+              ) {
+                const target = bindingFieldPath([...path, index, "value"]);
+                if (bindFilterValues && bindingFor(ctx.bindings, ctx.node.id, target))
+                  ctx.removeBinding(ctx.node.id, target);
+                updated = setKey(updated, "value", undefined);
+              }
+              onChange(replaceAt(rows, index, updated));
+            };
+            const renderField = (schema = child.schema) => (
               <ConfigNode
                 key={child.name}
-                schema={child.schema}
+                schema={schema}
                 name={child.name}
                 required={child.required}
                 path={childPath}
@@ -853,8 +1008,7 @@ function ConfigArray({
                 onChange={childChange}
               />
             );
-            if (prefix.join("/") !== "filters") return node;
-            const field = bindingFieldPath(childPath);
+            if (prefix.join("/") !== "filters") return renderField();
             const fieldId = `cfg-${field.replace(/[^a-zA-Z0-9]+/g, "-")}`;
             const tableId = strOrNull(record(ctx.node.config["table"])["table_id"]);
             if (child.name === "column_id") {
@@ -869,6 +1023,10 @@ function ConfigArray({
                   // Another column starts the row afresh: the old operator or
                   // operand may not suit it, and would stay where nobody sees it.
                   onPick={(column) => {
+                    const target = bindingFieldPath([...path, index, "value"]);
+                    if (bindFilterValues && bindingFor(ctx.bindings, ctx.node.id, target)) {
+                      ctx.removeBinding(ctx.node.id, target);
+                    }
                     const { value: operand, ...fresh } = newFilter(column);
                     onChange(
                       replaceAt(
@@ -881,8 +1039,8 @@ function ConfigArray({
                 />
               );
             }
-            if (child.name !== "value") return node;
-            return (
+            if (child.name !== "value") return renderField();
+            const control = (
               <FilterValueField
                 key={child.name}
                 id={fieldId}
@@ -892,8 +1050,38 @@ function ConfigArray({
                 value={childValue}
                 error={ctx.errors.get(field)}
                 disabled={ctx.disabled}
-                fallback={node}
+                fallback={(type) =>
+                  renderField(
+                    type === undefined ? child.schema : { type, title: child.schema["title"] },
+                  )
+                }
                 onChange={childChange}
+              />
+            );
+            if (!bindFilterValues) return control;
+            return (
+              <BindingField
+                key={child.name}
+                targetNodeId={ctx.node.id}
+                targetField={field}
+                name={child.name}
+                schema={child.schema}
+                required={child.required}
+                bindings={ctx.bindings}
+                graph={ctx.graph}
+                catalog={ctx.catalog}
+                error={ctx.errors.get(field)}
+                disabled={ctx.disabled}
+                literalControl={control}
+                onUpsert={(binding) => {
+                  if (record(row)["value"] !== undefined)
+                    onChange(replaceAt(rows, index, setKey(record(row), "value", undefined)));
+                  ctx.upsertBinding(binding);
+                }}
+                onRemove={(id, target) => {
+                  ctx.removeBinding(id, target);
+                  if (childValue !== undefined) childChange(undefined);
+                }}
               />
             );
           })}
@@ -1037,12 +1225,25 @@ function ConfigNode({
   if (shape.kind === "array") {
     return (
       <ConfigArray
+        bindFilterValues={!ctx.actionAlias && schema["x-bindable-filter-values"] === true}
         shape={shape}
         label={label}
         path={path}
         defs={defs}
         ctx={ctx}
         value={value}
+        onChange={onChange}
+      />
+    );
+  }
+
+  if (ctx.node.definition_id === "table.record.query" && path.join("/") === "sort/by") {
+    return (
+      <SortColumnField
+        tableId={strOrNull(record(ctx.node.config["table"])["table_id"])}
+        value={value}
+        disabled={ctx.disabled}
+        error={ctx.errors.get(bindingFieldPath(path))}
         onChange={onChange}
       />
     );
@@ -1082,21 +1283,35 @@ function TableValues(props: FieldProps) {
     (binding) => binding.target_node_id === props.ctx.node.id && binding.target_field === "values",
   );
   if (table === null || whole) return <InputNode {...props} />;
+  // The server keys a value by column id or by label, so a template or an
+  // imported graph may bind `values/Title`. Each field takes the key its
+  // binding already uses; otherwise the id, which survives a rename.
+  const boundKeys = props.ctx.bindings.flatMap((binding) => {
+    if (binding.target_node_id !== props.ctx.node.id) return [];
+    const [head, key, ...rest] = parseBindingFieldPath(binding.target_field);
+    return head === "values" && key !== undefined && rest.length === 0 ? [key] : [];
+  });
+  const keyOf = (column: ColumnDef) =>
+    boundKeys.includes(column.id)
+      ? column.id
+      : (boundKeys.find((key) => columnLabelFold(key) === columnLabelFold(column.label)) ??
+        column.id);
   const properties: Record<string, Schema> = {};
   const required: string[] = [];
   for (const column of table.columns.filter(
     (column) =>
       !column.archived &&
-      !COMPUTED_TYPES.has(column.type) &&
+      !READ_ONLY_TYPES.has(column.type) &&
       (selected === null || selected.includes(column.id)),
   )) {
-    properties[column.id] = columnSchema(column);
+    const key = keyOf(column);
+    properties[key] = columnSchema(column);
     if (
       props.ctx.node.definition_id === "table.record.create" &&
       !column.nullable &&
       column.default === null
     )
-      required.push(column.id);
+      required.push(key);
   }
   return (
     <InputNode
@@ -1174,7 +1389,7 @@ function InputNode({ schema, name, required, path, defs, ctx }: FieldProps) {
           onRemove={ctx.removeBinding}
         />
         {legacy && (
-          <details>
+          <NativeDisclosure>
             <summary className="text-muted-foreground cursor-pointer text-xs">{label}</summary>
             <div className="space-y-3 pt-3">
               {shape.entries.map((child) => (
@@ -1187,7 +1402,7 @@ function InputNode({ schema, name, required, path, defs, ctx }: FieldProps) {
                 />
               ))}
             </div>
-          </details>
+          </NativeDisclosure>
         )}
       </div>
     );
@@ -1234,6 +1449,8 @@ function InputNode({ schema, name, required, path, defs, ctx }: FieldProps) {
 }
 
 export interface NodeFormProps {
+  /** Allows a problem link to open the named Python action. */
+  editingAction?: ActionEditorSelection;
   definition: NodeDefinition;
   node: NodeInstance;
   graph: WorkflowGraph;
@@ -1281,7 +1498,10 @@ function NodeFields({
   upsertBinding,
   removeBinding,
   toolSchema,
+  editingAction,
+  actionAlias,
 }: NodeFormProps & {
+  actionAlias?: string;
   /** An MCP tool's argument schema, drawn as one field per argument; null elsewhere. */
   toolSchema: Record<string, unknown> | null;
 }) {
@@ -1291,6 +1511,7 @@ function NodeFields({
   const [revealed, setRevealed] = useState<ReadonlySet<string> | null>(null);
   const allShown = revealed !== null;
   const ctx: FieldCtx = {
+    actionAlias,
     node,
     graph,
     catalog,
@@ -1302,6 +1523,20 @@ function NodeFields({
     removeBinding,
   };
 
+  if (definition.id === WEBHOOK_TRIGGER) {
+    return (
+      <div className="space-y-3">
+        <p className="text-muted-foreground text-sm">{t("webhookSourceAudience")}</p>
+        <SourceSelector
+          value={typeof node.config.source_id === "string" ? node.config.source_id : null}
+          allowDedicated
+          unconfigured={node.config.require_source === true}
+          disabled={disabled}
+          onChange={(source) => updateNodeConfig(node.id, { source_id: source?.id ?? null })}
+        />
+      </div>
+    );
+  }
   if (definition.id === SCHEDULE_TRIGGER) {
     return (
       <ScheduleTriggerForm node={node} disabled={disabled} updateNodeConfig={updateNodeConfig} />
@@ -1341,27 +1576,39 @@ function NodeFields({
   }
 
   const configSchema = definition.config_schema;
-  const inputSchema = definition.input_schema;
+  const inputSchema = actionAlias ? null : definition.input_schema;
   const configFields =
-    configSchema === null ? [] : objectFields(configSchema, defsOf(configSchema));
+    configSchema === null
+      ? []
+      : objectFields(configSchema, defsOf(configSchema)).filter(
+          (entry) =>
+            entry.schema["x-internal"] !== true &&
+            (definition.id !== "code.python.actions" || entry.name !== "use_workflow_tools"),
+        );
   // An MCP tool's arguments, once its schema is known, are one field per
   // argument - each bound on its own as `arguments/<name>` - not one object.
   const toolArguments =
     toolSchema !== null && isRecord(toolSchema["properties"]) ? (toolSchema as Schema) : null;
-  const inputFields = (
+  const allInputs = (
     inputSchema === null ? [] : objectFields(inputSchema, defsOf(inputSchema))
   ).map((entry) =>
     toolArguments !== null && entry.name === MCP_ARGUMENTS
       ? { ...entry, schema: { ...toolArguments, title: labelOf(entry.schema, entry.name) } }
       : entry,
   );
+  const teamsCard =
+    definition.id === "teams.message.send" || definition.id === "teams.message.update";
+  const cardFields = teamsCard ? allInputs.filter(({ name }) => name.startsWith("card_")) : [];
+  const inputFields = teamsCard
+    ? allInputs.filter(({ name }) => !name.startsWith("card_"))
+    : allInputs;
   const configDefs = configSchema === null ? {} : defsOf(configSchema);
   const inputDefs = {
     ...(inputSchema === null ? {} : defsOf(inputSchema)),
     ...(toolArguments === null ? {} : defsOf(toolArguments)),
   };
 
-  if (configFields.length === 0 && inputFields.length === 0) {
+  if (configFields.length === 0 && allInputs.length === 0) {
     const hint = TRIGGER_HINTS[definition.id];
     return (
       <p className="text-muted-foreground text-xs">
@@ -1392,7 +1639,7 @@ function NodeFields({
     (definition.id === "flow.await_reply" && ["provider", "connection_id"].includes(name)) ||
     (agentStep && name === AGENT_INLINE) ||
     (mcpStep && name === MCP_TOOL) ||
-    (definition.id === "email.send" && name === "smtp_secret_id") ||
+    (!actionAlias && definition.id === "email.send" && name === "smtp_secret_id") ||
     (profiledDecision &&
       ["secret_id", "model"].includes(name) &&
       node.config.secret_id === undefined);
@@ -1477,6 +1724,9 @@ function NodeFields({
   return (
     <div className="space-y-6">
       {account !== undefined && <PortalAccount account={account} />}
+      {!actionAlias && definition.id === "code.python.simple" && (
+        <p className="text-muted-foreground text-xs">{t("pythonActionsDiscover")}</p>
+      )}
       {definition.id === "flow.await_reply" && (
         <ReplyMailboxPicker
           value={node.config.connection_id}
@@ -1487,7 +1737,7 @@ function NodeFields({
       {definition.id === DATA_VALUE && (
         <p className="text-muted-foreground text-xs">{t("dataValueSetOnce")}</p>
       )}
-      {definition.id === HTTP_REQUEST && (
+      {!actionAlias && definition.id === HTTP_REQUEST && (
         <CurlImport
           node={node}
           disabled={disabled ?? false}
@@ -1508,8 +1758,55 @@ function NodeFields({
           />
         ) : (
           // Named for the dialog, which says a missing value once its field was left.
-          <div key={`config:${entry.name}`} data-field={entry.name}>
-            {agentStep && entry.name === AGENT_SOURCE ? (
+          <div
+            key={`config:${entry.name}`}
+            data-field={actionAlias ? `actions/${actionAlias}/config/${entry.name}` : entry.name}
+          >
+            {definition.id === "code.python.actions" && entry.name === "actions" ? (
+              <PythonActions
+                editingAction={editingAction}
+                catalog={catalog}
+                schema={entry.schema}
+                value={record(node.config.actions)}
+                disabled={disabled}
+                onChange={(actions) => updateNodeConfig(node.id, { ...node.config, actions })}
+                renderConfig={(alias, action, config, change) => (
+                  <NodeFields
+                    key={alias}
+                    definition={action}
+                    node={{
+                      ...node,
+                      definition_id: action.id,
+                      definition_version: action.version,
+                      config,
+                    }}
+                    graph={graph}
+                    catalog={catalog}
+                    bindings={[]}
+                    errors={
+                      new Map(
+                        [...errors]
+                          .map(
+                            ([key, error]) =>
+                              [key.replace(/^config[./]/, "").replaceAll(".", "/"), error] as const,
+                          )
+                          .filter(([key]) => key.startsWith(`actions/${alias}/config/`))
+                          .map(([key, error]) => [
+                            key.slice(`actions/${alias}/config/`.length),
+                            error,
+                          ]),
+                      )
+                    }
+                    disabled={disabled}
+                    updateNodeConfig={(_, next) => change(next)}
+                    upsertBinding={upsertBinding}
+                    removeBinding={removeBinding}
+                    toolSchema={null}
+                    actionAlias={alias}
+                  />
+                )}
+              />
+            ) : agentStep && entry.name === AGENT_SOURCE ? (
               <AgentSourceField
                 config={node.config}
                 error={ctx.errors.get(AGENT_SOURCE) ?? ctx.errors.get(AGENT_INLINE)}
@@ -1556,7 +1853,13 @@ function NodeFields({
               <ConfigNode
                 schema={entry.schema}
                 name={entry.name}
-                required={entry.required}
+                required={
+                  entry.required &&
+                  !(
+                    actionAlias &&
+                    isPythonConfigInput(entry.schema, entry.name, definition.input_schema)
+                  )
+                }
                 path={[entry.name]}
                 defs={configDefs}
                 ctx={ctx}
@@ -1579,6 +1882,15 @@ function NodeFields({
             )}
           </div>
         ),
+      )}
+      {cardFields.length > 0 && (
+        <TeamsCardFields
+          fields={cardFields}
+          configured={cardFields.some(({ name }) => bound(name) || errors.has(name))}
+          renderField={(entry) => (
+            <InputNode {...entry} path={[entry.name]} defs={inputDefs} ctx={ctx} />
+          )}
+        />
       )}
       {(folded > 0 || allShown) && (
         <button

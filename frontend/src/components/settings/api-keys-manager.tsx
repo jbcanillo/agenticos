@@ -1,10 +1,9 @@
 "use client";
 
-import { useWorkspaceFullscreen } from "@/hooks/use-workspace-fullscreen";
-import { WorkspaceFullscreenButton } from "@/components/ui/workspace-fullscreen-button";
 import { useMemo, useState } from "react";
 import { KeyRound, Plus, Search } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
+import { useAuthStore } from "@/stores";
 
 import { ApiKeyCard, STATUS_VARIANT } from "@/components/settings/api-key-card";
 import { CreateApiKeyDialog } from "@/components/settings/create-api-key-dialog";
@@ -25,25 +24,29 @@ import { useApiKeys, usePermissions } from "@/hooks";
 import { formatDate } from "@/lib/utils";
 import type { ApiKey } from "@/types/api-keys";
 import { Perm } from "@/types/permissions";
+import { SectionCard } from "@/components/settings/settings-section";
 
 const apiKeyRowId = (key: ApiKey): string => key.id;
 
 /**
  * The caller's organization API keys - every key in the organization for
- * somebody holding `api_keys:manage` - with the create and revoke controls.
+ * somebody holding `api_keys:view` - with the create and revoke controls. A key
+ * is revocable here when it is the caller's own, or with `api_keys:revoke`.
  *
  * Creating is gated on `api_keys:create` and not rendered without it. A key is
  * never shown here, only its prefix: the create dialog is the one place the key
  * itself appears.
  */
 export function ApiKeysManager() {
-  const { ref, expanded, toggle } = useWorkspaceFullscreen();
   const t = useTranslations("apiKeys");
   const tc = useTranslations("common");
   const locale = useLocale();
   const { can } = usePermissions();
   const canCreate = can(Perm.apiKeysCreate);
-  const manages = can(Perm.apiKeysManage);
+  const manages = can(Perm.apiKeysView);
+  const userId = useAuthStore((state) => state.user?.id);
+  const revokesAll = can(Perm.apiKeysRevoke);
+  const mayRevoke = (key: ApiKey) => revokesAll || key.user_id === userId;
   const { keys, isLoading, error, refetch, catalog, catalogError, retryCatalog, create, revoke } =
     useApiKeys({ canCreate });
   const [creating, setCreating] = useState(false);
@@ -123,7 +126,7 @@ export function ApiKeysManager() {
       header: "",
       align: "right",
       cell: (key) =>
-        key.status === "active" ? (
+        key.status === "active" && mayRevoke(key) ? (
           <Button size="sm" variant="outline" onClick={() => setRevoking(key)}>
             {t("revoke")}
           </Button>
@@ -132,42 +135,28 @@ export function ApiKeysManager() {
   ];
 
   return (
-    <div
-      ref={ref}
-      className={
-        expanded
-          ? "bg-background fixed inset-0 z-40 flex flex-col overflow-y-auto p-4 sm:p-6"
-          : "flex min-h-0 flex-1 flex-col"
-      }
-    >
-      <section
-        className="bg-card border-foreground/[0.07] shadow-card flex min-h-0 flex-1 flex-col rounded-2xl border"
-        data-tour="api-keys"
+    <div className="flex min-h-0 flex-1 flex-col" data-tour="api-keys">
+      <SectionCard
+        framed
+        className="flex min-h-0 flex-1 flex-col"
+        contentClassName="flex min-h-0 flex-1 flex-col gap-4"
+        title={t("title")}
+        description={t("why")}
+        action={
+          canCreate &&
+          catalog && (
+            <Button onClick={() => setCreating(true)}>
+              <Plus aria-hidden />
+              {t("createTitle")}
+            </Button>
+          )
+        }
       >
-        <header className="border-foreground/[0.06] flex flex-col items-start justify-between gap-3 border-b px-5 py-4 sm:flex-row sm:px-6">
-          <div className="min-w-0 flex-1">
-            <div className="space-y-1">
-              <h2 className="text-foreground text-sm font-semibold">{t("title")}</h2>
-              <p className="text-muted-foreground max-w-2xl text-xs leading-5">{t("why")}</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <WorkspaceFullscreenButton expanded={expanded} onToggle={toggle} />
-            {canCreate && catalog && (
-              <Button size="sm" className="w-full sm:w-auto" onClick={() => setCreating(true)}>
-                <Plus className="h-4 w-4" />
-                {t("createTitle")}
-              </Button>
-            )}
-          </div>
-        </header>
         {canCreate && catalogError && (
-          <div className="px-4 pt-4 sm:px-6">
-            <ErrorState
-              title={t("couldNotLoadScopes")}
-              cta={{ label: tc("retry"), onClick: () => void retryCatalog() }}
-            />
-          </div>
+          <ErrorState
+            title={t("couldNotLoadScopes")}
+            cta={{ label: tc("retry"), onClick: () => void retryCatalog() }}
+          />
         )}
         {!isLoading && !error && keys.length === 0 ? (
           <EmptyState
@@ -177,7 +166,7 @@ export function ApiKeysManager() {
             className="flex-1 border-0 bg-transparent"
           />
         ) : (
-          <div className="space-y-4 p-4 sm:p-6">
+          <div className="flex min-h-0 flex-1 flex-col gap-4">
             {(isLoading || keys.length > 0) && !error && (
               <SearchInput
                 value={list.query}
@@ -194,7 +183,8 @@ export function ApiKeysManager() {
             ) : isLoading ? (
               <>
                 <DataTable
-                  className="hidden rounded-none border-0 md:block"
+                  fillHeight
+                  className="hidden rounded-none border-0 md:flex"
                   columns={columns}
                   rows={[]}
                   getRowKey={apiKeyRowId}
@@ -228,18 +218,20 @@ export function ApiKeysManager() {
             ) : (
               <>
                 <DataTable
-                  className="hidden rounded-none border-0 md:block"
+                  fillHeight
+                  className="hidden rounded-none border-0 md:flex"
                   columns={columns}
                   rows={list.visible}
                   getRowKey={apiKeyRowId}
                 />
-                <div className="md:hidden">
+                <div className="min-h-0 flex-1 overflow-auto md:hidden">
                   <ul className="space-y-3">
                     {list.visible.map((key) => (
                       <ApiKeyCard
                         key={key.id}
                         apiKey={key}
                         manages={manages}
+                        canRevoke={mayRevoke(key)}
                         onRevoke={setRevoking}
                       />
                     ))}
@@ -281,7 +273,7 @@ export function ApiKeysManager() {
             onConfirm={() => revoke.mutate(revoking.id, { onSuccess: () => setRevoking(null) })}
           />
         )}
-      </section>
+      </SectionCard>
     </div>
   );
 }

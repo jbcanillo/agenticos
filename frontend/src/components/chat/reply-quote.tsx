@@ -1,8 +1,10 @@
 "use client";
 
+import { markdownAsText } from "@/lib/markdown-text";
 import { CornerUpLeft, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 
+import { jumpToMessage } from "@/lib/jump-to-message";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores";
 import type { MessageReply } from "@/types";
@@ -15,7 +17,7 @@ const EXCERPT_CHARS = 280;
 
 /** A message as one short line, the way the server quotes it. */
 export function replyExcerpt(text: string): string {
-  const flat = text.split(/\s+/).filter(Boolean).join(" ");
+  const flat = markdownAsText(text).split(/\s+/).filter(Boolean).join(" ");
   return flat.length <= EXCERPT_CHARS ? flat : `${flat.slice(0, EXCERPT_CHARS)}…`;
 }
 
@@ -30,24 +32,6 @@ function useQuotedAuthor(reply: MessageReply, agents: readonly NamedAgent[]) {
   const sender = reply.sender;
   if (sender === undefined || sender.user_id === me) return { mine: true, name: "" };
   return { mine: false, name: sender.name };
-}
-
-/** Scroll to the quoted message and light it for a moment, so the eye finds it. */
-function jumpTo(messageId: string): void {
-  const target = document.querySelector<HTMLElement>(
-    `[data-message-id="${CSS.escape(messageId)}"]`,
-  );
-  if (!target) return;
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  target.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
-  if (reducedMotion) return;
-  target.animate?.(
-    [
-      { backgroundColor: "var(--reply-flash, rgb(127 127 127 / 0.14))" },
-      { backgroundColor: "transparent" },
-    ],
-    { duration: 1400, easing: "ease-out" },
-  );
 }
 
 /**
@@ -80,7 +64,7 @@ export function ReplyQuote({
     >
       <button
         type="button"
-        onClick={() => jumpTo(reply.messageId)}
+        onClick={() => jumpToMessage(reply.messageId)}
         title={t("jump")}
         className={cn(
           "border-foreground/20 hover:border-foreground/40 focus-visible:ring-ring block w-full min-w-0 border-l-2 py-1 pl-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none motion-reduce:transition-none",
@@ -108,7 +92,10 @@ export function ReplyingTo({ reply, onCancel }: { reply: MessageReply; onCancel:
   const t = useTranslations("chat.reply");
   const author = useQuotedAuthor(reply, []);
   return (
-    <div className="border-foreground/20 bg-foreground/[0.025] mx-3 mt-3 mb-1 flex min-w-0 items-start gap-2.5 rounded-r-lg border-l-2 py-2 pr-1.5 pl-2.5">
+    <div
+      data-reply-preview
+      className="border-foreground/20 bg-foreground/[0.025] mx-3 mt-3 mb-1 flex min-w-0 items-start gap-2.5 rounded-r-lg border-l-2 py-2 pr-1.5 pl-2.5"
+    >
       <CornerUpLeft className="text-muted-foreground mt-0.5 size-3.5 shrink-0" aria-hidden />
       <div className="min-w-0 flex-1">
         <p className="text-foreground/85 text-xs leading-5">

@@ -1,6 +1,6 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 import {
   CheckCheck,
   CircleAlert,
@@ -17,6 +17,7 @@ import { YourSuggestions } from "@/components/assistant/your-suggestions";
 import { DIALOG_FORM } from "@/lib/dialog-sizes";
 import { ErrorState, LoadingState } from "@/components/states";
 import { useUrlState } from "@/hooks/use-url-state";
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
 import { SuggestionMark } from "@/components/chat/suggestion-actions";
 import { PageHeader } from "@/components/dashboard/page-header";
 import {
@@ -35,6 +36,10 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
 } from "@/components/ui";
 import { useSuggestionHistory, useSuggestions } from "@/hooks/use-suggestions";
 import { getErrorMessage } from "@/lib/api-error";
@@ -42,8 +47,13 @@ import { ROUTES } from "@/lib/constants";
 import type { Suggestion } from "@/lib/suggestions-api";
 import { timeAgo } from "@/lib/utils";
 import { usePendingApprovals } from "@/hooks/use-pending-approvals";
+import { useWaitingChatQuestions } from "@/hooks/use-waiting-chat-questions";
+import { useWaitingWorkflowQuestions } from "@/hooks/use-waiting-workflow-questions";
 import { ApprovalsWaiting } from "./approvals-waiting";
+import styles from "./inbox-row.module.css";
+import { QuestionsWaiting } from "./questions-waiting";
 import { SuggestionRows } from "./suggestion-rows";
+import { WorkflowQuestionsWaiting } from "./workflow-questions-waiting";
 
 type Filter = "all" | "urgent" | "watches" | "suggestions" | "done";
 
@@ -73,25 +83,82 @@ function initialFilter(param: string | null): Filter {
  * Everything the platform brought the person on its own (#2301): what their
  * watches found and what the nightly look proposed, open ones to act on and,
  * under Done, what they already took or declined - with the way back. One card,
- * read like a mailbox: the filters in its header, a row per item.
+ * read like a mailbox: the filters as tabs above it, a row per item.
  */
-export function InboxPage() {
+export function InboxPage({ preview = false }: { preview?: boolean }) {
+  const phone = usePhoneLayout();
   const t = useTranslations("inbox");
   const ts = useTranslations("common");
+  const tErrors = useTranslations("errors");
   const suggested = useSuggestions();
   const { suggestions } = suggested;
   const [asked, setFilter] = useUrlState("filter");
-  const filter = initialFilter(asked);
+  // The chat sheet shows all pending items. Its host owns the URL.
+  const filter = preview ? "all" : initialFilter(asked);
   const open = filter === "done" ? [] : suggestions.filter(KEEPS[filter]);
   // A step or a tool call standing still until somebody decides is as urgent as
   // anything here, so it leads the list wherever urgent things are shown.
   const pending = usePendingApprovals();
+  const questions = useWaitingChatQuestions();
+  const workflowQuestions = useWaitingWorkflowQuestions();
   const approvals = pending.count;
   const isLoading = suggested.isLoading || pending.isLoading;
   const error = suggested.error ?? pending.error;
   const refetch = () => Promise.all([suggested.refetch(), pending.refetch()]);
-  const showsApprovals =
-    (filter === "all" || filter === "urgent") && !isLoading && !error && approvals > 0;
+  const showsUrgent = filter === "all" || filter === "urgent";
+  const showsApprovals = showsUrgent && !isLoading && !error && approvals > 0;
+  const waiting = suggestions.length + approvals + questions.count + workflowQuestions.count;
+  const showsQuestions = showsUrgent && (questions.items.length > 0 || !!questions.error);
+  const showsWorkflowQuestions =
+    showsUrgent && (workflowQuestions.items.length > 0 || !!workflowQuestions.error);
+  const questionsLoading = questions.isLoading || workflowQuestions.isLoading;
+  const counted =
+    !isLoading &&
+    !questionsLoading &&
+    !error &&
+    !questions.error &&
+    !workflowQuestions.error &&
+    waiting > 0;
+  const changeFilter = (value: string) => {
+    const next = FILTERS.find((each) => each === value);
+    if (next) setFilter(next === "all" ? null : next);
+  };
+
+  const list = (
+    <ListCard
+      fill={!preview}
+      namedByPage
+      title={t("title")}
+      contentClassName="@container/inbox p-0"
+    >
+      {showsQuestions && <QuestionsWaiting questions={questions} />}
+      {showsWorkflowQuestions && <WorkflowQuestionsWaiting questions={workflowQuestions} />}
+      {showsApprovals && (
+        <ApprovalsWaiting
+          tools={pending.tools}
+          steps={pending.steps}
+          decidesAll={pending.decidesAll}
+        />
+      )}
+      {filter === "done" ? (
+        <Decided />
+      ) : isLoading || (showsUrgent && questionsLoading) ? (
+        <LoadingState variant="skeleton-list" rows={3} className="p-5" />
+      ) : error ? (
+        <ErrorState
+          className="m-5 flex-1"
+          description={getErrorMessage(error, tErrors)}
+          cta={{ label: ts("retry"), onClick: () => void refetch() }}
+        />
+      ) : open.length === 0 ? (
+        !showsApprovals && !showsQuestions && !showsWorkflowQuestions && <Nothing filter={filter} />
+      ) : (
+        <SuggestionRows items={open} />
+      )}
+    </ListCard>
+  );
+
+  if (preview) return list;
 
   return (
     <div className="flex flex-1 flex-col space-y-4">
@@ -101,9 +168,15 @@ export function InboxPage() {
         actions={
           <Dialog>
             <DialogTrigger asChild>
-              <Button variant="outline">
+              {/* The icon alone on a phone, where the label made a settings
+                  link the widest thing on the screen. */}
+              <Button
+                variant="outline"
+                className="max-sm:size-11 max-sm:px-0"
+                title={t("preferences")}
+              >
                 <SlidersHorizontal className="size-4" aria-hidden />
-                {t("preferences")}
+                <span className="max-sm:sr-only">{t("preferences")}</span>
               </Button>
             </DialogTrigger>
             <DialogContent className={DIALOG_FORM}>
@@ -116,90 +189,70 @@ export function InboxPage() {
           </Dialog>
         }
       />
-      <ListCard
-        fill={!showsApprovals && open.length === 0}
-        namedByPage
-        title={t("title")}
-        counted={
-          isLoading ? null : error ? "—" : t("waiting", { count: suggestions.length + approvals })
-        }
-        contentClassName="p-0"
-        headerTour="inbox-filters"
-        controls={
-          <>
-            <span id="inbox-filter-label" className="sr-only">
-              {t("filterLabel")}
-            </span>
-            <div
-              className="hidden flex-wrap items-center gap-1 sm:flex"
-              role="group"
-              aria-label={t("filterLabel")}
-            >
-              {FILTERS.map((value) => {
-                const Icon = FILTER_ICONS[value];
-                return (
-                  <button
-                    key={value}
-                    type="button"
-                    aria-pressed={filter === value}
-                    onClick={() => setFilter(value === "all" ? null : value)}
-                    className={
-                      filter === value
-                        ? "bg-accent text-foreground inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-sm font-medium"
-                        : "text-muted-foreground hover:text-foreground inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-sm"
-                    }
+      {/* The filters are views of the page, so they are the page's tabs above
+          the card - the strip Runs and a project use - not pills inside it. */}
+      {phone ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-2">
+          <div className="shrink-0" data-tour="inbox-filters">
+            <Select value={filter} onValueChange={changeFilter}>
+              <SelectTrigger aria-label={t("filterLabel")} className="h-11 w-full min-w-0">
+                <SelectValue />
+                {filter === "all" && counted && (
+                  <span
+                    aria-label={t("waiting", { count: waiting })}
+                    className="bg-foreground/10 ms-auto rounded-full px-2 py-0.5 text-xs tabular-nums"
                   >
-                    <Icon className="size-4 shrink-0" strokeWidth={1.75} aria-hidden />
-                    {t(`filter.${value}`)}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="sm:hidden">
-              <Select
-                value={filter}
-                onValueChange={(value) => {
-                  const next = FILTERS.find((each) => each === value);
-                  if (next) setFilter(next === "all" ? null : next);
-                }}
-              >
-                <SelectTrigger aria-labelledby="inbox-filter-label" className="w-full sm:w-52">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {FILTERS.map((value) => {
-                    const Icon = FILTER_ICONS[value];
-                    return (
-                      <SelectItem key={value} value={value}>
-                        <span className="flex items-center gap-2">
-                          <Icon className="size-4" aria-hidden />
-                          {t(`filter.${value}`)}
-                        </span>
-                      </SelectItem>
-                    );
-                  })}
-                </SelectContent>
-              </Select>
-            </div>
-          </>
-        }
-      >
-        {showsApprovals && <ApprovalsWaiting />}
-        {filter === "done" ? (
-          <Decided />
-        ) : isLoading ? (
-          <LoadingState variant="skeleton-list" rows={3} className="p-5" />
-        ) : error ? (
-          <ErrorState
-            className="m-5 flex-1"
-            cta={{ label: ts("retry"), onClick: () => void refetch() }}
-          />
-        ) : open.length === 0 ? (
-          !showsApprovals && <Nothing filter={filter} />
-        ) : (
-          <SuggestionRows items={open} expandedDetails />
-        )}
-      </ListCard>
+                    {waiting}
+                  </span>
+                )}
+              </SelectTrigger>
+              <SelectContent>
+                {FILTERS.map((value) => {
+                  const Icon = FILTER_ICONS[value];
+                  return (
+                    <SelectItem key={value} value={value}>
+                      <span className="flex items-center gap-2">
+                        <Icon className="text-muted-foreground size-4" aria-hidden />
+                        {t(`filter.${value}`)}
+                      </span>
+                    </SelectItem>
+                  );
+                })}
+              </SelectContent>
+            </Select>
+          </div>
+          {list}
+        </div>
+      ) : (
+        <Tabs value={filter} className="flex min-h-0 flex-1 flex-col" onValueChange={changeFilter}>
+          <TabsList aria-label={t("filterLabel")} className="shrink-0" data-tour="inbox-filters">
+            {FILTERS.map((value) => {
+              const Icon = FILTER_ICONS[value];
+              return (
+                <TabsTrigger key={value} value={value} className="gap-1 px-2.5 sm:gap-2 sm:px-3">
+                  <Icon className="size-4 shrink-0 max-sm:hidden" aria-hidden />
+                  {t(`filter.${value}`)}
+                  {/* What waits, on the tab that shows all of it - the card
+                    below keeps no header row just to say so. */}
+                  {value === "all" && counted ? (
+                    <span
+                      aria-label={t("waiting", { count: waiting })}
+                      className="bg-foreground/10 text-foreground/80 rounded-full px-1.5 py-0.5 text-xs font-medium tabular-nums sm:ms-1 sm:px-2"
+                    >
+                      {waiting}
+                    </span>
+                  ) : null}
+                </TabsTrigger>
+              );
+            })}
+          </TabsList>
+          {/* One panel whose value is always the active one, so every tab's
+            `aria-controls` names the list it narrows. */}
+          <TabsContent value={filter} className="mt-2 flex min-h-0 flex-1 flex-col">
+            {list}
+          </TabsContent>
+        </Tabs>
+      )}
     </div>
   );
 }
@@ -239,6 +292,7 @@ function Decided() {
     return (
       <ErrorState
         className="m-5 flex-1"
+        description={getErrorMessage(error, tErrors)}
         cta={{ label: ts("retry"), onClick: () => void refetch() }}
       />
     );
@@ -257,21 +311,31 @@ function Decided() {
   return (
     <ul className="divide-border divide-y">
       {decided.map((item) => (
-        <li key={item.id} className="flex items-center gap-3 px-4 py-3 sm:px-5">
-          <SuggestionMark suggestion={item} className="bg-muted opacity-60 shadow-none" />
-          <div className="min-w-0 flex-1">
-            <p className="text-muted-foreground truncate text-sm">{item.title}</p>
-            {item.detail && <p className="text-muted-foreground truncate text-xs">{item.detail}</p>}
+        <li key={item.id} aria-label={item.title} className={styles.row}>
+          <SuggestionMark suggestion={item} className={`bg-muted shadow-none ${styles.mark}`} />
+          <div className="min-w-0">
+            <p className={styles.title}>{item.title}</p>
+            <span className={styles.metadata}>
+              {t("sourceAt", {
+                source: t(`source.${item.kind}`),
+                when: timeAgo(item.created_at, tTime, locale),
+              })}
+            </span>
+            {item.detail && <p className={`${styles.detail} line-clamp-2`}>{item.detail}</p>}
           </div>
-          <span className="text-muted-foreground hidden shrink-0 text-xs sm:inline">
-            {timeAgo(item.created_at, tTime, locale)}
-          </span>
-          <Badge variant="secondary">{tStatus(`status.${item.status}`)}</Badge>
-          {item.status === "dismissed" && (
-            <Button size="sm" variant="outline" onClick={() => bringBack(item.id)}>
-              {tStatus("restore")}
-            </Button>
-          )}
+          <div className={styles.actions}>
+            <Badge variant="secondary">{tStatus(`status.${item.status}`)}</Badge>
+            {item.status === "dismissed" && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="touch:min-h-11 h-8"
+                onClick={() => bringBack(item.id)}
+              >
+                {tStatus("restore")}
+              </Button>
+            )}
+          </div>
         </li>
       ))}
     </ul>

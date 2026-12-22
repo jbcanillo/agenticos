@@ -11,6 +11,7 @@ from pydantic import JsonValue
 from sqlalchemy import (
     BigInteger,
     ColumnElement,
+    DateTime,
     Integer,
     Numeric,
     Select,
@@ -35,19 +36,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer, load_only, raiseload, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
 
+from app.core.permissions import Scope
 from app.db.locks import LockScope, hold_subject
 from app.db.models.agent import Agent
-from app.db.models.agent_run import AgentRun, RunStatus, RunSurface
+from app.db.models.agent_run import (
+    AgentRun,
+    ApprovalStatus,
+    PartialReason,
+    RunStatus,
+    RunSurface,
+    ToolApproval,
+)
 from app.db.models.agent_trigger import AgentTrigger
 from app.db.models.channel_identity import ChannelIdentity
 from app.db.models.channel_session import ChannelMessageSource, ChannelSession
 from app.db.models.chat_file import ChatFile
-from app.db.models.conversation import Conversation, Message, ToolCall
+from app.db.models.conversation import Conversation, Message, ScriptCalls, ToolCall
 from app.db.models.conversation_favourite import ConversationFavourite
 from app.db.models.conversation_last_read import ConversationLastRead
+from app.db.models.conversation_share import ConversationShare
+from app.db.models.resource_grant import Visibility
 from app.db.models.user import User
 from app.repositories._search import contains_ci
-from app.schemas.conversation import HistoryCheckpointFrontier
+from app.schemas.conversation import HistoryCheckpointFrontier, WorkStatusFilter
 
 # What `MessageFileRead` serializes, plus the key selectin groups rows by. A
 # transcript never needs `parsed_content`, the upload's whole extracted text. It is
@@ -237,6 +248,43 @@ async def count_by_agent(
     return {agent_id: count for agent_id, count in result.all() if agent_id is not None}
 
 
+async def lock_for_agent_admission(
+    db: AsyncSession, *, conversation_id: UUID, organization_id: UUID
+) -> Conversation | None:
+    """Serialize reservations against other prompts and assistant message writes."""
+    return await db.scalar(
+        select(Conversation)
+        .where(
+            Conversation.id == conversation_id,
+            Conversation.organization_id == organization_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+async def answering_agents(db: AsyncSession, conversation_id: UUID) -> list[UUID]:
+    """The agents that have answered in a conversation, in the order each first did.
+
+    A conversation is not had with one agent: a person may bring another in with
+    `@`, and one agent may pass the turn to another, so this is who takes part.
+    Unscoped by organization for the reason `get_recent_messages` is: callers pass
+    a conversation they have already resolved inside one.
+    """
+    first = func.min(Message.ordinal).label("first")
+    result = await db.execute(
+        select(Message.agent_id, first)
+        .where(
+            Message.conversation_id == conversation_id,
+            Message.role == "assistant",
+            Message.agent_id.is_not(None),
+        )
+        .group_by(Message.agent_id)
+        .order_by(first)
+    )
+    return [agent_id for agent_id, _ in result.all() if agent_id is not None]
+
+
 async def get_conversation_by_id(
     db: AsyncSession,
     conversation_id: UUID,
@@ -302,6 +350,15 @@ async def get_guardrail_revision(db: AsyncSession, conversation_id: UUID) -> int
     )
 
 
+def with_work_status(work_status: WorkStatusFilter | None) -> tuple[ColumnElement[bool], ...]:
+    """What narrows a listing to one work status; `none` is the chats without one."""
+    if work_status is None:
+        return ()
+    if work_status == "none":
+        return (Conversation.work_status.is_(None),)
+    return (Conversation.work_status == work_status,)
+
+
 def _list_filters(
     *,
     search: str | None = None,
@@ -312,6 +369,8 @@ def _list_filters(
     hide_channels: bool = False,
     project_id: UUID | None = None,
     for_model: bool = False,
+    project_scope: Literal["include", "only", "exclude"] = "include",
+    work_status: WorkStatusFilter | None = None,
 ) -> list[ColumnElement[bool]]:
     """The predicates both conversation listings narrow by.
 
@@ -344,6 +403,11 @@ def _list_filters(
         )
     if project_id is not None:
         filters.append(Conversation.project_id == project_id)
+    if project_scope == "only":
+        filters.append(Conversation.project_id.is_not(None))
+    elif project_scope == "exclude":
+        filters.append(Conversation.project_id.is_(None))
+    filters.extend(with_work_status(work_status))
     if hide_api:
         # Null for every conversation opened in the console or a channel.
         filters.append(or_(Conversation.origin.is_(None), Conversation.origin != "api"))
@@ -397,8 +461,44 @@ async def authors_of(db: AsyncSession, identity_ids: list[UUID]) -> dict[UUID, C
     return {identity.id: identity for identity in result.scalars().all()}
 
 
+class RoutineLogAccess(NamedTuple):
+    scope: Scope
+    shared_agent_ids: frozenset[UUID]
+
+
+def _own_routine_log(user_id: UUID, access: RoutineLogAccess) -> ColumnElement[bool]:
+    allowed: ColumnElement[bool] = Agent.id.in_(access.shared_agent_ids)
+    if access.scope is Scope.ALL:
+        allowed = literal(True)
+    elif access.scope is Scope.OWN:
+        allowed = or_(allowed, Agent.owner_user_id == user_id)
+    elif access.scope in (Scope.SHARED, Scope.TEAM):
+        visibility = [Visibility.ORG.value]
+        if access.scope is Scope.TEAM:
+            visibility.append(Visibility.TEAM.value)
+        allowed = or_(allowed, Agent.owner_user_id == user_id, Agent.visibility.in_(visibility))
+    return and_(
+        Conversation.user_id.is_(None),
+        Conversation.project_id.is_(None),
+        select(AgentTrigger.id)
+        .join(Agent, Agent.id == AgentTrigger.agent_id)
+        .where(
+            AgentTrigger.conversation_id == Conversation.id,
+            AgentTrigger.organization_id == Conversation.organization_id,
+            Agent.organization_id == Conversation.organization_id,
+            AgentTrigger.created_by_user_id == user_id,
+            allowed,
+        )
+        .correlate(Conversation)
+        .exists(),
+    )
+
+
 def _reachable_by(
-    user_id: UUID, participant_ids: Collection[UUID], project_ids: Collection[UUID]
+    user_id: UUID,
+    participant_ids: Collection[UUID],
+    project_ids: Collection[UUID],
+    routine_access: RoutineLogAccess | None = None,
 ) -> ColumnElement[bool]:
     """Whose conversation list a thread appears in.
 
@@ -426,7 +526,78 @@ def _reachable_by(
         ways_in.append(Conversation.id.in_(participant_ids))
     if project_ids:
         ways_in.append(Conversation.project_id.in_(project_ids))
+    if routine_access is not None:
+        ways_in.append(_own_routine_log(user_id, routine_access))
     return or_(*ways_in)
+
+
+async def waiting_chat_questions(
+    db: AsyncSession,
+    *,
+    organization_id: UUID,
+    user_id: UUID,
+    usable_project_ids: Collection[UUID],
+    participant_ids: Collection[UUID],
+    asked_since: datetime,
+    skip: int,
+    limit: int,
+) -> tuple[Sequence[tuple[UUID, UUID, str | None, str, datetime]], int]:
+    """Page this person's unexpired web questions in chats they can continue."""
+    edit_share = select(ConversationShare.id).where(
+        ConversationShare.conversation_id == Conversation.id,
+        ConversationShare.shared_with == user_id,
+        ConversationShare.permission == "edit",
+    )
+    waiting = (
+        select(
+            AgentRun.id.label("run_id"),
+            Conversation.id.label("conversation_id"),
+            Conversation.title,
+            Agent.name,
+            type_coerce(AgentRun.ended_at, DateTime(timezone=True)).label("asked_at"),
+        )
+        .join(Conversation, Conversation.id == AgentRun.conversation_id)
+        .join(Agent, Agent.id == AgentRun.agent_id)
+        .where(
+            AgentRun.organization_id == organization_id,
+            Conversation.organization_id == organization_id,
+            Agent.organization_id == organization_id,
+            AgentRun.user_id == user_id,
+            AgentRun.surface == RunSurface.WEB.value,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.is_test.is_(False),
+            or_(AgentRun.key_scopes.is_(None), AgentRun.key_scopes == JSONB.NULL),
+            AgentRun.status == RunStatus.AWAITING_ANSWER.value,
+            AgentRun.ended_at > asked_since,
+            AgentRun.paused_state["questions"] != [],
+            # Resume refuses nonempty private history without destination proof.
+            # Do not turn the navigation read into a broader stored-state validator.
+            or_(
+                AgentRun.paused_state["messages"].astext.is_(None),
+                AgentRun.paused_state["messages"] == [],
+                func.jsonb_typeof(AgentRun.paused_state["history_provenance"]) == "object",
+            ),
+            or_(
+                AgentRun.paused_state["question_results"].astext.is_(None),
+                AgentRun.paused_state["question_results"] == {},
+            ),
+            Conversation.origin.is_distinct_from("workflow"),
+            Conversation.is_archived.is_(False),
+            or_(Conversation.project_id.is_(None), Conversation.project_id.in_(usable_project_ids)),
+            or_(
+                _reachable_by(user_id, participant_ids, usable_project_ids),
+                and_(Conversation.project_id.is_(None), edit_share.exists()),
+            ),
+        )
+    )
+    rows = await db.execute(
+        waiting.order_by(AgentRun.ended_at, AgentRun.id).offset(skip).limit(limit)
+    )
+    total = await db.scalar(select(func.count()).select_from(waiting.subquery()))
+    return [
+        (run_id, conversation_id, title, agent, asked_at)
+        for run_id, conversation_id, title, agent, asked_at in rows
+    ], total or 0
 
 
 class ParticipationClaim(NamedTuple):
@@ -500,6 +671,7 @@ LISTED_COLUMNS = (
     Conversation.organization_id,
     Conversation.title,
     Conversation.is_archived,
+    Conversation.work_status,
     Conversation.project_id,
     Conversation.origin,
     Conversation.created_at,
@@ -749,6 +921,21 @@ async def unread_ids(
     return set(result.scalars().all())
 
 
+async def read_times(
+    db: AsyncSession, *, user_id: UUID, conversation_ids: Collection[UUID]
+) -> dict[UUID, datetime]:
+    """When this reader last opened each of these conversations; unopened ones are absent."""
+    if not conversation_ids:
+        return {}
+    result = await db.execute(
+        select(ConversationLastRead.conversation_id, ConversationLastRead.read_at).where(
+            ConversationLastRead.user_id == user_id,
+            ConversationLastRead.conversation_id.in_(list(conversation_ids)),
+        )
+    )
+    return dict(result.tuples().all())
+
+
 async def set_favourite(
     db: AsyncSession, *, user_id: UUID, conversation_id: UUID, favourite: bool
 ) -> None:
@@ -804,10 +991,13 @@ async def get_conversations_by_user(
     favourites_first_for: UUID | None = None,
     participant_conversation_ids: Collection[UUID] = frozenset(),
     visible_project_ids: Collection[UUID] = frozenset(),
+    routine_access: RoutineLogAccess | None = None,
     hide_api: bool = False,
     hide_channels: bool = False,
     project_id: UUID | None = None,
     for_model: bool = False,
+    project_scope: Literal["include", "only", "exclude"] = "include",
+    work_status: WorkStatusFilter | None = None,
 ) -> list[Conversation]:
     """Get one organization's conversations, optionally narrowed to one user.
 
@@ -836,7 +1026,9 @@ async def get_conversations_by_user(
     )
     if user_id:
         query = query.where(
-            _reachable_by(user_id, participant_conversation_ids, visible_project_ids)
+            _reachable_by(
+                user_id, participant_conversation_ids, visible_project_ids, routine_access
+            )
         )
     for condition in _list_filters(
         search=search,
@@ -847,11 +1039,13 @@ async def get_conversations_by_user(
         hide_channels=hide_channels,
         project_id=project_id,
         for_model=for_model,
+        project_scope=project_scope,
+        work_status=work_status,
     ):
         query = query.where(condition)
     orders = [] if favourites_first_for is None else [favourited_by(favourites_first_for).desc()]
     orders.append(_ordering(_sort_columns(), sort_by, sort_dir))
-    query = query.order_by(*orders).offset(skip).limit(limit)
+    query = query.order_by(*orders, Conversation.id.asc()).offset(skip).limit(limit)
     result = await db.execute(query)
     return list(result.scalars().all())
 
@@ -923,10 +1117,13 @@ async def count_conversations(
     archived_only: bool = False,
     participant_conversation_ids: Collection[UUID] = frozenset(),
     visible_project_ids: Collection[UUID] = frozenset(),
+    routine_access: RoutineLogAccess | None = None,
     hide_api: bool = False,
     hide_channels: bool = False,
     project_id: UUID | None = None,
     for_model: bool = False,
+    project_scope: Literal["include", "only", "exclude"] = "include",
+    work_status: WorkStatusFilter | None = None,
 ) -> int:
     """Count one organization's conversations, optionally narrowed to one user.
 
@@ -940,7 +1137,9 @@ async def count_conversations(
     )
     if user_id:
         query = query.where(
-            _reachable_by(user_id, participant_conversation_ids, visible_project_ids)
+            _reachable_by(
+                user_id, participant_conversation_ids, visible_project_ids, routine_access
+            )
         )
     for condition in _list_filters(
         search=search,
@@ -951,6 +1150,8 @@ async def count_conversations(
         hide_channels=hide_channels,
         project_id=project_id,
         for_model=for_model,
+        project_scope=project_scope,
+        work_status=work_status,
     ):
         query = query.where(condition)
     result = await db.execute(query)
@@ -1398,20 +1599,23 @@ async def fork_conversation(
     source: Conversation,
     through: Message,
     copy_bytes: int,
+    owner_user_id: UUID | None = None,
     restored_summary: dict[str, JsonValue] | None = None,
     copy_summary: bool = True,
 ) -> Conversation:
     """A new conversation holding `source`'s messages up to and including `through`.
 
-    Owned by the source's owner, in its organization and project, with the same
-    title. Each message is copied with its tool calls, in the order it was
+    Owned by the source's owner unless the service supplies the authorized
+    routine creator, in the source organization and project, with the same title. Each message is copied with its tool calls, in the order it was
     written, and flushed one at a time: the ordinal comes from an identity, and
     one multi-row insert does not promise to hand it out in the order of the
     rows.
 
     What a copy leaves behind is what belongs to the source's runs, readers or
     storage rather than to its history: the run and its cost, attachments, the
-    server a tool call reached, and a part's pointer at the source's workspace -
+    server a tool call reached and the MCP Apps page it was shown with (whose
+    record carries that run's connection and allowances), and a part's pointer
+    at the source's workspace -
     which would name the source to anybody the fork is shared with, and lead
     them to files they cannot open. A reply to a message that was not copied
     loses its target.
@@ -1427,7 +1631,7 @@ async def fork_conversation(
     reaches past the fork point covers turns the fork does not have, and is left behind.
     """
     fork = Conversation(
-        user_id=source.user_id,
+        user_id=owner_user_id if owner_user_id is not None else source.user_id,
         organization_id=source.organization_id,
         title=source.title,
         project_id=source.project_id,
@@ -1485,12 +1689,16 @@ async def fork_conversation(
                     tool_name=call.tool_name,
                     tool_id=call.tool_id,
                     presentation_kind=call.presentation_kind,
+                    ui_visibility=call.ui_visibility,
                     args=call.args,
                     result=call.result,
                     status=call.status,
                     started_at=call.started_at,
                     completed_at=call.completed_at,
                     duration_ms=call.duration_ms,
+                    # Not the MCP Apps page: its record carries the original run's
+                    # connection and allowances, and the fork's owner may hold
+                    # neither. The fork shows the call's text result.
                 )
                 for call in original.tool_calls
             ],
@@ -1615,10 +1823,20 @@ async def update_conversation(
     *,
     db_conversation: Conversation,
     update_data: dict[str, Any],
+    keep_activity: bool = False,
 ) -> Conversation:
-    """Update a conversation."""
+    """Update a conversation.
+
+    `keep_activity` leaves `updated_at` - the chat's last activity, which the list
+    sorts and dates by - where it was. Without it the column's `onupdate` stamps
+    the write as activity; an explicit value in the same UPDATE wins over it.
+    """
     for field, value in update_data.items():
         setattr(db_conversation, field, value)
+    if keep_activity:
+        # The column itself, so the UPDATE writes back the stored value whether or
+        # not this instance has it loaded.
+        db_conversation.updated_at = Conversation.updated_at
 
     db.add(db_conversation)
     await db.flush()
@@ -1699,13 +1917,14 @@ async def recent_tool_calls(
 
 
 class ToolCallArgs(NamedTuple):
-    """A recorded call's name and arguments, and the agent and run whose turn made it."""
+    """A recorded call's name, arguments and visibility, and the agent and run that made it."""
 
     tool_call_id: str
     tool_name: str
     args: dict[str, Any]
     agent_id: UUID | None = None
     run_id: UUID | None = None
+    ui_visibility: str | None = None
 
 
 def _tool_named(names: Collection[str]) -> ColumnElement[bool]:
@@ -1728,25 +1947,41 @@ def _succeeded(result_prefixes: Collection[str]) -> ColumnElement[bool]:
     return or_(*(ToolCall.result.startswith(prefix, autoescape=True) for prefix in result_prefixes))
 
 
-async def tool_calls_named(
+class VisualCallSummary(NamedTuple):
+    tool_call_id: str
+    tool_name: str
+    title: str
+    kind: str
+    visual_id: str
+    characters: int
+
+
+def _text_tool_arg(name: str) -> ColumnElement[str]:
+    value = ToolCall.args[name]
+    return case((func.jsonb_typeof(value) == "string", value.astext), else_="")
+
+
+async def visual_call_summaries(
     db: AsyncSession,
     *,
     conversation_id: UUID,
     names: Collection[str],
     result_prefixes: Collection[str],
-    limit: int,
-) -> list[ToolCallArgs]:
-    """The conversation's latest calls of these tools that succeeded, oldest first.
+    limit: int | None,
+) -> list[VisualCallSummary]:
+    """Summaries of succeeded visual calls in one conversation, oldest first.
 
     A call succeeded when it completed with a result opening on one of
     `result_prefixes` - see `_succeeded`.
     """
-    newest = (
+    result = await db.execute(
         select(
             ToolCall.tool_call_id,
-            func.coalesce(ToolCall.tool_id, ToolCall.tool_name).label("tool_name"),
-            ToolCall.args,
-            ToolCall.started_at,
+            func.coalesce(ToolCall.tool_id, ToolCall.tool_name),
+            _text_tool_arg("title"),
+            _text_tool_arg("kind"),
+            _text_tool_arg("visual_id"),
+            func.char_length(_text_tool_arg("content")),
         )
         .join(Message, Message.id == ToolCall.message_id)
         .where(
@@ -1755,16 +1990,10 @@ async def tool_calls_named(
             ToolCall.status == "completed",
             _succeeded(result_prefixes),
         )
-        .order_by(ToolCall.started_at.desc())
+        .order_by(ToolCall.started_at.desc(), ToolCall.id.desc())
         .limit(limit)
-        .subquery()
     )
-    result = await db.execute(
-        select(newest.c.tool_call_id, newest.c.tool_name, newest.c.args).order_by(
-            newest.c.started_at.asc()
-        )
-    )
-    return [ToolCallArgs(*row) for row in result.all()]
+    return [VisualCallSummary(*row) for row in reversed(result.all())]
 
 
 async def tool_call_in_conversation(
@@ -1777,7 +2006,7 @@ async def tool_call_in_conversation(
 ) -> ToolCallArgs | None:
     """One succeeded call of these tools, by the provider's id, within one conversation.
 
-    Succeeded as `tool_calls_named` means it.
+    A call must have completed with one of the given result prefixes.
 
     The conversation is the boundary: the id is the model's to name, and a call in
     any other conversation is not one it may reach.
@@ -1789,6 +2018,7 @@ async def tool_call_in_conversation(
             ToolCall.args,
             Message.agent_id,
             Message.run_id,
+            ToolCall.ui_visibility,
         )
         .join(Message, Message.id == ToolCall.message_id)
         .where(
@@ -1810,6 +2040,42 @@ class PersonRequest(NamedTuple):
 
     message: Message
     run: AgentRun | None
+
+
+def retained_prompt_admitted() -> ColumnElement[bool]:
+    following = aliased(Message)
+    preceding = aliased(Message)
+    answered_by_a_lost_run = (
+        select(
+            and_(
+                following.role == "assistant",
+                following.model_name.is_not(None),
+                following.run_id.is_(None),
+            )
+        )
+        .where(
+            following.conversation_id == Message.conversation_id,
+            following.ordinal > Message.ordinal,
+        )
+        .order_by(following.ordinal)
+        .limit(1)
+        .scalar_subquery()
+    )
+    under_a_prompt = (
+        select(preceding.role == "user")
+        .where(
+            preceding.conversation_id == Message.conversation_id,
+            preceding.ordinal < Message.ordinal,
+        )
+        .order_by(preceding.ordinal.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    return and_(
+        Message.run_id.is_(None),
+        answered_by_a_lost_run,
+        func.coalesce(under_a_prompt, False).is_(False),
+    )
 
 
 async def person_requests_since(
@@ -1844,34 +2110,6 @@ async def person_requests_since(
     never reached the edge either, and only the run's spec can say what it would
     have done.
     """
-    following = aliased(Message)
-    preceding = aliased(Message)
-    answered_by_a_lost_run = (
-        select(
-            and_(
-                following.role == "assistant",
-                following.model_name.is_not(None),
-                following.run_id.is_(None),
-            )
-        )
-        .where(
-            following.conversation_id == Message.conversation_id,
-            following.ordinal > Message.ordinal,
-        )
-        .order_by(following.ordinal)
-        .limit(1)
-        .scalar_subquery()
-    )
-    under_a_prompt = (
-        select(preceding.role == "user")
-        .where(
-            preceding.conversation_id == Message.conversation_id,
-            preceding.ordinal < Message.ordinal,
-        )
-        .order_by(preceding.ordinal.desc())
-        .limit(1)
-        .scalar_subquery()
-    )
     result = await db.execute(
         select(Message, AgentRun)
         .join(Conversation, Conversation.id == Message.conversation_id)
@@ -1882,11 +2120,7 @@ async def person_requests_since(
             Message.guardrail_refused.is_(False),
             or_(
                 AgentRun.status != RunStatus.RUNNING,
-                and_(
-                    Message.run_id.is_(None),
-                    answered_by_a_lost_run,
-                    func.coalesce(under_a_prompt, False).is_(False),
-                ),
+                retained_prompt_admitted(),
             ),
             Message.created_at >= since,
             or_(
@@ -1963,6 +2197,22 @@ async def get_fork_point(db: AsyncSession, message_id: UUID) -> Message | None:
 async def get_message_by_id(db: AsyncSession, message_id: UUID) -> Message | None:
     """Get message by ID."""
     return await db.get(Message, message_id)
+
+
+async def last_answer_before(
+    db: AsyncSession, conversation_id: UUID, ordinal: int
+) -> Message | None:
+    """The newest agent answer written before the turn holding `ordinal`."""
+    return await db.scalar(
+        select(Message)
+        .where(
+            Message.conversation_id == conversation_id,
+            Message.role == "assistant",
+            Message.ordinal < ordinal,
+        )
+        .order_by(Message.ordinal.desc())
+        .limit(1)
+    )
 
 
 async def get_messages_by_conversation(
@@ -2116,6 +2366,50 @@ class RunOutcome(NamedTuple):
     duration_ms: int | None
     started_at: datetime | None = None
     error: str | None = None
+
+
+class CallDecision(NamedTuple):
+    """How an approved tool call was let run: its approval row, and by what (#3959 review)."""
+
+    approval_id: UUID
+    decided_via: str
+    plan_approval_id: UUID | None
+
+
+async def call_decisions(
+    db: AsyncSession,
+    *,
+    organization_id: UUID,
+    run_ids: Collection[UUID],
+    tool_call_ids: Collection[str],
+) -> dict[tuple[UUID, str | None], CallDecision]:
+    """The approved decision behind each of these runs' gated calls, by run and call id.
+
+    One query for a page of messages. A call that was never gated has none, and a
+    call decided more than once - parked again after a resume - takes its latest.
+    """
+    rows = await db.execute(
+        select(
+            ToolApproval.run_id,
+            ToolApproval.tool_call_id,
+            ToolApproval.id,
+            ToolApproval.decided_via,
+            ToolApproval.plan_approval_id,
+        )
+        .where(
+            ToolApproval.organization_id == organization_id,
+            ToolApproval.run_id.in_(list(run_ids)),
+            ToolApproval.tool_call_id.in_(list(tool_call_ids)),
+            # A delegate numbers its own calls; its rows are not the transcript's.
+            ToolApproval.subagent_name.is_(None),
+            ToolApproval.status == ApprovalStatus.APPROVED.value,
+        )
+        .order_by(ToolApproval.created_at)
+    )
+    return {
+        (run_id, call_id): CallDecision(approval_id, decided_via, plan_id)
+        for run_id, call_id, approval_id, decided_via, plan_id in rows.tuples()
+    }
 
 
 async def run_outcomes(db: AsyncSession, run_ids: Collection[UUID]) -> dict[UUID, RunOutcome]:
@@ -2502,6 +2796,7 @@ async def create_message(
     cache_write_tokens: int | None = None,
     cost_usd: Decimal | None = None,
     cost_is_partial: bool | None = None,
+    partial_reason: PartialReason | None = None,
     context_used_tokens: int | None = None,
     agent_id: UUID | None = None,
     agent_version_id: UUID | None = None,
@@ -2513,6 +2808,13 @@ async def create_message(
 ) -> Message:
     """Create a new message."""
     await _lock_message_order(db, conversation_id)
+    if role == "assistant":
+        # PostgreSQL text cannot store NULs an assistant echoes from tool output.
+        content = content.replace("\x00", "")
+        if model_content is not None:
+            model_content = model_content.replace("\x00", "")
+        if thinking is not None:
+            thinking = thinking.replace("\x00", "")
     message = Message(
         conversation_id=conversation_id,
         role=role,
@@ -2533,6 +2835,7 @@ async def create_message(
         cache_write_tokens=cache_write_tokens,
         cost_usd=cost_usd,
         cost_is_partial=cost_is_partial,
+        partial_reason=None if partial_reason is None else partial_reason.value,
         context_used_tokens=context_used_tokens,
         agent_id=agent_id,
         agent_version_id=agent_version_id,
@@ -2555,7 +2858,7 @@ async def create_message(
     )
 
     if message.guardrail_refused:
-        await _invalidate_refused_history(db, conversation_id, message.ordinal)
+        await _invalidate_history_from(db, conversation_id, message.ordinal)
     return message
 
 
@@ -2582,6 +2885,7 @@ async def save_workflow_message(
     row is inserted. An identical redelivery keeps its ordinal, so a terminal
     answer already compacted into a summary is not replayed a second time.
     """
+    content = content.replace("\x00", "")
     await _lock_message_order(db, conversation_id)
     statement = pg_insert(Message).values(
         id=uuid5(workflow_run_id, "workflow-chat-message"),
@@ -2639,6 +2943,8 @@ async def create_voice_turn(
     retried write after a timeout must not leave the turn twice. Like
     :func:`create_message`, a written turn moves the conversation up the list.
     """
+    if role == "assistant":
+        content = content.replace("\x00", "")
     await _lock_message_order(db, conversation_id)
     statement = (
         pg_insert(Message)
@@ -2697,9 +3003,35 @@ async def link_message_to_run(
     )
 
 
-async def _invalidate_refused_history(
-    db: AsyncSession, conversation_id: UUID, ordinal: int
-) -> None:
+async def forget_history_from_file(db: AsyncSession, file_id: UUID) -> None:
+    """Drop a checkpoint that covers the message this file was sent with (#3986).
+
+    A document parser connection can settle a file after its turn: the checkpoint
+    saved then holds the "still being read" briefing, and only the transcript path
+    adds what the read came to. The revision moves too, so a run in flight cannot
+    store a checkpoint built before the read settled (Codex on #3991).
+    """
+    await _forget_history_from(
+        db,
+        Message.id == select(ChatFile.message_id).where(ChatFile.id == file_id).scalar_subquery(),
+    )
+
+
+async def forget_history_from_message(db: AsyncSession, message_id: UUID) -> None:
+    """`forget_history_from_file` for a message whose files are linked only now: an
+    API or channel turn records them with its transcript, after the model answered."""
+    await _forget_history_from(db, Message.id == message_id)
+
+
+async def _forget_history_from(db: AsyncSession, sent_as: ColumnElement[bool]) -> None:
+    sent = (
+        await db.execute(select(Message.conversation_id, Message.ordinal).where(sent_as))
+    ).one_or_none()
+    if sent is not None:
+        await _invalidate_history_from(db, sent.conversation_id, sent.ordinal)
+
+
+async def _invalidate_history_from(db: AsyncSession, conversation_id: UUID, ordinal: int) -> None:
     covered = Conversation.summary_ordinal >= ordinal
     await db.execute(
         sql_update(Conversation)
@@ -2723,7 +3055,7 @@ async def _mark_refused(db: AsyncSession, predicate: ColumnElement[bool]) -> Non
     for conversation_id, ordinal in rows.all():
         earliest[conversation_id] = min(earliest.get(conversation_id, ordinal), ordinal)
     for conversation_id, ordinal in earliest.items():
-        await _invalidate_refused_history(db, conversation_id, ordinal)
+        await _invalidate_history_from(db, conversation_id, ordinal)
 
 
 async def mark_run_messages_refused(db: AsyncSession, *, run_id: UUID) -> None:
@@ -2785,9 +3117,60 @@ async def delete_message(db: AsyncSession, message_id: UUID) -> bool:
     return False
 
 
+async def answer_segments(db: AsyncSession, message: Message) -> list[Message]:
+    """The rows one answer is drawn from: every segment its run wrote for the same agent.
+
+    A run that calls tools between texts writes several assistant rows, and the
+    console shows them as one answer. Anything other than a run's answer is itself.
+    """
+    if message.role != "assistant" or message.run_id is None:
+        return [message]
+    rows = await db.scalars(
+        select(Message)
+        .where(
+            Message.conversation_id == message.conversation_id,
+            Message.run_id == message.run_id,
+            Message.role == "assistant",
+            Message.agent_id.is_not_distinct_from(message.agent_id),
+        )
+        .order_by(Message.ordinal)
+    )
+    return list(rows)
+
+
+async def remove_message_from_history(db: AsyncSession, message: Message) -> None:
+    """Delete a message, and the checkpoint that would still replay it to the model."""
+    await _invalidate_history_from(db, message.conversation_id, message.ordinal)
+    await db.delete(message)
+    await db.flush()
+
+
 async def get_tool_call_by_id(db: AsyncSession, tool_call_id: UUID) -> ToolCall | None:
     """Get tool call by ID."""
     return await db.get(ToolCall, tool_call_id)
+
+
+async def get_app_tool_call(
+    db: AsyncSession, *, conversation_id: UUID, message_id: UUID, tool_call_id: str
+) -> ToolCall | None:
+    """The exact saved turn's call, never a newer turn reusing the provider's id."""
+    query = (
+        select(ToolCall)
+        .join(Message, Message.id == ToolCall.message_id)
+        .where(
+            Message.conversation_id == conversation_id,
+            Message.id == message_id,
+            ToolCall.tool_call_id == tool_call_id,
+            ToolCall.mcp_app.is_not(None),
+        )
+    )
+    return (await db.execute(query)).scalar_one_or_none()
+
+
+async def get_app_tool_call_by_id(db: AsyncSession, tool_call_id: UUID) -> ToolCall | None:
+    """A stored call with an MCP Apps page, by its row id."""
+    query = select(ToolCall).where(ToolCall.id == tool_call_id, ToolCall.mcp_app.is_not(None))
+    return (await db.execute(query)).scalar_one_or_none()
 
 
 async def get_open_tool_call_in_run(
@@ -2882,6 +3265,9 @@ async def create_tool_call(
     mcp_connection_id: UUID | None = None,
     tool_id: str | None = None,
     presentation_kind: Literal["draft", "generic", "platform"] | None = None,
+    ui_visibility: str | None = None,
+    mcp_app: Mapping[str, Any] | None = None,
+    script_calls: ScriptCalls | None = None,
 ) -> ToolCall:
     """Create a new tool call record.
 
@@ -2890,7 +3276,12 @@ async def create_tool_call(
     reloaded conversation read the one call somebody has to decide about as a
     step that ran (#601). `complete_tool_call` closes the row whichever way the
     call ends - a resume, a rejection replayed, or an expiry.
+
+    A `private` call that parks is stored `redacted`: the person asked to decide
+    had to see the call, so it stays shown once decided.
     """
+    if ui_visibility == "private" and status in ("awaiting_approval", "awaiting_answer"):
+        ui_visibility = "redacted"
     tool_call = ToolCall(
         message_id=message_id,
         tool_call_id=tool_call_id,
@@ -2901,11 +3292,25 @@ async def create_tool_call(
         mcp_connection_id=mcp_connection_id,
         tool_id=tool_id,
         presentation_kind=presentation_kind,
+        ui_visibility=ui_visibility,
+        mcp_app=dict(mcp_app) if mcp_app is not None else None,
+        script_calls=script_calls,
     )
     db.add(tool_call)
     await db.flush()
     await db.refresh(tool_call)
     return tool_call
+
+
+async def record_script_calls(
+    db: AsyncSession, *, db_tool_call: ToolCall, script_calls: ScriptCalls | None
+) -> ToolCall:
+    """Keep what a `run_code` script called on its row, which stays as it is otherwise."""
+    db_tool_call.script_calls = script_calls
+    db.add(db_tool_call)
+    await db.flush()
+    await db.refresh(db_tool_call)
+    return db_tool_call
 
 
 async def complete_tool_call(
@@ -2915,11 +3320,17 @@ async def complete_tool_call(
     result: str,
     completed_at: datetime,
     success: bool = True,
+    mcp_app: Mapping[str, Any] | None = None,
+    script_calls: ScriptCalls | None = None,
 ) -> ToolCall:
-    """Mark a tool call as completed."""
-    db_tool_call.result = result
+    """Mark a tool call as completed, with what its script called when it is `run_code`."""
+    db_tool_call.result = result.replace("\x00", "")
+    if mcp_app is not None:
+        db_tool_call.mcp_app = dict(mcp_app)
     db_tool_call.completed_at = completed_at
     db_tool_call.status = "completed" if success else "failed"
+    if script_calls is not None:
+        db_tool_call.script_calls = script_calls
 
     if db_tool_call.started_at:
         delta = completed_at - db_tool_call.started_at
@@ -3030,6 +3441,23 @@ async def set_model_content(
     await db.flush()
 
 
+async def answer_message(
+    db: AsyncSession, message_id: UUID, *, run_id: UUID, organization_id: UUID
+) -> Message | None:
+    """One saved answer of this tenant's run, by its id; `None` for any other message."""
+    result = await db.execute(
+        select(Message)
+        .join(Conversation, Message.conversation_id == Conversation.id)
+        .where(
+            Message.id == message_id,
+            Message.run_id == run_id,
+            Message.role == "assistant",
+            Conversation.organization_id == organization_id,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
 async def add_channel_reference(
     db: AsyncSession,
     *,
@@ -3098,3 +3526,26 @@ async def known_channel_posts(
         )
     )
     return set(result.scalars())
+
+
+async def native_question_answers(
+    db: AsyncSession, *, organization_id: UUID, run_id: UUID
+) -> list[ToolCall]:
+    """Bounded human answers identified by server-owned identity, never an MCP name."""
+    result = await db.scalars(
+        select(ToolCall)
+        .join(Message, Message.id == ToolCall.message_id)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Conversation.organization_id == organization_id,
+            Message.run_id == run_id,
+            Message.guardrail_refused.is_(False),
+            ToolCall.tool_id == "ask_user_question",
+            ToolCall.presentation_kind.is_(None),
+            ToolCall.mcp_connection_id.is_(None),
+            ToolCall.status == "completed",
+        )
+        .order_by(ToolCall.started_at.desc(), ToolCall.id)
+        .limit(60)
+    )
+    return list(reversed(result.all()))

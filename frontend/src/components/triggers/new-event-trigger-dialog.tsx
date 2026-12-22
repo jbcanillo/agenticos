@@ -1,12 +1,15 @@
 "use client";
 
+import { useState } from "react";
+import { TriggerFormDialog } from "./trigger-form-dialog";
+import { Button } from "@/components/ui";
 import { useTranslations } from "next-intl";
 
 import { PortalCatalog } from "@/components/triggers/portal-catalog";
 import { Dialog } from "@/components/ui";
 import { RoutineDialogFrame } from "./routine-dialog-frame";
-import { useCanCreateTrigger, usePermissions } from "@/hooks";
-import { Perm } from "@/types/permissions";
+import { useAgents, useCanCreateTrigger, usePermissions } from "@/hooks";
+import { coversOrganization, Perm } from "@/types/permissions";
 
 interface NewEventTriggerDialogProps {
   open: boolean;
@@ -32,13 +35,41 @@ interface NewEventTriggerDialogProps {
  */
 export function NewEventTriggerDialog({ open, onOpenChange }: NewEventTriggerDialogProps) {
   const t = useTranslations("triggers");
-  const { can } = usePermissions();
+  const ts = useTranslations("eventSources");
+  const [sourceRoutine, setSourceRoutine] = useState(false);
+  const { can, scopeOf } = usePermissions();
+  const canManagePortals = coversOrganization(scopeOf(Perm.mcpManage));
   const canCreate = useCanCreateTrigger();
+  const canViewSources = can(Perm.eventSourcesView);
+  const { agents } = useAgents({ enabled: open && canCreate && canViewSources });
+  const canAttachSource =
+    canCreate &&
+    canViewSources &&
+    agents.some((agent) => agent.status === "published" && agent.can_run && agent.can_edit);
+
+  if (sourceRoutine)
+    return (
+      <TriggerFormDialog
+        agentId={null}
+        open={open}
+        initialType="event"
+        reusableSourceOnly
+        onOpenChange={(next) => {
+          if (!next) setSourceRoutine(false);
+          onOpenChange(next);
+        }}
+      />
+    );
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <RoutineDialogFrame title={t("newEventTitle")} description={t("newEventDescription")}>
-        <PortalCatalog compact canRun={canCreate} canManageConnections={can(Perm.mcpManage)} />
+        {canAttachSource && (
+          <Button variant="outline" onClick={() => setSourceRoutine(true)}>
+            {ts("sourceRoutine")}
+          </Button>
+        )}
+        <PortalCatalog compact canRun={canCreate} canManageConnections={canManagePortals} />
       </RoutineDialogFrame>
     </Dialog>
   );

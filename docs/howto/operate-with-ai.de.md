@@ -1,5 +1,5 @@
 ---
-source_sha: "d2ccce975127"
+source_sha: "ed3e45cb33d7"
 ---
 
 # AgenticOS mit einem KI-Client bedienen { #operate-agenticos-with-an-ai-client }
@@ -21,6 +21,13 @@ Schließen Sie OAuth im Browser ab und wählen Sie Organisation und Scopes.
 Einstellungen → MCP-Clients zeigt die Befehle für jeden Client. Das Plugin
 enthält keine feste Serveradresse. [MCP](../mcp.md) beschreibt Zugriff und Freigaben.
 
+Über das Bauen hinaus bedienen die Tools den Rest der Konsole: Tabellenansichten,
+Importe und Archivierung, Kommentare zu Datensätzen, Aufgaben, Projektdateien und Verknüpfungen, Teilen mit
+Personen und Gruppen, Apps, Agentenbudgets, Gruppen und Rollen, die
+Freigabe-Warteschlange, den Anmeldelink eines Dienstes und die Agenda der Person.
+Die [Tool-Tabelle](../mcp.md#agenticos-as-an-mcp-server) nennt für jedes die
+nötige Berechtigung.
+
 Die Basis wurde mit 1.82.2 getestet. Neue Werkzeuge für Abhängigkeiten, Qualität
 und Pakete verwenden MCP-Vertrag 1, den `get_platform_context` meldet. Ein älterer
 Server bietet weiterhin seine vorhandenen Werkzeuge an. Der Client muss Funktionen
@@ -36,7 +43,7 @@ sind Beispiele und keine abschließende Liste unterstützter Anwendungsfälle.
 
 Modellprofile können vorhandene Vault-IDs verwenden. `list_secret_references`
 zeigt nur zugängliche Namen, IDs, Arten und Zwecke, keine Werte oder Hinweise.
-Die Endpunktsuche ermittelt lokale Embedding-Dienste. `get_setup_link` übergibt
+Die Endpunktsuche ermittelt Dienstverbindungen für Embeddings. `get_setup_link` übergibt
 Geheimniseingabe und OAuth-Zustimmung an die eigene Konsolensitzung der Person.
 Fügen Sie weder Zugangsdaten noch OAuth-Callback-Adressen in Unterhaltung oder Paket ein.
 

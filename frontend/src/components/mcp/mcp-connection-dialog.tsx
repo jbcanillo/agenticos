@@ -1,12 +1,11 @@
 "use client";
 
 import { normalizeIdentifier } from "@/lib/normalize-identifier";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Building2, User } from "lucide-react";
 import { useTranslations } from "next-intl";
 
 import {
-  Badge,
   Button,
   Dialog,
   DialogContent,
@@ -17,7 +16,9 @@ import {
   Label,
   MoreOptions,
   Switch,
+  Textarea,
 } from "@/components/ui";
+import { ContextHelp } from "@/components/ui/context-help";
 import { cn } from "@/lib/utils";
 import { needsGoogleOAuthClient } from "@/lib/mcp-oauth";
 
@@ -133,14 +134,28 @@ function ConnectionForm({
   const [name, setName] = useState(
     draft.existing?.name ?? draft.suggestedName ?? slugForPrefix(draft.row.entry?.key ?? ""),
   );
-  const [url, setUrl] = useState(draft.existing?.url ?? draft.row.entry?.url ?? "");
+  const fields = draft.row.entry?.personal_fields ?? [];
+  const personal = draft.existing ? draft.existing.auth_type === "fields" : fields.length > 0;
+  const [values, setValues] = useState<Record<string, string>>({});
+  const replacing = Object.values(values).some(Boolean);
+  const revision = draft.row.entry?.field_revision;
+  const [url, setUrl] = useState(
+    (personal ? draft.row.entry?.url : draft.existing?.url) ??
+      draft.row.entry?.url ??
+      draft.existing?.url ??
+      "",
+  );
   const [token, setToken] = useState("");
   const [auth, setAuth] = useState<DraftAuth>(() => initialAuth(draft));
   const [clearToken, setClearToken] = useState(false);
   const [includeInstructions, setIncludeInstructions] = useState(
     draft.existing?.include_instructions ?? false,
   );
-  const [scope, setScope] = useState<Scope>(draft.scope);
+  const [mcpApps, setMcpApps] = useState(draft.existing?.mcp_apps ?? false);
+  const [mcpAppDomains, setMcpAppDomains] = useState(
+    (draft.existing?.mcp_app_domains ?? []).join("\n"),
+  );
+  const [scope, setScope] = useState<Scope>(personal ? "personal" : draft.scope);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [audience, setAudience] = useState<Audience>(EVERYONE);
@@ -150,9 +165,25 @@ function ConnectionForm({
   const custom = draft.row.entry === null && draft.existing === null;
   const [prefixEdited, setPrefixEdited] = useState(false);
   const [signIn, setSignIn] = useState<"checking" | McpSignInProbeResult | null>(null);
+  // Catalog sign-in can use the organization's app too; custom URLs are probed on blur.
+  useEffect(() => {
+    if (custom || draft.existing !== null || draft.row.entry?.auth !== "oauth") return;
+    let current = true;
+    void probeMcpSignIn(url).then(
+      (result) => {
+        if (current) setSignIn(result);
+      },
+      () => {
+        if (current) setSignIn(null);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [custom, draft.existing, draft.row.entry?.auth, url]);
   const recommended = recommendedScope(draft);
   const scopes = (["organization", "personal"] as const).filter(
-    (option) => option !== "organization" || canManageOrganization,
+    (option) => option !== "organization" || (canManageOrganization && !personal),
   );
 
   // A server added by its address is asked whether people can sign in to it,
@@ -179,7 +210,9 @@ function ConnectionForm({
   const identity = (
     <div className="grid gap-4 sm:grid-cols-2">
       <div>
-        <Label htmlFor="mcp-label">{t("displayName")}</Label>
+        <Label htmlFor="mcp-label" className="flex h-5 items-center">
+          {t("displayName")}
+        </Label>
         <Input
           id="mcp-label"
           value={label}
@@ -193,21 +226,26 @@ function ConnectionForm({
           required={needsLabel}
           aria-required={needsLabel}
           aria-invalid={labelMissing}
-          aria-describedby="mcp-label-hint"
+          aria-describedby={needsLabel ? "mcp-label-hint" : undefined}
           className="mt-1.5"
         />
-        <p
-          id="mcp-label-hint"
-          className={cn(
-            "mt-1 text-xs",
-            labelMissing ? "text-destructive" : "text-muted-foreground",
-          )}
-        >
-          {needsLabel ? t("secondAccountNeedsLabel") : t("displayNameHint")}
-        </p>
+        {needsLabel && (
+          <p
+            id="mcp-label-hint"
+            className={cn(
+              "mt-1 text-xs",
+              labelMissing ? "text-destructive" : "text-muted-foreground",
+            )}
+          >
+            {t("secondAccountNeedsLabel")}
+          </p>
+        )}
       </div>
       <div>
-        <Label htmlFor="mcp-name">{t("name")}</Label>
+        <div className="flex h-5 items-center gap-1">
+          <Label htmlFor="mcp-name">{t("name")}</Label>
+          <ContextHelp>{t("namePrefixesToolNames", { scope })}</ContextHelp>
+        </div>
         <Input
           id="mcp-name"
           value={name}
@@ -219,24 +257,23 @@ function ConnectionForm({
           autoCapitalize="none"
           autoCorrect="off"
           spellCheck={false}
-          aria-describedby="mcp-name-hint"
           placeholder={t("prefixPlaceholder")}
           maxLength={32}
           className="mt-1.5"
         />
-        <p id="mcp-name-hint" className="text-muted-foreground mt-1 text-xs">
-          {t("namePrefixesToolNames", { scope })}
-        </p>
       </div>
     </div>
   );
   // A client registered at the provider by hand: optional for most servers, so
   // folded with the rest - and unfolded when the probe says this one needs it.
   const ownClient = auth === "oauth" && draft.existing === null;
-  const googleClient = ownClient && needsGoogleOAuthClient(url);
+  const sharedClient =
+    signIn !== null && signIn !== "checking" && signIn.organization_client_available === true;
+  const googleClient = ownClient && needsGoogleOAuthClient(url) && !sharedClient;
   const needsClient =
-    googleClient ||
-    (signIn !== null && signIn !== "checking" && signIn.sign_in && !signIn.registers_clients);
+    !sharedClient &&
+    (googleClient ||
+      (signIn !== null && signIn !== "checking" && signIn.sign_in && !signIn.registers_clients));
 
   // The hint under the radio group. It used to be rendered as the *key* -
   // `authTokenHint` on screen, in every locale (#446).
@@ -246,6 +283,7 @@ function ConnectionForm({
       <Label htmlFor="mcp-url">{t("serverUrl")}</Label>
       <Input
         id="mcp-url"
+        readOnly={personal}
         value={url}
         onChange={(event) => {
           setUrl(event.target.value);
@@ -262,7 +300,7 @@ function ConnectionForm({
             ? t("signInChecking")
             : !signIn.sign_in
               ? t("signInNone")
-              : signIn.registers_clients
+              : signIn.registers_clients || sharedClient
                 ? t("signInSupported")
                 : t("signInNeedsClient")}
         </p>
@@ -295,15 +333,17 @@ function ConnectionForm({
           </button>
         ))}
       </div>
-      <p className="text-muted-foreground mt-1.5 text-xs">{hint === undefined ? null : t(hint)}</p>
-      {auth === "oauth" && scope === "organization" && (
-        // Said once, where the choice is made. The grant is the
-        // consenting person's at the provider, so revoking their access
-        // there stops the organization's server working until somebody
-        // authorizes it again - which is why a shared service account is
-        // the right thing to consent with.
-        <p className="text-muted-foreground mt-1.5 text-xs">{t("whoeverSignsGrantsIf")}</p>
-      )}
+      {/* The grant is the consenting person's at the provider, so revoking their
+          access there stops the organization's server until somebody signs in
+          again - why a shared service account is the one to consent with. It
+          replaces the sign-in hint rather than stacking a second line under it. */}
+      <p className="text-muted-foreground mt-1.5 text-xs">
+        {auth === "oauth" && scope === "organization"
+          ? t("whoeverSignsGrantsIf")
+          : hint === undefined
+            ? null
+            : t(hint)}
+      </p>
     </div>
   );
 
@@ -332,11 +372,12 @@ function ConnectionForm({
             question with a single answer. */}
         {scopes.length > 1 && (
           <div>
-            <Label>{t("connectAction")}</Label>
             {/* One choice, said as what it means for the people using it (#2073):
-              one shared account an admin sets up, or each person's own. */}
+              one shared account an admin sets up, or each person's own. Two
+              segments and one line on the chosen one, where two cards each
+              carrying a paragraph filled a phone's screen. */}
             <div
-              className="mt-1.5 grid gap-2 sm:grid-cols-2"
+              className="bg-muted grid grid-cols-2 gap-1 rounded-lg p-1"
               role="radiogroup"
               aria-label={t("connect2")}
             >
@@ -351,27 +392,29 @@ function ConnectionForm({
                     disabled={draft.existing !== null}
                     onClick={() => setScope(option)}
                     className={cn(
-                      "flex flex-col items-start gap-1 rounded-lg border p-3 text-left text-sm transition-colors",
+                      "flex min-h-9 min-w-0 flex-col items-center justify-center rounded-md px-2 py-1.5 text-center text-sm font-medium transition-colors",
                       scope === option
-                        ? "border-foreground/30 bg-accent text-foreground"
-                        : "border-input text-muted-foreground hover:text-foreground",
+                        ? "bg-background text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground",
                       draft.existing !== null && "cursor-not-allowed opacity-60",
                     )}
                   >
-                    <span className="flex items-center gap-1.5 font-medium">
-                      <Icon className="h-3.5 w-3.5" />
-                      {t(SCOPE_LABEL[option])}
-                      {option === recommended && draft.row.entry !== null && (
-                        <Badge variant="secondary">{t("recommended")}</Badge>
-                      )}
+                    <span className="flex max-w-full items-center gap-1.5">
+                      <Icon className="size-3.5 shrink-0" aria-hidden />
+                      <span className="leading-tight">{t(SCOPE_LABEL[option])}</span>
                     </span>
-                    <span className="text-xs">
-                      {option === "organization" ? t("everyAgentCanReach") : t("yoursAloneYourOwn")}
-                    </span>
+                    {option === recommended && draft.row.entry !== null && (
+                      <span className="text-muted-foreground text-[0.6875rem] leading-4 font-normal">
+                        {t("recommended")}
+                      </span>
+                    )}
                   </button>
                 );
               })}
             </div>
+            <p className="text-muted-foreground mt-1.5 text-xs">
+              {scope === "organization" ? t("everyAgentCanReach") : t("yoursAloneYourOwn")}
+            </p>
             {draft.existing !== null && (
               // Moving a live connection between owners would mean re-sealing
               // its credential under another envelope and changing who may
@@ -394,14 +437,14 @@ function ConnectionForm({
           </div>
         )}
 
-        {!known && authField}
+        {!known && !personal && authField}
 
         {auth === "oauth" && draft.row.tokenHint && (
           <p className="text-muted-foreground text-sm">{draft.row.tokenHint}</p>
         )}
 
         {googleClient && (
-          <div className="bg-muted/50 space-y-4 rounded-xl p-4">
+          <div className="space-y-4">
             <p className="text-sm">{t("googleOAuthClientRequired")}</p>
             {draft.row.entry?.docs_url && (
               <a
@@ -414,6 +457,7 @@ function ConnectionForm({
               </a>
             )}
             <McpOAuthClientFields
+              catalogKey={draft.row.entry?.key}
               clientId={clientId}
               clientSecret={clientSecret}
               onClientIdChange={setClientId}
@@ -424,35 +468,76 @@ function ConnectionForm({
         )}
 
         <div className={cn(auth !== "token" && "hidden")}>
-          <Label htmlFor="mcp-token">{t("accessToken")}</Label>
-          {/* The catalog's own advice for *this* server, which used to sit on
+          {personal ? (
+            <div className="space-y-4">
+              {known && urlField}
+              {fields.map((field) => (
+                <div key={field.name}>
+                  <div className="flex flex-wrap items-baseline justify-between gap-1">
+                    <Label htmlFor={`mcp-field-${field.name}`} className="break-all">
+                      {field.label}
+                      {field.required && <span aria-hidden="true"> *</span>}
+                    </Label>
+                    <code className="text-muted-foreground text-xs break-all">{field.header}</code>
+                  </div>
+                  <Input
+                    id={`mcp-field-${field.name}`}
+                    aria-describedby={field.description ? `hint-${field.name}` : undefined}
+                    className="mt-1.5"
+                    type={field.sensitive ? "password" : field.type}
+                    autoComplete="off"
+                    spellCheck={false}
+                    required={field.required && (replacing || !draft.existing?.has_auth_token)}
+                    disabled={clearToken}
+                    maxLength={4096}
+                    value={values[field.name] ?? ""}
+                    placeholder={
+                      draft.existing?.has_auth_token && !replacing && !clearToken ? "••••••" : ""
+                    }
+                    onChange={(event) => setValues({ ...values, [field.name]: event.target.value })}
+                  />
+                  {field.description && (
+                    <p
+                      id={`hint-${field.name}`}
+                      className="text-muted-foreground mt-1 text-xs break-words"
+                    >
+                      {field.description}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <>
+              <Label htmlFor="mcp-token">{t("accessToken")}</Label>
+              {/* The catalog's own advice for *this* server, which used to sit on
               the card. It is instructions for filling in the field below it,
               so it belongs next to the field and not in a list somebody is
               still browsing. Generic guidance is the main reason token setup
               fails, which is why the backend carries a per-entry hint. */}
-          {draft.row.tokenHint && (
-            <p className="text-muted-foreground mt-1.5 text-xs">{draft.row.tokenHint}</p>
+              {draft.row.tokenHint && (
+                <p className="text-muted-foreground mt-1.5 text-xs">{draft.row.tokenHint}</p>
+              )}
+              <Input
+                id="mcp-token"
+                type="password"
+                value={token}
+                onChange={(event) => {
+                  setToken(event.target.value);
+                  if (event.target.value) setClearToken(false);
+                }}
+                placeholder={
+                  draft.existing?.has_auth_token
+                    ? "•••••• (stored - type to replace)"
+                    : t("pasteHere")
+                }
+                maxLength={4096}
+                className="mt-1.5 font-mono text-base md:text-sm"
+              />
+            </>
           )}
-          <Input
-            id="mcp-token"
-            type="password"
-            value={token}
-            onChange={(event) => {
-              setToken(event.target.value);
-              if (event.target.value) setClearToken(false);
-            }}
-            placeholder={
-              draft.existing?.has_auth_token ? "•••••• (stored - type to replace)" : t("pasteHere")
-            }
-            maxLength={4096}
-            className="mt-1.5 font-mono text-base md:text-sm"
-          />
-          <p className="text-muted-foreground mt-1 text-xs">
-            {scope === "organization"
-              ? t("useServiceCredentialNot")
-              : t("storedEncryptedNeverShown")}
-          </p>
-          {draft.existing?.has_auth_token && !token && (
+          <p className="text-muted-foreground mt-1 text-xs">{t("storedEncryptedNeverShown")}</p>
+          {draft.existing?.has_auth_token && !token && !replacing && (
             <div className="mt-2 flex items-center gap-2">
               <Switch id="mcp-clear-token" checked={clearToken} onCheckedChange={setClearToken} />
               <Label htmlFor="mcp-clear-token" className="text-xs font-normal">
@@ -473,14 +558,47 @@ function ConnectionForm({
               onCheckedChange={setIncludeInstructions}
               className="mt-0.5"
             />
-            <div className="min-w-0">
+            <div className="flex min-w-0 items-start gap-1">
               <Label htmlFor="mcp-instructions" className="leading-snug font-normal">
                 {t("includeServerInstructions")}
               </Label>
-              <p className="text-muted-foreground mt-0.5 text-xs">
-                {t("includeServerInstructionsHint")}
-              </p>
+              <ContextHelp>{t("includeServerInstructionsHint")}</ContextHelp>
             </div>
+          </div>
+        )}
+        {draft.existing && (
+          <div className="flex items-start gap-2">
+            <Switch
+              id="mcp-apps"
+              checked={mcpApps}
+              onCheckedChange={setMcpApps}
+              className="mt-0.5"
+            />
+            <div className="flex min-w-0 items-start gap-1">
+              <Label htmlFor="mcp-apps" className="leading-snug font-normal">
+                {t("showServerPages")}
+              </Label>
+              <ContextHelp>{t("showServerPagesHint")}</ContextHelp>
+            </div>
+          </div>
+        )}
+
+        {draft.existing && mcpApps && (
+          <div className="space-y-2">
+            <Label htmlFor="mcp-app-domains">{t("serverPageDomains")}</Label>
+            <Textarea
+              id="mcp-app-domains"
+              aria-describedby="mcp-app-domains-hint"
+              value={mcpAppDomains}
+              onChange={(event) => setMcpAppDomains(event.target.value)}
+              rows={3}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+            />
+            <p id="mcp-app-domains-hint" className="text-muted-foreground text-xs">
+              {t("serverPageDomainsHint")}
+            </p>
           </div>
         )}
 
@@ -496,8 +614,8 @@ function ConnectionForm({
           >
             {known && (
               <>
-                {urlField}
-                {authField}
+                {!personal && urlField}
+                {!personal && authField}
                 {!needsLabel && identity}
               </>
             )}
@@ -505,6 +623,7 @@ function ConnectionForm({
                 not start a consent, so a client typed here would go nowhere. */}
             {ownClient && !googleClient && (
               <McpOAuthClientFields
+                catalogKey={draft.row.entry?.key}
                 clientId={clientId}
                 clientSecret={clientSecret}
                 onClientIdChange={setClientId}
@@ -525,6 +644,9 @@ function ConnectionForm({
               return;
             }
             onSubmit({
+              ...(replacing && revision
+                ? { personal: { auth_fields: values, field_revision: revision } }
+                : {}),
               label,
               name: name === draft.existing?.name ? name : normalizeIdentifier(name),
               url,
@@ -532,13 +654,28 @@ function ConnectionForm({
               auth,
               clearToken,
               includeInstructions,
+              mcpApps,
+              mcpAppDomains: [
+                ...new Set(
+                  mcpAppDomains
+                    .split(/\r?\n/)
+                    .map((origin) => origin.trim())
+                    .filter(Boolean),
+                ),
+              ],
               scope,
               clientId,
               clientSecret,
               audience: audiencePayload(audience),
             });
           }}
-          disabled={submitting}
+          disabled={
+            submitting ||
+            (personal &&
+              !clearToken &&
+              (replacing || !draft.existing?.has_auth_token || url !== draft.existing.url) &&
+              (!revision || fields.some((field) => field.required && !values[field.name]?.trim())))
+          }
           data-tour="mcp-dialog-connect"
         >
           {submitting ? t("saving") : draft.existing ? t("save") : t("connectCheck")}

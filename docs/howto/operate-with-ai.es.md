@@ -1,5 +1,5 @@
 ---
-source_sha: "d2ccce975127"
+source_sha: "ed3e45cb33d7"
 ---
 
 # Gestionar AgenticOS con un cliente de IA { #operate-agenticos-with-an-ai-client }
@@ -21,6 +21,13 @@ Complete OAuth en el navegador y seleccione la organización y los scopes.
 Configuración → Clientes MCP muestra los comandos de cada cliente. El plugin
 no incluye una dirección fija. [MCP](../mcp.md) explica los permisos y aprobaciones.
 
+Además de construir, las herramientas manejan el resto de la consola: vistas de
+tablas, importaciones y archivado, comentarios de registros, tareas, archivos y enlaces de proyectos,
+compartir con personas y grupos, apps, presupuestos de agents, grupos y roles, la
+cola de aprobaciones, el enlace de inicio de sesión de un servicio y la agenda de la
+persona. La [tabla de herramientas](../mcp.md#agenticos-as-an-mcp-server) indica el
+permiso que necesita cada una.
+
 La base se probó con 1.82.2. Las nuevas herramientas de dependencias, calidad y
 paquetes usan el contrato MCP 1, anunciado por `get_platform_context`. Un servidor
 anterior conserva sus herramientas existentes. El cliente debe descubrir las
@@ -37,7 +44,7 @@ onboarding son ejemplos, no una lista cerrada de casos compatibles.
 Los perfiles de modelo pueden usar IDs existentes del vault.
 `list_secret_references` muestra solo nombres, IDs, tipos y propósitos accesibles,
 sin valores ni fragmentos de claves. El descubrimiento de endpoints identifica
-servicios locales de embeddings. `get_setup_link` devuelve la entrada de secretos
+conexiones de servicio de embeddings. `get_setup_link` devuelve la entrada de secretos
 y el consentimiento OAuth a la sesión propia de la persona en la consola.
 Nunca pegue credenciales ni la dirección de callback OAuth en una conversación o paquete.
 

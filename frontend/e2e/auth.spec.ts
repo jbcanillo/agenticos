@@ -8,11 +8,14 @@ import { AUTH_STATE, OWNER_EMAIL, OWNER_PASSWORD } from "./helpers";
  * The way out, at the foot of the sidebar.
  *
  * It used to be an unnamed button in the top bar, found by taking the last one
- * there. There is no top bar above `md` any more, and the trigger now says who
- * it belongs to — which is a better handle than a position.
+ * there. The expanded sidebar shows the email, and the rail keeps it in the
+ * avatar button's tooltip.
  */
 function accountMenu(page: Page) {
-  return page.getByRole("complementary").getByRole("button", { name: new RegExp(OWNER_EMAIL) });
+  const sidebar = page.getByRole("complementary");
+  return sidebar
+    .getByRole("button", { name: new RegExp(OWNER_EMAIL) })
+    .or(sidebar.getByRole("button").and(sidebar.getByTitle(OWNER_EMAIL, { exact: true })));
 }
 
 /**
@@ -56,7 +59,7 @@ test.describe("Authentication", () => {
 
     await page.getByLabel("Email").fill(OWNER_EMAIL);
     await page.getByLabel("Password").fill(OWNER_PASSWORD);
-    await page.getByRole("button", { name: "Login" }).click();
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
 
     await expect(page).toHaveURL(/\/agents\?tab=all#list$/, { timeout: 30_000 });
   });
@@ -68,7 +71,7 @@ test.describe("Authentication", () => {
       await expect(page.getByRole("heading", { name: /sign in|log in/i })).toBeVisible();
       await expect(page.getByLabel("Email")).toBeVisible();
       await expect(page.getByLabel("Password")).toBeVisible();
-      await expect(page.getByRole("button", { name: "Login" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
     });
 
     test("does not submit an empty form", async ({ page }) => {
@@ -79,7 +82,7 @@ test.describe("Authentication", () => {
         if (new URL(request.url()).pathname === "/api/auth/login") attempted = true;
       });
 
-      await page.getByRole("button", { name: "Login" }).click();
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
 
       // Both fields are `required`, so the browser refuses the submit itself.
       // Asserting the request was never made is the only way to tell that apart
@@ -97,14 +100,22 @@ test.describe("Authentication", () => {
 
       await page.getByLabel("Email").fill("invalid@example.com");
       await page.getByLabel("Password").fill("wrongpassword");
-      await page.getByRole("button", { name: "Login" }).click();
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
 
       // 401, not 500: the message on screen has to be the backend refusing the
       // credentials, not the frontend reporting that it could not reach it. The
       // two read almost identically to a user and mean opposite things to
       // whoever is on call.
-      expect((await refusal).status()).toBe(401);
-      await expect(page.getByText("Login failed").first()).toBeVisible();
+      const response = await refusal;
+      expect(response.status()).toBe(401);
+      expect(await response.json()).toMatchObject({
+        error: { code: "AUTHENTICATION_ERROR", details: { reason: "invalid_credentials" } },
+      });
+      await expect(page.getByRole("main").getByRole("alert")).toHaveText(
+        "Invalid email or password",
+      );
+      await expect(page.getByLabel("Password")).toHaveAttribute("aria-invalid", "true");
+      await expect(page.getByLabel("Password")).toHaveValue("wrongpassword");
       await expect(page).toHaveURL(/\/login$/);
     });
 
@@ -147,7 +158,7 @@ test.describe("Authentication", () => {
     test("has a link to login", async ({ page }) => {
       await page.goto("/register");
 
-      await expect(page.getByRole("link", { name: "Login" })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
     });
   });
 
@@ -183,7 +194,7 @@ test.describe("Signing out", () => {
     await page.goto("/login");
     await page.getByLabel("Email").fill(OWNER_EMAIL);
     await page.getByLabel("Password").fill(OWNER_PASSWORD);
-    await page.getByRole("button", { name: "Login" }).click();
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page).toHaveURL(/\/chat(\?.*)?$/, { timeout: 30_000 });
 
     await accountMenu(page).click();
@@ -208,7 +219,7 @@ test("the bootstrapped owner can sign in", async ({ page }) => {
   await page.goto("/login");
   await page.getByLabel("Email").fill(OWNER_EMAIL);
   await page.getByLabel("Password").fill(OWNER_PASSWORD);
-  await page.getByRole("button", { name: "Login" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
 
   await expect(page).toHaveURL(/\/chat(\?.*)?$/);
   await expect(page.getByRole("navigation", { name: "Primary" })).toBeVisible();

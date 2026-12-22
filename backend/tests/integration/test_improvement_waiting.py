@@ -14,11 +14,17 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import BadRequestError, ConcurrentChangeError, NotFoundError
+from app.core.exceptions import (
+    AuthorizationError,
+    BadRequestError,
+    ConcurrentChangeError,
+    NotFoundError,
+)
 from app.core.permissions import OrgRoleName
 from app.db.models.authoring import AuthoringRequest
 from app.db.models.improvement import ImprovementRun
 from app.db.models.notification import Notification
+from app.db.models.resource_grant import GrantLevel, ResourceGrant
 from app.repositories import authoring_repo, improvement_repo
 from app.schemas.authoring import AuthoringStart
 from app.schemas.improvement import (
@@ -29,6 +35,7 @@ from app.schemas.improvement import (
     ImprovementTarget,
 )
 from app.services.authoring_worker import AuthoringWorker
+from app.services.authz import PrincipalService
 from app.services.improvement_pipeline import ImprovementPipelineService
 from tests.integration.test_authoring import Improver, _answering, _sessions
 from tests.integration.test_authoring import _environment as _environment
@@ -207,8 +214,19 @@ async def test_anyone_who_may_start_takes_the_next_step_and_the_session_runs_as_
     service = ImprovementPipelineService(db)
     builder = await _member(db, ctx, OrgRoleName.BUILDER)
     viewer = await _member(db, ctx, OrgRoleName.VIEWER)
+    db.add(
+        ResourceGrant(
+            organization_id=ctx.organization_id,
+            subject_user_id=viewer.user_id,
+            resource_type="agent",
+            resource_id=agent.id,
+            level=GrantLevel.READ,
+        )
+    )
+    await db.flush()
     assert (await service.read(builder, agent.id, waiting.id)).can_restart
-    assert not (await service.read(viewer, agent.id, waiting.id)).can_restart
+    with pytest.raises(AuthorizationError, match="runs:view"):
+        await service.read(viewer, agent.id, waiting.id)
     with pytest.raises(NotFoundError):
         await service.estimate_continuation(
             viewer, agent.id, waiting.id, ImprovementContinue(budget_usd=waiting.budget_usd)
@@ -225,17 +243,16 @@ async def test_anyone_who_may_start_takes_the_next_step_and_the_session_runs_as_
         for event in moved.timeline
     )
     seen: list[tuple[object, object]] = []
-    from app.services import improvement_pipeline
 
-    real = improvement_pipeline.job_context
+    real = PrincipalService.for_job
 
-    async def acting(db, *, organization_id, user_id, api_key_id):
+    async def acting(self, *, organization_id, user_id, api_key_id):
         seen.append((user_id, api_key_id))
         return await real(
-            db, organization_id=organization_id, user_id=user_id, api_key_id=api_key_id
+            self, organization_id=organization_id, user_id=user_id, api_key_id=api_key_id
         )
 
-    with patch.object(improvement_pipeline, "job_context", acting):
+    with patch.object(PrincipalService, "for_job", acting):
         await service.advance(waiting.id, ctx.organization_id)
     assert seen == [(builder.user_id, None)]
 
@@ -319,11 +336,76 @@ async def test_an_edit_at_changes_is_what_the_check_measures_and_what_accept_wri
     assert "REWORDED_BY_A_PERSON" in accepted.instructions
     assert written == {"accepted_text": reworded}
 
+    spaced = f"  {hunk.new_text}\n"
+    kept = await service.edit_change(
+        ctx, agent.id, waiting.id, hunk.id, ChangeEdit(edited_text=spaced)
+    )
+    assert kept.edited_text == spaced
+
     restored = await service.edit_change(
         ctx, agent.id, waiting.id, hunk.id, ChangeEdit(edited_text=None)
     )
     assert restored.edited_text is None
     assert attempt.candidate_spec_hash == waiting.iterations[0].candidate_spec_hash
+
+
+@pytest.mark.security
+async def test_an_edit_sent_with_windows_line_breaks_is_taken_and_kept_with_newlines(db):
+    """A line break is a character a person sees: a reword whose body a client wrote with
+    Windows line breaks is not refused as hiding characters, and is stored with newlines."""
+    from app.schemas.improvement import ChangeEdit
+
+    ctx, agent, waiting = await _at_changes(db)
+    service = ImprovementPipelineService(db)
+    hunks = await authoring_repo.list_hunks(
+        db, organization_id=ctx.organization_id, batch_id=waiting.iterations[0].batch_id
+    )
+    hunk = next(hunk for hunk in hunks if hunk.kind == "instructions")
+    body = '{"edited_text": "Answer briefly.\\r\\nCite the policy.\\rSign off."}'
+
+    edited = await service.edit_change(
+        ctx, agent.id, waiting.id, hunk.id, ChangeEdit.model_validate_json(body)
+    )
+
+    assert edited.edited_text == "Answer briefly.\nCite the policy.\nSign off."
+    await db.refresh(hunk)
+    assert hunk.edited_text == "Answer briefly.\nCite the policy.\nSign off."
+
+
+@pytest.mark.security
+async def test_a_stored_change_nobody_can_fully_see_is_left_out_of_the_attempt(db):
+    """A change stored with a bidi override, before the rule or by hand, is never measured:
+    the policy filter drops it with its reason."""
+    ctx, agent, _, read = await _started(db)
+    await _until_child(db, ctx, read.id)
+    service = ImprovementPipelineService(db)
+    proposing = await service.read(ctx, agent.id, read.id)
+    request_id = proposing.iterations[0].authoring_request_id
+    assert request_id is not None
+    with _answering(Improver(db)):
+        await AuthoringWorker(request_id, ctx.organization_id, sessions=_sessions(db)).run()
+    batch = await authoring_repo.batch_for_request(
+        db, request_id, organization_id=ctx.organization_id
+    )
+    assert batch is not None
+    hunks = await authoring_repo.list_hunks(
+        db, organization_id=ctx.organization_id, batch_id=batch.id
+    )
+    hidden = next(hunk for hunk in hunks if hunk.kind == "instructions")
+    hidden.new_text = f"{hidden.new_text}\u202e"
+    await db.flush()
+
+    for _ in range(2):
+        await service.advance(read.id, ctx.organization_id)
+    waiting = await service.read(ctx, agent.id, read.id)
+    await service.continue_run(
+        ctx, agent.id, waiting.id, await _consent(service, ctx, agent, waiting)
+    )
+
+    [attempt] = await improvement_repo.list_iterations(
+        db, organization_id=ctx.organization_id, run_id=read.id
+    )
+    assert {"hunk_id": str(hidden.id), "reason": "hidden_characters"} in attempt.dropped
 
 
 @pytest.mark.security

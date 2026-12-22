@@ -67,6 +67,13 @@ export const OG_LOCALE: Record<(typeof locales)[number], string> = {
   pl: "pl_PL",
   de: "de_DE",
   tr: "tr_TR",
+  fr: "fr_FR",
+  nl: "nl_NL",
+  pt: "pt_BR",
+  uk: "uk_UA",
+  vi: "vi_VN",
+  "zh-hans": "zh_CN",
+  "zh-hant": "zh_TW",
 };
 
 interface PageMetaInput {

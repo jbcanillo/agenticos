@@ -40,6 +40,10 @@ class LockScope(IntEnum):
     #: Retained copied transcript bytes, serialized through the clone commit.
     CONVERSATION_FORK_STORAGE_PER_ORG = 31
     CONNECTED_ACCOUNTS = 25
+    MCP_OAUTH_CLIENTS_PER_ORG = 39
+    #: Resumable transfers serialize request replay and open-operation ceilings.
+    PORTABILITY_PER_OWNER = 40
+    CONVERSATION_ENVIRONMENT = 42
     ORGANIZATIONS_PER_USER = 1
     #: How many agents one organization may hold.
     AGENTS_PER_ORGANIZATION = 2
@@ -48,6 +52,8 @@ class LockScope(IntEnum):
     COLLECTION_TEARDOWN = 3
     #: Runtime vector DDL, in its own transaction after a writer holds its target.
     COLLECTION_DDL = 30
+    #: Serialize in-place chunk refreshes with removal of the same vector id.
+    VECTOR_DOCUMENT = 47
     #: Which of a member's accounts on one service is the default. The partial
     #: unique index allows one, and the write is read-then-clear-then-set - so
     #: two nominations racing each found no sibling to clear and both set it.
@@ -150,6 +156,25 @@ class LockScope(IntEnum):
     #: Starting a check of one skill by hand: two starts at once would both find no
     #: check of the same text running and pay for it twice.
     SKILL_CHECK_STARTS_PER_SKILL = 37
+    #: A custom-priced profile's approval and replacement of the credential it uses.
+    MODEL_PRICING_PER_SECRET = 41
+    #: Profile currency validation shares this deployment-wide lock; replacing
+    #: exchange rates takes it exclusively before checking current profile use.
+    DEPLOYMENT_CURRENCY = 43
+    #: A member's Dropbox hold: a Save and the delayed revoke of an unsaved grant take
+    #: it, so a grant being saved is never revoked under it.
+    DROPBOX_HOLD_PER_MEMBER = 44
+    #: The file-storage bytes one organization's table imports hold: a start reads
+    #: the total and then reserves its file, so two starts must not read it together.
+    TABLE_IMPORT_STAGING_PER_ORG = 45
+    #: An agent's app names being handed out: a save that finds a free name holds
+    #: it until it commits, so a second save with the same title cannot find the
+    #: same one and republish the first save's app instead of making its own.
+    ARTIFACT_NAMES_PER_AGENT = 46
+    #: File bytes, previews and file count across all Apps in one organization.
+    ARTIFACT_FILES_PER_ORG = 48
+    #: Creation and autosave share one allowance for Apps with draft history.
+    ARTIFACT_DRAFTS_PER_ORG = 49
 
 
 def _key(subject: UUID) -> int:

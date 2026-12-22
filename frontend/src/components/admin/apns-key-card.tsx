@@ -3,13 +3,14 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslations } from "next-intl";
+import { ServiceCard } from "@/components/settings/service-card";
+import { SETTINGS_ROWS } from "@/components/settings/settings-section";
 import { toast } from "sonner";
 
 import {
   Button,
   FormField,
   Input,
-  ListCard,
   Select,
   SelectContent,
   SelectItem,
@@ -82,10 +83,11 @@ export function ApnsKeyCard() {
   const complete = keyId.trim() && teamId.trim() && topic.trim() && privateKey;
 
   return (
-    <ListCard
+    <ServiceCard
       title={t("title")}
-      counted={t("hint")}
-      controls={<SetupIndicator hints={data.configured ? [] : ["mobilePush"]} />}
+      description={t("hint")}
+      action={null}
+      status={<SetupIndicator hints={data.configured ? [] : ["mobilePush"]} />}
     >
       {data.configured && !replacing ? (
         <div className="border-border flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4">
@@ -111,13 +113,18 @@ export function ApnsKeyCard() {
       ) : null}
       {editing ? (
         <form
-          className="grid gap-4 sm:grid-cols-2"
+          className={SETTINGS_ROWS}
           onSubmit={(event) => {
             event.preventDefault();
             save.mutate();
           }}
         >
-          <FormField label={t("keyId")} htmlFor="apns-key-id" description={t("keyIdHint")}>
+          <FormField
+            layout="row"
+            label={t("keyId")}
+            htmlFor="apns-key-id"
+            description={t("keyIdHint")}
+          >
             <Input
               value={keyId}
               onChange={(event) => setKeyId(event.target.value.toUpperCase())}
@@ -125,7 +132,12 @@ export function ApnsKeyCard() {
               autoComplete="off"
             />
           </FormField>
-          <FormField label={t("teamId")} htmlFor="apns-team-id" description={t("teamIdHint")}>
+          <FormField
+            layout="row"
+            label={t("teamId")}
+            htmlFor="apns-team-id"
+            description={t("teamIdHint")}
+          >
             <Input
               value={teamId}
               onChange={(event) => setTeamId(event.target.value.toUpperCase())}
@@ -133,7 +145,12 @@ export function ApnsKeyCard() {
               autoComplete="off"
             />
           </FormField>
-          <FormField label={t("topic")} htmlFor="apns-topic" description={t("topicHint")}>
+          <FormField
+            layout="row"
+            label={t("topic")}
+            htmlFor="apns-topic"
+            description={t("topicHint")}
+          >
             <Input
               value={topic}
               onChange={(event) => setTopic(event.target.value)}
@@ -142,7 +159,7 @@ export function ApnsKeyCard() {
               autoComplete="off"
             />
           </FormField>
-          <FormField label={t("environmentLabel")} htmlFor="apns-environment">
+          <FormField layout="row" label={t("environmentLabel")} htmlFor="apns-environment">
             <Select
               value={environment}
               onValueChange={(value) =>
@@ -158,12 +175,7 @@ export function ApnsKeyCard() {
               </SelectContent>
             </Select>
           </FormField>
-          <FormField
-            label={t("file")}
-            htmlFor="apns-file"
-            description={t("fileHint")}
-            className="sm:col-span-2"
-          >
+          <FormField label={t("file")} htmlFor="apns-file" description={t("fileHint")} layout="row">
             <Input
               type="file"
               accept=".p8"
@@ -173,7 +185,7 @@ export function ApnsKeyCard() {
               }}
             />
           </FormField>
-          <div className="flex gap-2 sm:col-span-2">
+          <div className="flex justify-end gap-2">
             <Button type="submit" disabled={busy || !complete}>
               {t("save")}
             </Button>
@@ -185,6 +197,6 @@ export function ApnsKeyCard() {
           </div>
         </form>
       ) : null}
-    </ListCard>
+    </ServiceCard>
   );
 }

@@ -21,8 +21,13 @@
 
 import { ROUTES } from "@/lib/constants";
 
+/** A locale path segment: `pl`, or a script-tagged one such as `zh-hans`. */
+const LOCALE_SEGMENT = String.raw`(?:[a-z]{2}(?:-[a-z]{4})?\/)?`;
+
 /** Matches `/invitations/<token>`, with or without a locale prefix. */
-const INVITATION_PATH = /^\/(?:[a-z]{2}\/)?invitations\/([A-Za-z0-9_-]+)\/?$/;
+const INVITATION_PATH = new RegExp(
+  String.raw`^\/${LOCALE_SEGMENT}invitations\/([A-Za-z0-9_-]+)\/?$`,
+);
 
 /**
  * The invitation token a path is pointing at, if it is a `/invitations/<token>` one.
@@ -64,7 +69,7 @@ export const INVITATION_FLOW_PARAM = "flow";
 const FLOW_ID = /^[0-9a-f]{32}$/;
 
 /** Matches the pending landing's path, with or without a locale prefix. */
-const PENDING_PATH = /^\/(?:[a-z]{2}\/)?invitations\/pending\/?$/;
+const PENDING_PATH = new RegExp(String.raw`^\/${LOCALE_SEGMENT}invitations\/pending\/?$`);
 
 /** Whether a value has the shape of a flow id; a cookie name is built from it. */
 export function isInvitationFlow(value: string | null | undefined): value is string {
@@ -91,7 +96,14 @@ export function pendingLandingFor(flow: string): string {
  */
 export function invitationFlowFrom(returnTo: string | null | undefined): string | null {
   if (!returnTo || !returnTo.startsWith("/") || returnTo.startsWith("//")) return null;
-  const url = new URL(returnTo, "http://placeholder.invalid");
+  let url: URL;
+  try {
+    url = new URL(returnTo, "http://placeholder.invalid");
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return null;
+  }
+  if (url.origin !== "http://placeholder.invalid") return null;
   if (!PENDING_PATH.test(url.pathname)) return null;
   const flow = url.searchParams.get(INVITATION_FLOW_PARAM);
   return isInvitationFlow(flow) ? flow : null;

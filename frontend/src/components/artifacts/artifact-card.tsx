@@ -1,15 +1,27 @@
 "use client";
 
+import { PhoneResourceRow, PhoneResourceIcon } from "@/components/ui/phone-resource-row";
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
+
+import { IconTooltip } from "@/components/ui/tooltip";
 import Link from "next/link";
-import { Archive, ArchiveRestore, Globe, MoreHorizontal, Trash2, Users } from "lucide-react";
+import {
+  Archive,
+  ArchiveRestore,
+  AppWindow,
+  Globe,
+  MoreHorizontal,
+  Trash2,
+  Users,
+} from "lucide-react";
 import { useFormatter, useTranslations } from "next-intl";
 
 import { ArtifactThumbnail } from "@/components/artifacts/artifact-thumbnail";
 import { LiveBadge } from "@/components/artifacts/live-badge";
-import { groupsLabel } from "@/components/sharing/audience-chip";
+import { groupsLabel, useAudienceAccess } from "@/components/sharing/audience-chip";
 import {
   Badge,
-  Card,
+  ResourceCard,
   DocPeek,
   DropdownMenu,
   DropdownMenuContent,
@@ -17,6 +29,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui";
+import { StatusRing } from "@/components/ui/status-ring";
 import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/utils";
 import type { Artifact } from "@/types/artifact";
@@ -34,8 +47,9 @@ export interface ArtifactCardActions {
  * so a report that has been through seven drafts looks it. Who can reach it is
  * never implicit: a badge for an organization-wide page and another for one with
  * a public link, because "who else is reading this" is the first thing to know
- * about a report before forwarding it. An archived page serves nothing, so it
- * says so instead of drawing a page that would not load.
+ * about a report before forwarding it. Whether it is served is the ring round
+ * the page, as on the agents gallery: green while it is, dashed once archived -
+ * and an archived page draws no page that would not load.
  *
  * The whole card is the link to the page and the menu sits outside it, for the
  * reason `AgentCard` gives. `actions` is passed only to a member who may change
@@ -51,6 +65,7 @@ export function ArtifactCard({
   busy?: boolean;
 }) {
   const t = useTranslations("artifacts");
+  const edit = useTranslations("appWorkspace");
   const ta = useTranslations("agents");
   const tc = useTranslations("common");
   const format = useFormatter();
@@ -58,10 +73,70 @@ export function ArtifactCard({
   const groups = artifact.shared_groups ?? [];
   const version = artifact.current_version?.number ?? 0;
   const archived = artifact.archived_at !== null;
+  const access = useAudienceAccess(artifact.visibility, groups);
+  const menu = actions && (
+    <DropdownMenu>
+      <IconTooltip label={ta("moreActionsFor", { name: artifact.title })}>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            aria-label={ta("moreActionsFor", { name: artifact.title })}
+            className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring pointer-events-auto -my-1.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2"
+          >
+            <MoreHorizontal className="h-4 w-4" />
+          </button>
+        </DropdownMenuTrigger>
+      </IconTooltip>
+      <DropdownMenuContent align="end">
+        {archived ? (
+          <DropdownMenuItem onSelect={actions.onRestore}>
+            <ArchiveRestore className="h-4 w-4" />
+            {t("unarchive")}
+          </DropdownMenuItem>
+        ) : (
+          <DropdownMenuItem onSelect={actions.onArchive}>
+            <Archive className="h-4 w-4" />
+            {t("archive")}
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuSeparator />
+        <DropdownMenuItem
+          className="text-destructive focus:text-destructive"
+          onSelect={actions.onDelete}
+        >
+          <Trash2 className="h-4 w-4" />
+          {ta("deletePermanently")}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+  if (usePhoneLayout()) {
+    return (
+      <PhoneResourceRow
+        name={artifact.title}
+        href={ROUTES.ARTIFACT_DETAIL(artifact.id)}
+        busy={busy}
+        actions={menu}
+        label={tc("openNamed", { name: artifact.title })}
+        avatar={
+          <StatusRing
+            tone={archived ? "off" : "live"}
+            label={archived ? t("archivedBadge") : version ? t("statusPublished") : edit("draft")}
+            shape="tile"
+          >
+            <PhoneResourceIcon>
+              <AppWindow />
+            </PhoneResourceIcon>
+          </StatusRing>
+        }
+        access={artifact.public_url ? { icon: Globe, label: t("publicBadge") } : access}
+      />
+    );
+  }
   return (
-    <Card
+    <ResourceCard
       className={cn(
-        "peek-card group hover:border-foreground/20 relative flex h-full flex-col overflow-hidden",
+        "peek-card group overflow-hidden p-0",
         busy && "pointer-events-none opacity-50",
       )}
     >
@@ -70,32 +145,36 @@ export function ArtifactCard({
         className="focus-visible:ring-ring absolute inset-0 rounded-2xl outline-none focus-visible:ring-2"
         aria-label={tc("openNamed", { name: artifact.title })}
       />
-      <DocPeek
-        sheets={version - 1}
-        badge={version > 0 ? t("versionBadge", { version }) : undefined}
-        className="pointer-events-none h-40"
-        paperClassName="p-0"
+      {/* Drawn inside the page's edge: the card clips anything outside it. */}
+      <StatusRing
+        tone={archived ? "off" : "live"}
+        label={archived ? t("archivedBadge") : version ? t("statusPublished") : edit("draft")}
+        shape="tile"
+        className="pointer-events-none flex w-full rounded-t-2xl rounded-b-none -outline-offset-2"
       >
-        {artifact.current_version !== null && !archived && (
-          <ArtifactThumbnail
-            artifactId={artifact.id}
-            title={artifact.title}
-            versionId={artifact.current_version.id}
-          />
-        )}
-      </DocPeek>
-      <div className="pointer-events-none relative flex flex-1 flex-col gap-1.5 p-4 pt-3.5">
-        <span className="text-foreground truncate text-sm font-medium">{artifact.title}</span>
+        <DocPeek
+          sheets={version - 1}
+          badge={version > 0 ? t("versionBadge", { version }) : edit("draft")}
+          className="h-40 w-full"
+          paperClassName="p-0"
+        >
+          {artifact.current_version !== null && !archived && (
+            <ArtifactThumbnail
+              artifactId={artifact.id}
+              title={artifact.title}
+              versionId={artifact.current_version.id}
+            />
+          )}
+        </DocPeek>
+      </StatusRing>
+      <div className="pointer-events-none relative flex flex-1 flex-col gap-1.5 p-5">
+        <span className="text-foreground line-clamp-2 text-base font-semibold break-words">
+          {artifact.title}
+        </span>
         <span className="text-muted-foreground block truncate font-mono text-xs">
           {artifact.name}
         </span>
-        <span className="flex flex-wrap items-center gap-1.5">
-          {archived && (
-            <Badge variant="outline" className="gap-1">
-              <Archive className="h-3 w-3" />
-              {t("archivedBadge")}
-            </Badge>
-          )}
+        <span className="mt-auto flex flex-wrap items-center gap-1.5 border-t pt-4">
           {artifact.environment_name !== null && (
             <Badge variant="outline" title={t("environmentBadge")} className="pointer-events-auto">
               {artifact.environment_name}
@@ -118,52 +197,21 @@ export function ArtifactCard({
             </Badge>
           )}
         </span>
-        <div className="mt-auto flex items-center justify-between gap-2 pt-1">
+        <div className="mt-2 flex items-center justify-between gap-2 pt-1">
           <span className="text-muted-foreground min-w-0 truncate text-xs">
-            {t("publishedVersion", {
-              version,
-              when: format.dateTime(new Date(artifact.published_at), {
-                dateStyle: "medium",
-                timeStyle: "short",
-              }),
-            })}
+            {version
+              ? t("publishedVersion", {
+                  version,
+                  when: format.dateTime(new Date(artifact.published_at), {
+                    dateStyle: "medium",
+                    timeStyle: "short",
+                  }),
+                })
+              : edit("draft")}
           </span>
-          {actions && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label={ta("moreActionsFor", { name: artifact.title })}
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring pointer-events-auto -my-1.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2"
-                >
-                  <MoreHorizontal className="h-4 w-4" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {archived ? (
-                  <DropdownMenuItem onSelect={actions.onRestore}>
-                    <ArchiveRestore className="h-4 w-4" />
-                    {t("unarchive")}
-                  </DropdownMenuItem>
-                ) : (
-                  <DropdownMenuItem onSelect={actions.onArchive}>
-                    <Archive className="h-4 w-4" />
-                    {t("archive")}
-                  </DropdownMenuItem>
-                )}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  className="text-destructive focus:text-destructive"
-                  onSelect={actions.onDelete}
-                >
-                  <Trash2 className="h-4 w-4" />
-                  {ta("deletePermanently")}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
+          {menu}
         </div>
       </div>
-    </Card>
+    </ResourceCard>
   );
 }

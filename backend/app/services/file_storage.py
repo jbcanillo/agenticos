@@ -19,10 +19,10 @@ import re
 import shutil
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import IO, TYPE_CHECKING, Any, BinaryIO
 
 from app.core.blocking import (
     create_cancel_safe,
@@ -220,6 +220,7 @@ _EXTENSION_TO_FORMAT = {
 }
 
 _FORMAT_TO_MIME = {
+    "binary": "application/octet-stream",
     "png": "image/png",
     "jpeg": "image/jpeg",
     "gif": "image/gif",
@@ -238,6 +239,10 @@ _FORMAT_TO_MIME = {
     "zip": _ZIP_MIME,
     "targz": _GZIP_MIME,
 }
+
+BINARY_FILE_TYPE = "binary"
+"""The `file_type` of a file accepted by `CHAT_EXTRA_UPLOAD_EXTENSIONS`: stored, and read
+by nothing - an agent with a workspace opens it with its own tools (#3986)."""
 
 ARCHIVE_FILE_TYPE = "archive"
 """The `file_type` of a `.zip` or `.tar.gz`, which is unpacked rather than written (#2479)."""
@@ -260,6 +265,7 @@ _FORMAT_TO_FILE_TYPE = {
     "msg": "email",
     "zip": ARCHIVE_FILE_TYPE,
     "targz": ARCHIVE_FILE_TYPE,
+    "binary": BINARY_FILE_TYPE,
     "text": "text",
 }
 
@@ -280,14 +286,101 @@ _EXTENSION_TO_TEXT_MIME = {
     "yml": "text/x-yaml",
 }
 
+# Source code, logs and line-oriented data: text to every reader, stored as
+# `text/plain` unless the caller declared an accepted text type. A developer's
+# attachment is as often a `.log`, a `.jsonl` or a `.cpp` as a PDF, and these were
+# refused at upload before they could reach a workspace (#3986).
+_PLAIN_TEXT_EXTENSIONS = {
+    "markdown",
+    "ts",
+    "tsx",
+    "toml",
+    "sql",
+    "sh",
+    "log",
+    "jsonl",
+    "ndjson",
+    "tsv",
+    "ini",
+    "cfg",
+    "conf",
+    "properties",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "cxx",
+    "hpp",
+    "hh",
+    "m",
+    "mm",
+    "cs",
+    "go",
+    "rs",
+    "java",
+    "kt",
+    "kts",
+    "scala",
+    "swift",
+    "rb",
+    "php",
+    "pl",
+    "lua",
+    "r",
+    "dart",
+    "jsx",
+    "mjs",
+    "cjs",
+    "vue",
+    "svelte",
+    "bash",
+    "zsh",
+    "fish",
+    "ps1",
+    "bat",
+    "proto",
+    "graphql",
+    "gql",
+    "tf",
+    "hcl",
+    "diff",
+    "patch",
+    "tex",
+    "bib",
+    "rst",
+    "adoc",
+    "srt",
+    "vtt",
+    "gradle",
+    "lock",
+}
+
 # Every extension the allowlist accepts, so a browser that sends
 # `application/octet-stream` (or nothing) for a file it cannot type is validated
 # on the extension instead (#1591, §2.3).
 ALLOWED_EXTENSIONS = (
-    set(_EXTENSION_TO_FORMAT)
-    | set(_EXTENSION_TO_TEXT_MIME)
-    | {"markdown", "ts", "tsx", "toml", "sql", "sh"}
+    set(_EXTENSION_TO_FORMAT) | set(_EXTENSION_TO_TEXT_MIME) | _PLAIN_TEXT_EXTENSIONS
 )
+
+
+def extra_upload_extensions() -> frozenset[str]:
+    """The operator's `CHAT_EXTRA_UPLOAD_EXTENSIONS`, minus any the built-in formats claim.
+
+    A built-in extension keeps its own reader: listing `pdf` here does not turn PDFs
+    into unread files.
+    """
+    listed = (
+        part.strip().lower().lstrip(".")
+        for part in settings.CHAT_EXTRA_UPLOAD_EXTENSIONS.split(",")
+    )
+    return frozenset(ext for ext in listed if ext and ext not in ALLOWED_EXTENSIONS)
+
+
+def is_accepted_extension(filename: str) -> bool:
+    """Whether a chat takes a file of this name whatever type it was declared as."""
+    extension = file_extension(filename)
+    return extension in ALLOWED_EXTENSIONS or extension in extra_upload_extensions()
+
 
 _GENERIC_MIME_TYPES = {"", "application/octet-stream"}
 
@@ -327,6 +420,8 @@ def resolve_format(mime_type: str | None, filename: str) -> str:
     fmt = _EXTENSION_TO_FORMAT.get(extension)
     if fmt is not None:
         return fmt
+    if extension in extra_upload_extensions():
+        return "binary"
     # An archive type names the format only where the name names none we know:
     # `notes.txt` sent as `application/zip` is still the text file it says it is.
     archive = _ARCHIVE_MIME_TO_FORMAT.get(normalized)
@@ -545,7 +640,7 @@ def _open_at(file_path: Path, start: int) -> BinaryIO:
     return handle
 
 
-async def _read_span(handle: BinaryIO, length: int) -> AsyncIterator[bytes]:
+async def _read_span(handle: BinaryIO, length: int) -> AsyncGenerator[bytes]:
     """`length` bytes from an open file, a chunk at a time, closing it however
     the iteration ends - a player that seeks away abandons the stream mid-way."""
     remaining = length
@@ -566,6 +661,27 @@ class BaseFileStorage(ABC):
     @abstractmethod
     async def save(self, user_id: str, filename: str, data: bytes) -> str:
         """Save file and return storage path/key."""
+
+    @abstractmethod
+    async def save_stream(self, user_id: str, filename: str, source: IO[bytes]) -> str:
+        """Save a seekable stream without loading the complete object into memory.
+
+        Reads from the current position. The caller keeps ownership of `source`
+        and must keep it open until this method completes, including cancellation
+        cleanup. Returns the same opaque storage path as `save`.
+        """
+
+    async def save_stream_at(self, storage_path: str, source: IO[bytes]) -> None:
+        """Write a seekable stream at a uniquely reserved, journaled path.
+
+        The caller must reserve a fresh path before writing and own its cleanup.
+        No other writer may use it. Cancellation removes this writer's object;
+        process termination is recovered through the caller's persisted prefix.
+        The stream remains caller-owned, as with `save_stream`.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot stream to a caller-chosen path"
+        )  # pragma: no cover - both supported backends implement it
 
     @abstractmethod
     async def load(self, storage_path: str) -> bytes:
@@ -624,7 +740,7 @@ class BaseFileStorage(ABC):
             f"{type(self).__name__} cannot delete a prefix"
         )  # pragma: no cover - every backend in this codebase implements it
 
-    async def open_stream(self, storage_path: str) -> AsyncIterator[bytes]:
+    async def open_stream(self, storage_path: str) -> AsyncGenerator[bytes]:
         """The file's bytes in chunks, for a caller that must not hold it whole.
 
         The default reads it whole and yields one chunk, which is right for a
@@ -641,7 +757,7 @@ class BaseFileStorage(ABC):
         """
         data = await self.load(storage_path)
 
-        async def _one() -> AsyncIterator[bytes]:
+        async def _one() -> AsyncGenerator[bytes]:
             yield data
 
         return _one()
@@ -663,7 +779,7 @@ class BaseFileStorage(ABC):
             f"{type(self).__name__} cannot measure a file"
         )  # pragma: no cover - every backend in this codebase implements it
 
-    async def open_range(self, storage_path: str, start: int, end: int) -> AsyncIterator[bytes]:
+    async def open_range(self, storage_path: str, start: int, end: int) -> AsyncGenerator[bytes]:
         """Bytes `start` to `end` of the file, inclusive, in bounded chunks.
 
         The read a media player's `Range` request needs (#2310). A generated
@@ -751,6 +867,34 @@ class LocalFileStorage(BaseFileStorage):
         await write_bytes_cancel_safe(file_path, data)
         return f"{safe_user}/{storage_name}"
 
+    async def save_stream(self, user_id: str, filename: str, source: IO[bytes]) -> str:
+        safe_owner = _sanitize_filename(user_id)
+        path = f"{safe_owner}/{make_storage_filename(filename)}"
+        await self.save_stream_at(path, source)
+        return path
+
+    async def save_stream_at(self, storage_path: str, source: IO[bytes]) -> None:
+        destination = self._resolve_safe_path(storage_path)
+        await create_cancel_safe(
+            self._copy_stream_blocking,
+            partial(destination.unlink, missing_ok=True),
+            destination,
+            source,
+        )
+
+    @staticmethod
+    def _copy_stream_blocking(destination: Path, source: IO[bytes]) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        created = False
+        try:
+            with destination.open("xb") as target:
+                created = True
+                shutil.copyfileobj(source, target, length=STREAM_CHUNK_BYTES)
+        except BaseException:
+            if created:
+                destination.unlink(missing_ok=True)
+            raise
+
     async def save_at(self, storage_path: str, data: bytes) -> None:
         file_path = self._resolve_safe_path(storage_path)
         await run_blocking(self._write_at_blocking, file_path, data)
@@ -805,7 +949,10 @@ class LocalFileStorage(BaseFileStorage):
         file_path = self._resolve_safe_path(storage_path)
         return await run_blocking(os.path.getsize, file_path)
 
-    async def open_range(self, storage_path: str, start: int, end: int) -> AsyncIterator[bytes]:
+    async def open_stream(self, storage_path: str) -> AsyncGenerator[bytes]:
+        return await self.open_range(storage_path, 0, await self.size(storage_path) - 1)
+
+    async def open_range(self, storage_path: str, start: int, end: int) -> AsyncGenerator[bytes]:
         """The span off disk, a chunk at a time, on the file pool."""
         file_path = self._resolve_safe_path(storage_path)
         handle = await run_blocking(_open_at, file_path, start)
@@ -840,6 +987,28 @@ class LocalFileStorage(BaseFileStorage):
         except ValueError:
             return None
         return file_path if file_path.exists() else None
+
+
+class _BorrowedUploadStream:
+    """The S3 transfer may close its handle, while the caller owns the source."""
+
+    def __init__(self, source: IO[bytes]) -> None:
+        self.source = source
+
+    def read(self, size: int = -1) -> bytes:
+        return self.source.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self.source.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self.source.tell()
+
+    def seekable(self) -> bool:
+        return self.source.seekable()
+
+    def close(self) -> None:
+        """Release only the borrowed handle; the original stream remains owned."""
 
 
 class S3FileStorage(BaseFileStorage):
@@ -923,6 +1092,30 @@ class S3FileStorage(BaseFileStorage):
         # somebody goes looking (#1108's failure in a bucket).
         await create_cancel_safe(self._put_blocking, partial(self._delete_blocking, key), key, data)
         return storage_path
+
+    async def save_stream(self, user_id: str, filename: str, source: IO[bytes]) -> str:
+        path = f"{_sanitize_filename(user_id)}/{make_storage_filename(filename)}"
+        await self.save_stream_at(path, source)
+        return path
+
+    async def save_stream_at(self, storage_path: str, source: IO[bytes]) -> None:
+        key = self._key(storage_path)
+        await create_cancel_safe(
+            self._upload_stream_blocking, partial(self._delete_blocking, key), key, source
+        )
+
+    def _upload_stream_blocking(self, key: str, source: IO[bytes]) -> None:
+        from boto3.s3.transfer import TransferConfig
+
+        # s3transfer owns/closes its input wrapper. It must not take ownership
+        # of the caller's temporary archive, which is reused for verification.
+        self.client.upload_fileobj(
+            _BorrowedUploadStream(source),
+            self.bucket,
+            key,
+            ExtraArgs=self._encryption(),
+            Config=TransferConfig(use_threads=False, multipart_chunksize=8 * 1024 * 1024),
+        )
 
     def _put_blocking(self, key: str, data: bytes) -> None:
         self.client.put_object(Bucket=self.bucket, Key=key, Body=data, **self._encryption())
@@ -1019,7 +1212,7 @@ class S3FileStorage(BaseFileStorage):
             return False
         return await run_blocking(self._head_blocking, key) is not None
 
-    async def open_stream(self, storage_path: str) -> AsyncIterator[bytes]:
+    async def open_stream(self, storage_path: str) -> AsyncGenerator[bytes]:
         """One object, in bounded chunks, never held whole in this process.
 
         A knowledge-base document can be 50 MB, and the route serving it has no
@@ -1040,7 +1233,7 @@ class S3FileStorage(BaseFileStorage):
             raise FileNotFoundError(f"File not found: {key}")
         return length
 
-    async def open_range(self, storage_path: str, start: int, end: int) -> AsyncIterator[bytes]:
+    async def open_range(self, storage_path: str, start: int, end: int) -> AsyncGenerator[bytes]:
         """A ranged `GetObject`, read in bounded chunks.
 
         The store sends only the span, so neither the object nor the part of it
@@ -1064,7 +1257,7 @@ class S3FileStorage(BaseFileStorage):
             raise
         return response["Body"]
 
-    async def _chunks(self, body: Any) -> AsyncIterator[bytes]:
+    async def _chunks(self, body: Any) -> AsyncGenerator[bytes]:
         """Read the open body a chunk at a time, on the file pool.
 
         `body.read(n)` is a blocking socket read, so it belongs off the loop for

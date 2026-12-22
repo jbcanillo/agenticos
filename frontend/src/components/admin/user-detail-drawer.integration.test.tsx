@@ -71,6 +71,7 @@ function mount(user: AdminUser = USER) {
       onUpdate={update}
       onDelete={vi.fn()}
       onImpersonate={impersonate}
+      onEmailConfirmation={emailConfirmation}
     />,
     { wrapper },
   );
@@ -79,6 +80,7 @@ function mount(user: AdminUser = USER) {
 const update = vi.fn();
 const openChange = vi.fn();
 const impersonate = vi.fn();
+const emailConfirmation = vi.fn();
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -142,11 +144,13 @@ describe("what the drawer answers", () => {
   });
 });
 
-describe("the three privileged actions", () => {
+describe("account actions", () => {
   it("asks before suspending, and names what happens", async () => {
     mount();
     await screen.findByText("Acme");
-
+    expect(screen.queryByRole("button", { name: "Suspend" })).toBeNull();
+    await userEvent.click(screen.getByRole("tab", { name: "Account actions" }));
+    expect(screen.getByText(/signed out immediately/)).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: /Suspend/ }));
 
     const dialog = await screen.findByRole("alertdialog");
@@ -157,21 +161,39 @@ describe("the three privileged actions", () => {
     await waitFor(() => expect(update).toHaveBeenCalledWith("u-1", { is_active: false }));
   });
 
-  it("asks before granting deployment administration", async () => {
-    mount();
-    await screen.findByText("Acme");
+  it.each([
+    {
+      admin: false,
+      command: "agenticos cmd create-app-admin EMAIL",
+      hint: /To grant deployment admin/,
+    },
+    {
+      admin: true,
+      command: "agenticos cmd create-app-admin EMAIL --revoke",
+      hint: /To revoke deployment admin/,
+    },
+  ])(
+    "shows CLI guidance for is_app_admin=$admin without offering a privilege change",
+    async ({ admin, command, hint }) => {
+      mount({ ...USER, is_app_admin: admin });
+      await screen.findByText("Acme");
+      expect(Boolean(screen.queryByText("Deployment admin"))).toBe(admin);
+      await userEvent.click(screen.getByRole("tab", { name: "Account actions" }));
 
-    await userEvent.click(screen.getByRole("button", { name: /Promote|admin/i }));
-
-    const dialog = await screen.findByRole("alertdialog");
-    expect(within(dialog).getByText(/every permission in every organization/)).toBeVisible();
-  });
+      expect(screen.queryByRole("button", { name: /deployment admin/i })).toBeNull();
+      expect(screen.getByText(hint)).toBeVisible();
+      expect(screen.getByRole("code").textContent).toBe(command);
+      expect(update).not.toHaveBeenCalled();
+      expect(apiClient.patch).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not ask before reactivating, which gives access back", async () => {
     // The recoverable direction. A confirmation on the button that undoes one
     // is a question about nothing.
     mount({ ...USER, is_active: false });
     await screen.findByText("Acme");
+    await userEvent.click(screen.getByRole("tab", { name: "Account actions" }));
 
     await userEvent.click(screen.getByRole("button", { name: /Reactivate/i }));
 
@@ -189,8 +211,9 @@ describe("acting as the person", () => {
     impersonate.mockResolvedValue(true);
     mount();
     await screen.findByText("Acme");
+    await userEvent.click(screen.getByRole("tab", { name: "Account actions" }));
 
-    await userEvent.click(screen.getByRole("button", { name: "Impersonate" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open as user" }));
 
     await waitFor(() => expect(impersonate).toHaveBeenCalledWith("u-1"));
     expect(writeText).not.toHaveBeenCalled();
@@ -202,10 +225,41 @@ describe("acting as the person", () => {
     impersonate.mockResolvedValue(false);
     mount();
     await screen.findByText("Acme");
+    await userEvent.click(screen.getByRole("tab", { name: "Account actions" }));
 
-    await userEvent.click(screen.getByRole("button", { name: "Impersonate" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open as user" }));
 
     await waitFor(() => expect(impersonate).toHaveBeenCalledWith("u-1"));
     expect(openChange).not.toHaveBeenCalled();
+  });
+});
+
+describe("whether the address is confirmed", () => {
+  it("marks an unconfirmed address confirmed without asking", async () => {
+    mount({ ...USER, email_verified_at: null });
+
+    expect(screen.getByText("Not confirmed yet")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Mark address confirmed" }));
+
+    expect(emailConfirmation).toHaveBeenCalledWith("u-1", true);
+  });
+
+  it("asks before marking a confirmed address unconfirmed, and says what follows", async () => {
+    mount({ ...USER, email_verified_at: "2026-07-02T10:00:00Z" });
+
+    expect(screen.getByText(/^Confirmed /)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Mark address unconfirmed" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent("Mark ada@example.com unconfirmed?");
+    expect(dialog).toHaveTextContent(/first confirmation of the address/);
+    expect(emailConfirmation).not.toHaveBeenCalled();
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Mark address unconfirmed" }));
+    expect(emailConfirmation).toHaveBeenCalledWith("u-1", false);
+  });
+
+  it("says nothing about an address whose state the list did not carry", () => {
+    mount();
+    expect(screen.queryByRole("button", { name: /Mark address/ })).toBeNull();
   });
 });

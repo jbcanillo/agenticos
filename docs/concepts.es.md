@@ -1,5 +1,5 @@
 ---
-source_sha: "419bd9ea9a93"
+source_sha: "57e1e8a06c52"
 ---
 
 # Conceptos { #concepts }
@@ -35,6 +35,12 @@ o una acción del servidor lo cambió, el guardado se pausa y los cambios
 locales permanecen en pantalla. Copia lo que quieras conservar antes de
 elegir **Recargar el último draft**. Después aplica esos cambios a la versión
 actual; un guardado obsoleto no puede sobrescribirla.
+
+En un agent publicado con cambios en el borrador, elige **Más → Descartar
+borrador** para volver a la última versión publicada. Se descartan los cambios
+sin publicar, sin crear una versión ni cambiar ningún entorno. Si llega otra
+edición o publicación antes de confirmar, se rechaza la operación. Si el agent
+nunca se ha publicado, no hay una versión a la que volver.
 
 El spec cumple dos reglas, y son las que lo hacen útil.
 
@@ -83,6 +89,41 @@ El spec cumple dos reglas, y son las que lo hacen útil.
     importar uno deja las categories y los tags existentes del destino sin cambios
     (el fichero no lleva ninguno, así que ni los borra ni los sobrescribe), y solo
     un clon arranca sin tags.
+
+## Exportación e importación { #export-and-import }
+
+En el menú de acciones del agente, **Exportar agente** permite elegir las
+definiciones y los contenidos vinculados. YAML y JSON contienen configuraciones
+pequeñas; ZIP guarda el texto de Context y los archivos de Skills como recursos
+verificados del archivo. **Importar agente**, en el catálogo, revisa las
+dependencias antes de crear un borrador. Para cada una, elige crear una copia,
+utilizar un recurso existente u omitirla. Los recursos existentes nunca se
+sobrescriben. Omitir una dependencia elimina sus vínculos del borrador.
+
+Actualmente se copian Context, versiones exactas y forks de Skills, perfiles de
+modelo y configuraciones MCP privadas desactivadas. Las bases de conocimiento,
+las conexiones sandbox y los secretos de Vault permanecen como referencias que
+requieren elegir un destino. No se transfieren valores secretos, consentimientos
+OAuth, permisos compartidos ni publicaciones activas. Las URL con parámetros
+opacos y las cabeceras de transporte personalizadas también requieren
+configuración en el destino. Revisa las instrucciones y los archivos antes de
+compartir una exportación.
+
+Las configuraciones de texto tienen un límite de 4 MiB. Los ZIP admiten 512 MiB
+comprimidos, 2 GiB descomprimidos, un manifiesto de 4 MiB y 16 MiB por recurso de
+texto. La preparación del ZIP y la aplicación revisada se ejecutan como trabajos
+duraderos del worker. Las cargas, los archivos privados y los registros de
+transferencia caducan a las 24 horas; el worker los elimina. La API permite
+consultar la misma operación después de una interrupción.
+
+La consola restaura
+el mismo traslado al recargar para su propietario conectado y organización.
+Selecciona el ZIP original de nuevo para reiniciar una carga interrumpida; el
+tamaño declarado se conserva separado del progreso. Descartar un traslado
+inactivo libera inmediatamente su plaza y deja sus archivos para la limpieza
+de operaciones caducadas. Los trabajos en cola o en ejecución deben terminar
+primero; los recursos ya importados permanecen disponibles. Importar nunca publica,
+ejecuta un agente ni inicia una indexación de conocimiento de pago.
 
 ## Versión { #version }
 
@@ -259,9 +300,9 @@ distinguir un run desatendido del de una persona. Cada disparo es su propio run
 en Activity, y sus respuestas se acumulan en una única conversación de registro
 que el trigger abre una vez — de forma anticipada, en el momento en que se crea
 el trigger, así que es un elemento en el que puedes pulsar antes de que se haya
-disparado nunca. Un trigger también puede publicar cada respuesta en un canal o
-chat de grupo de Teams en el que esté el bot de su organización
-([Microsoft Teams](channels.md#microsoft-teams)).
+disparado nunca. Un trigger también puede hacer que el bot de Teams de su agente
+publique cada respuesta en un canal de equipo, o en un chat de grupo en el que esté
+quien lo creó ([Microsoft Teams](channels.md#microsoft-teams)).
 
 ### Dos formas de disparar { #two-ways-to-fire }
 
@@ -350,6 +391,19 @@ correctamente:
 | `loop_stopped`      | siguió repitiendo las mismas llamadas tras el aviso y se [detuvo](governance.md#step-limits)                                                                       |
 | `cancelled`         | se detuvo: el botón de parar del compositor, un socket que se fue, una delegación cancelada desde arriba. En todas las superficies, no solo en la de streaming     |
 | `awaiting_approval` | quedó aparcado en una aprobación, y es **reanudable** — su historial de mensajes está guardado, así que la decisión se aplica a la conversación a la que pertenece |
+
+Un run con estado `completed` aún puede llevar un **motivo parcial**: su respuesta
+no es todo lo que se pidió. Los motivos, por orden de precedencia:
+
+| Motivo parcial | El run se completó, pero |
+|---|---|
+| `request_limit` | alcanzó su límite de pasos y respondió con lo que tenía |
+| `tool_calls_limit` | alcanzó su presupuesto de llamadas a herramientas y respondió con lo que tenía |
+| `goal_unmet` | la [comprobación de finalización](reference/capabilities.md#completion-check) nunca aceptó la respuesta |
+| `unverified` | la respuesta no está comprobada: las ediciones no se probaron o el juez no pudo ejecutarse |
+
+La consola lo muestra como una insignia **Partial**. Es una marca sobre un run
+completado, no un estado propio.
 
 Un run que se aparca _dentro de una delegación_ guarda un nivel por agent, cada
 uno con su propia conversación, así que aprobar continúa el delegado que se paró
@@ -477,6 +531,15 @@ Una petición que **falló** es una entrada más de esa cascada, con streaming o
 provider pone la URL que falla — y por tanto una clave en su query string — en
 esa cadena.
 
+Una respuesta cuyo stream **terminó antes del evento final del provider** se marca
+como `incomplete`. El run actúa sobre ella como si estuviera entera, y su estado
+dice completado, así que esta marca es donde se ve una respuesta cortada. Cada
+entrada indica además el paso de la petición al que respondió y qué intento fue.
+Cuando un fallback o un reintento probó el paso antes, la entrada enumera esos
+intentos — el modelo, si lanzó una excepción o su respuesta fue rechazada, y la
+clase de la excepción — y una respuesta que un intento posterior reemplazó se marca
+como `replaced`.
+
 ---
 
 ## Tres más, porque se confunden con facilidad { #three-more-because-they-are-easy-to-confuse }
@@ -570,6 +633,10 @@ Un tercer tipo se sitúa por debajo del inline: un **especialista dinámico**,
 inventado por el modelo en tiempo de ejecución bajo
 [`allow_dynamic`](reference/capabilities.md#delegation).
 
+El encargo que el modelo escribe para él llega al especialista como la petición del
+usuario, por debajo de las instrucciones propias de la plataforma, nunca como su prompt
+del sistema ([autoridad de las instrucciones](security.md#instruction-authority)).
+
 Es un especialista que ni siquiera está escrito en el spec de un padre, y no se
 persiste en ninguna parte — guardar uno significaría publicar un agent, y
 publicar es una acción de una persona.
@@ -619,6 +686,20 @@ una actualización silenciosa es peor que un rechazo porque nadie se entera.
 El coste de eso se paga en el Builder, que compara cada pin con lo que el
 delegado publica ahora y ofrece moverlo.
 
+El diálogo de publicación muestra los agentes que tienen fijada una versión
+del agente que vas a publicar. Selecciona los llamadores que quieras pasar a
+la nueva versión. El sistema vuelve a publicarlos en la misma transacción y
+fija la nueva versión también en sus borradores. Los llamadores que no puedes
+volver a publicar conservan la versión que tenían fijada. De los que no
+puedes ver, el diálogo solo muestra el número.
+
+Por la API,
+`GET /api/v1/agents/{agent_id}/callers` los enumera, y `update_callers` en
+`POST /api/v1/agents/{agent_id}/publish` nombra los que se mueven. Si uno se
+niega, no se publica nada. Un llamador cuyo entorno predeterminado está fijado
+recibe una versión nueva, pero ese entorno se queda donde estaba, igual que en
+cualquier otra publicación.
+
 Mira la [capability `subagents`](reference/capabilities.md#delegation) para los
 techos y las tools, y
 [Permisos](permissions.md#delegation-is-not-a-privilege-boundary) para quién
@@ -630,7 +711,7 @@ puede delegar en qué.
 
 La calificación, la generación de casos y las propuestas de mejora utilizan ayudantes definidos en código. Se configuran en el dataset y no aparecen como agents que crear o editar en el catálogo. Architect y los asistentes de AgenticOS siguen siendo agents normales del producto.
 
-**Grading** elige el modelo, las instrucciones, los criterios y el umbral. **Settings** elige modelos e instrucciones para generación y mejora, con el mismo selector y editor Markdown que Agent Builder. Las instrucciones iniciales vienen del código. Los cambios requieren `datasets:edit`; añadir un modelo también requiere `connections:manage`.
+**Grading** elige el modelo, las instrucciones, los criterios y el umbral. **Settings** elige modelos e instrucciones para generación y mejora, con el mismo selector y editor Markdown que Agent Builder. Las instrucciones iniciales vienen del código. Los cambios requieren `datasets:edit`; añadir un modelo también requiere `models:manage`.
 
 Las generaciones, solicitudes de autoría y sesiones de mejora conservan el modelo y las instrucciones de su inicio. Los cambios afectan a trabajos posteriores. Las identidades históricas y versiones publicadas se mantienen para atribución, budgets y pins antiguos; no consumen el cupo de agents de usuario.
 

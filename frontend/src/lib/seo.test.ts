@@ -11,6 +11,42 @@ import { OG_LOCALE, SITE, pageMetadata, siteOrigin } from "./seo";
  * two locales claiming the same URL.
  */
 describe("pageMetadata", () => {
+  it("keeps Vietnamese canonical URLs and Open Graph language together", () => {
+    const meta = pageMetadata({
+      title: "Điều khoản",
+      description: "…",
+      path: "/legal/terms",
+      locale: "vi",
+    });
+    expect(meta.openGraph?.locale).toBe("vi_VN");
+    expect(meta.alternates?.canonical).toBe(`${siteOrigin()}/vi/legal/terms`);
+    expect(meta.openGraph?.alternateLocale).not.toContain("vi_VN");
+    expect(meta.openGraph?.alternateLocale).toContain("en_US");
+  });
+  it("keeps Simplified Chinese canonical URLs and Open Graph language together", () => {
+    const meta = pageMetadata({
+      title: "条款",
+      description: "…",
+      path: "/legal/terms",
+      locale: "zh-hans",
+    });
+    expect(meta.openGraph?.locale).toBe("zh_CN");
+    expect(meta.alternates?.canonical).toBe(`${siteOrigin()}/zh-hans/legal/terms`);
+    expect(meta.openGraph?.alternateLocale).not.toContain("zh_CN");
+    expect(meta.openGraph?.alternateLocale).toContain("en_US");
+  });
+  it("keeps Traditional Chinese canonical URLs and Open Graph language together", () => {
+    const meta = pageMetadata({
+      title: "條款",
+      description: "…",
+      path: "/legal/terms",
+      locale: "zh-hant",
+    });
+    expect(meta.openGraph?.locale).toBe("zh_TW");
+    expect(meta.alternates?.canonical).toBe(`${siteOrigin()}/zh-hant/legal/terms`);
+    expect(meta.openGraph?.alternateLocale).not.toContain("zh_TW");
+    expect(meta.openGraph?.alternateLocale).toContain("zh_CN");
+  });
   it("uses the Turkish Open Graph locale for Turkish pages", () => {
     const meta = pageMetadata({
       title: "Koşullar",
@@ -38,6 +74,13 @@ describe("pageMetadata", () => {
       pl: `${siteOrigin()}/pl/legal/terms`,
       de: `${siteOrigin()}/de/legal/terms`,
       tr: `${siteOrigin()}/tr/legal/terms`,
+      fr: `${siteOrigin()}/fr/legal/terms`,
+      nl: `${siteOrigin()}/nl/legal/terms`,
+      pt: `${siteOrigin()}/pt/legal/terms`,
+      uk: `${siteOrigin()}/uk/legal/terms`,
+      vi: `${siteOrigin()}/vi/legal/terms`,
+      "zh-hans": `${siteOrigin()}/zh-hans/legal/terms`,
+      "zh-hant": `${siteOrigin()}/zh-hant/legal/terms`,
     });
   });
 
@@ -50,6 +93,13 @@ describe("pageMetadata", () => {
       pl: `${siteOrigin()}/pl`,
       de: `${siteOrigin()}/de`,
       tr: `${siteOrigin()}/tr`,
+      fr: `${siteOrigin()}/fr`,
+      nl: `${siteOrigin()}/nl`,
+      pt: `${siteOrigin()}/pt`,
+      uk: `${siteOrigin()}/uk`,
+      vi: `${siteOrigin()}/vi`,
+      "zh-hans": `${siteOrigin()}/zh-hans`,
+      "zh-hant": `${siteOrigin()}/zh-hant`,
     });
   });
 
@@ -112,7 +162,18 @@ describe("pageMetadata", () => {
     const meta = pageMetadata({ title: "Regulamin", description: "…", locale: "pl" });
 
     expect(meta.openGraph?.locale).toBe(OG_LOCALE.pl);
-    expect(meta.openGraph?.alternateLocale).toEqual([OG_LOCALE.en, OG_LOCALE.de, OG_LOCALE.tr]);
+    expect(meta.openGraph?.alternateLocale).toEqual([
+      OG_LOCALE.en,
+      OG_LOCALE.de,
+      OG_LOCALE.tr,
+      OG_LOCALE.fr,
+      OG_LOCALE.nl,
+      OG_LOCALE.pt,
+      OG_LOCALE.uk,
+      OG_LOCALE.vi,
+      OG_LOCALE["zh-hans"],
+      OG_LOCALE["zh-hant"],
+    ]);
   });
 
   it("falls back to the dynamic OG image, and takes an override", () => {

@@ -75,6 +75,7 @@ from app.services.channels.base import (
     thread_key,
 )
 from app.services.channels.exceptions import ChannelNotConfigured
+from app.services.channels.i18n import phrase
 from app.services.channels.webhooks import inbound_actions_url, inbound_dialogs_url, sign_press
 
 
@@ -490,8 +491,14 @@ class MattermostAdapter(ChannelAdapter):
             }
             for index, (label, value) in enumerate(
                 (
-                    (":+1: Helpful", feedback_value(run_id, helpful=True)),
-                    (":-1: Not helpful", feedback_value(run_id, helpful=False)),
+                    (
+                        f":+1: {phrase('feedback.helpful', msg.locale)}",
+                        feedback_value(run_id, helpful=True),
+                    ),
+                    (
+                        f":-1: {phrase('feedback.not_helpful', msg.locale)}",
+                        feedback_value(run_id, helpful=False),
+                    ),
                 )
             )
         ]
@@ -533,15 +540,20 @@ class MattermostAdapter(ChannelAdapter):
             response.raise_for_status()
 
     async def acknowledge_message(
-        self, bot_token: str, incoming: IncomingMessage, reaction: str
+        self,
+        bot_token: str,
+        incoming: IncomingMessage,
+        reaction: str,
+        *,
+        api_base_url: str | None = None,
     ) -> None:
         """React to the question with the bot's chosen emoji, as the bot (#2084)."""
-        base_url = self._base_urls.get(incoming.bot_id)
+        base_url = (api_base_url or self._base_urls.get(incoming.bot_id) or "").rstrip("/")
         if not base_url or not incoming.message_id:
             return
-        own = self._own_ids.get(incoming.bot_id) or await self._own_user_id(
-            incoming.bot_id, bot_token
-        )
+        # A durable message runs in a worker that may never own this bot's stream.
+        # Resolve identity from the current token as well, including after rotation.
+        own = await self._own_user_id(incoming.bot_id, bot_token, api_base_url=base_url)
         if own is None:
             return
         async with self._client() as client:
@@ -565,11 +577,11 @@ class MattermostAdapter(ChannelAdapter):
             return
         dialog = {
             "callback_id": FEEDBACK_DIALOG,
-            "title": "What was wrong?",
-            "submit_label": "Send",
+            "title": phrase("feedback.what_was_wrong", press.locale),
+            "submit_label": phrase("feedback.send", press.locale),
             "elements": [
                 {
-                    "display_name": "Tell the agent's builders",
+                    "display_name": phrase("feedback.tell_builders", press.locale),
                     "name": "comment",
                     "type": "textarea",
                     "max_length": 2000,
@@ -1319,7 +1331,9 @@ class MattermostAdapter(ChannelAdapter):
             ),
         )
 
-    async def _own_user_id(self, bot_id: str, bot_token: str) -> str | None:
+    async def _own_user_id(
+        self, bot_id: str, bot_token: str, *, api_base_url: str | None = None
+    ) -> str | None:
         """Which Mattermost account this bot *is*, so a mention of it is legible.
 
         Resolved once per stream session rather than per message, and stored beside
@@ -1328,7 +1342,7 @@ class MattermostAdapter(ChannelAdapter):
         is the behaviour a bot had before this existed - answering too much is a
         worse failure than answering too little only where somebody chose it.
         """
-        base_url = self._base_urls.get(bot_id)
+        base_url = api_base_url or self._base_urls.get(bot_id)
         if not base_url:
             return None
         try:
@@ -1638,7 +1652,9 @@ class MattermostAdapter(ChannelAdapter):
             )
         return found
 
-    async def download_attachment(self, bot_token: str, attachment: IncomingAttachment) -> bytes:
+    async def download_attachment(
+        self, bot_token: str, attachment: IncomingAttachment, *, max_bytes: int | None = None
+    ) -> bytes:
         """Fetch a Mattermost file from the URL the parser resolved.
 
         Empty means this bot's server was not known when the message arrived -

@@ -2,12 +2,14 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import * as layout from "@/hooks/use-phone-layout";
 import { DEFAULT_SCORING } from "@/lib/scoring";
 import type { Dataset } from "@/types/datasets";
 import { DatasetCard } from "./dataset-card";
 
 const DATASET: Dataset = {
   id: "d1",
+  import_max_bytes: 10_485_760,
   name: "refunds",
   description: "Questions about returns",
   visibility: "private",
@@ -35,6 +37,26 @@ const DATASET: Dataset = {
 };
 
 describe("DatasetCard", () => {
+  it("keeps the skill shortcut separate from the dataset link on phones", ({ onTestFinished }) => {
+    const phone = vi.spyOn(layout, "usePhoneLayout").mockReturnValue(true);
+    onTestFinished(() => phone.mockRestore());
+    const onDelete = vi.fn();
+    const { rerender } = render(<DatasetCard dataset={DATASET} onDelete={onDelete} />);
+    const row = screen.getByRole("link", { name: "Open refunds" });
+    expect(row).toHaveAttribute("href", "/datasets/d1");
+    expect(row).toHaveAttribute("data-tour", "dataset-card-open");
+    expect(row).toHaveAccessibleDescription(/Grading configured.*Private/);
+    expect(screen.queryByRole("button", { name: "Delete refunds" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Skill's test questions" })).toBeNull();
+
+    rerender(<DatasetCard dataset={{ ...DATASET, skill_id: "k1" }} onDelete={onDelete} />);
+    const shortcut = screen.getByRole("link", { name: "Skill's test questions" });
+    expect(shortcut).toHaveAttribute("href", "/skills/k1#test-questions");
+    expect(shortcut.closest("[data-row-shortcuts]")).toContainElement(
+      screen.getByRole("link", { name: "Open refunds" }),
+    );
+  });
+
   it("marks a skill's test questions, linking to that skill's section", () => {
     render(<DatasetCard dataset={{ ...DATASET, skill_id: "k1" }} onDelete={vi.fn()} />);
 
@@ -52,7 +74,7 @@ describe("DatasetCard", () => {
     expect(screen.getByText("12 cases")).toBeInTheDocument();
     expect(screen.getByText("Questions about returns")).toBeInTheDocument();
     expect(screen.getByText("Private")).toBeInTheDocument();
-    expect(screen.getByText(/^edited /)).toBeInTheDocument();
+    expect(screen.queryByText(/^edited /)).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Delete refunds" }));
     expect(onDelete).toHaveBeenCalled();
   });
@@ -73,4 +95,32 @@ describe("DatasetCard", () => {
     expect(screen.queryByText("v0")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
   });
+
+  it.each([
+    ["live", "Grading configured", {}],
+    [
+      "draft",
+      "Needs grading",
+      {
+        // Nothing switched on to score with, so no eval can grade a case yet.
+        scoring: {
+          ...DEFAULT_SCORING,
+          checks: { ...DEFAULT_SCORING.checks, enabled: false },
+          trajectory: { ...DEFAULT_SCORING.trajectory, enabled: false },
+        },
+      },
+    ],
+    ["draft", "No cases yet", { case_count: 0 }],
+  ] as const)(
+    "rings its icon %s and reads out %s instead of printing it",
+    (tone, label, overrides) => {
+      const { container } = render(
+        <DatasetCard dataset={{ ...DATASET, ...overrides }} onDelete={vi.fn()} />,
+      );
+      const ring = container.querySelector(`[data-status-ring="${tone}"]`);
+      expect(ring).not.toBeNull();
+      expect(screen.getByText(label)).toHaveClass("status-ring-word");
+      expect(ring?.contains(screen.getByText(label))).toBe(true);
+    },
+  );
 });

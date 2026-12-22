@@ -211,6 +211,16 @@ describe("useOrganizations", () => {
     expect(toast.success).toHaveBeenCalledWith("Organization created");
   });
 
+  it("creates quietly for a caller that announces the organization itself", async () => {
+    const result = await hook();
+    vi.mocked(apiClient.post).mockResolvedValue(org({ id: "org-2", name: "Beta" }));
+
+    await result.current.createOrg({ name: "Beta" }, { announce: false });
+
+    await waitFor(() => expect(result.current.orgs.map((o) => o.id)).toEqual(["org-1", "org-2"]));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
   it("lets a refused creation through, because the form has a field to blame", async () => {
     // This used to toast "Failed to create organization" and discard what the
     // server said was wrong.
@@ -334,6 +344,44 @@ describe("useOrganizations", () => {
     await waitFor(() => expect(result.current.orgs[0]?.chat_may_waive_approvals).toBe(true));
   });
 
+  it("sends whether routines may trust their agent and keeps the answer", async () => {
+    const result = await hook();
+    vi.mocked(apiClient.patch).mockResolvedValue(org({ routines_may_trust_agent: true }));
+
+    await result.current.setRoutinesMayTrustAgent("org-1", true);
+
+    expect(apiClient.patch).toHaveBeenCalledWith("/orgs/org-1", {
+      routines_may_trust_agent: true,
+    });
+    await waitFor(() => expect(result.current.orgs[0]?.routines_may_trust_agent).toBe(true));
+  });
+
+  it("sends the attachment reader, and its connection only when it is one", async () => {
+    const result = await hook();
+    vi.mocked(apiClient.patch).mockResolvedValue(
+      org({ attachment_reader: "connection", attachment_reader_connection_id: "c-1" }),
+    );
+
+    await result.current.setAttachmentReader("org-1", "connection", "c-1");
+    await result.current.setAttachmentReader("org-1", "none", "c-1");
+
+    expect(vi.mocked(apiClient.patch).mock.calls).toEqual([
+      ["/orgs/org-1", { attachment_reader: "connection", attachment_reader_connection_id: "c-1" }],
+      ["/orgs/org-1", { attachment_reader: "none" }],
+    ]);
+    await waitFor(() => expect(result.current.orgs[0]?.attachment_reader).toBe("connection"));
+  });
+
+  it("saves the chat participant limit and updates the organization cache", async () => {
+    const result = await hook();
+    vi.mocked(apiClient.patch).mockResolvedValue(org({ max_agents_per_chat: 3 }));
+
+    await result.current.setMaxAgentsPerChat("org-1", 3);
+
+    expect(apiClient.patch).toHaveBeenCalledWith("/orgs/org-1", { max_agents_per_chat: 3 });
+    await waitFor(() => expect(result.current.orgs[0]?.max_agents_per_chat).toBe(3));
+  });
+
   it("persists an explicit footer opt-out and updates the organization cache", async () => {
     const result = await hook();
     vi.mocked(apiClient.patch).mockResolvedValue(org({ public_agenticos_attribution: false }));
@@ -453,4 +501,16 @@ it("uploads an organization logo and refreshes the shared organization list", as
   await result.current.uploadAvatar("org-1", file);
   expect(apiClient.upload).toHaveBeenCalledWith("/orgs/org-1/avatar", file);
   expect(apiClient.get).toHaveBeenCalledWith("/orgs");
+});
+
+it("updates the selected organization's MFA policy and caches the server response", async () => {
+  const other = org({ id: "another", require_mfa: false });
+  const result = await hook([org({ require_mfa: false }), other]);
+  const updated = org({ require_mfa: true });
+  vi.mocked(apiClient.patch).mockResolvedValueOnce(updated);
+  await act(async () => {
+    await result.current.setMfaPolicy(updated.id, true);
+  });
+  expect(apiClient.patch).toHaveBeenCalledWith("/orgs/org-1", { require_mfa: true });
+  await waitFor(() => expect(result.current.orgs).toEqual([updated, other]));
 });

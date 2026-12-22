@@ -58,7 +58,9 @@ def readable_by(
 
     A project's chat is read through its project alone - `project_ids`, the ones
     this person may see - and never by having started it or been shared it: a
-    person who lost the project must not find its later turns here.
+    person who lost the project must not find its later turns here. Internal
+    workflow threads remain excluded even inside a readable project, matching
+    `ConversationService._may_read`.
     """
     outside_projects = Conversation.project_id.is_(None)
     ways_in: list[ColumnElement[bool]] = [
@@ -77,7 +79,7 @@ def readable_by(
         ways_in.append(Conversation.id.in_(participant_ids))
     if project_ids:
         ways_in.append(Conversation.project_id.in_(project_ids))
-    return or_(*ways_in)
+    return and_(Conversation.origin.is_distinct_from("workflow"), or_(*ways_in))
 
 
 _LENGTH_NORMALISATION = 1
@@ -244,6 +246,49 @@ class ReadableConversation(NamedTuple):
     user_id: UUID | None
     project_id: UUID | None
     title: str | None
+
+
+async def destination_is_shared(
+    db: AsyncSession, *, organization_id: UUID, conversation_id: UUID
+) -> bool:
+    """A read-only or public share also lets others see new turns."""
+    has_share = (
+        select(ConversationShare.id)
+        .where(ConversationShare.conversation_id == Conversation.id)
+        .correlate(Conversation)
+        .exists()
+    )
+    shared = (
+        select(Conversation.id)
+        .where(
+            Conversation.id == conversation_id,
+            Conversation.organization_id == organization_id,
+            or_(Conversation.project_id.is_not(None), has_share),
+        )
+        .exists()
+    )
+    return bool(await db.scalar(select(shared)))
+
+
+async def message_conversations(
+    db: AsyncSession,
+    *,
+    message_ids: Collection[UUID],
+    organization_id: UUID,
+    readable: ColumnElement[bool],
+) -> dict[UUID, UUID]:
+    """Locate exact source messages inside the caller's current readable corpus."""
+    result = await db.execute(
+        select(Message.id, Message.conversation_id)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Message.id.in_(message_ids),
+            Message.guardrail_refused.is_(False),
+            Conversation.organization_id == organization_id,
+            readable,
+        )
+    )
+    return dict(result.tuples().all())
 
 
 async def readable_conversation(

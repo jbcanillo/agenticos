@@ -28,11 +28,15 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.bedrock import BedrockConverseModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.providers.bedrock import BedrockProvider
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from app.agents.capabilities import CapabilityBinding, build, get
+from app.agents.capabilities._metered import MeteredModel
 from app.agents.capabilities.budget import (
     BudgetGuard,
     BudgetScope,
@@ -369,7 +373,8 @@ class TestLlmReminder:
         )
         with patch("app.agents.capabilities._ambient.Agent", _FakeAgent):
             assert await reminder(ctx) == "focus"
-        assert isinstance(captured["model"].wrapped, InstrumentedModel)
+        assert isinstance(captured["model"], InstrumentedModel)
+        assert isinstance(captured["model"].wrapped, MeteredModel)
         assert captured["model_settings"] == {"temperature": 0.5}
 
     @pytest.mark.security
@@ -560,19 +565,14 @@ class TestProducers:
 
 
 class TestARemindersSurvivesCompaction:
-    """Since pydantic-ai 2.54 a compaction strategy rebuilds the request from the
-    run's history inside the same before-chain this capability injects in, so the
-    reminder has to be appended after it, and must still stay out of history."""
+    """A request that compacts still carries the reminder, and the reminder still
+    stays out of history."""
 
     async def test_a_compacted_request_still_carries_the_reminder(self):
         from pydantic_ai import Agent
         from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-        from app.agents.capabilities.compaction import (
-            CompactionConfig,
-            MeteredCompaction,
-            build_strategy,
-        )
+        from app.agents.capabilities import CapabilityBinding, build
 
         seen: list[bool] = []
 
@@ -587,15 +587,18 @@ class TestARemindersSurvivesCompaction:
             )
             return ModelResponse(parts=[TextPart("ok")])
 
-        compaction = MeteredCompaction(
-            wrapped=build_strategy(
-                CompactionConfig(
-                    strategy="sliding_window",
-                    keep_messages=1,
-                    max_fraction=0.05,
-                    context_window=1_000,
+        [compaction] = build(
+            [
+                CapabilityBinding(
+                    capability_id="compaction",
+                    config={
+                        "strategy": "sliding_window",
+                        "keep_messages": 1,
+                        "max_fraction": 0.05,
+                        "context_window": 1_000,
+                    },
                 )
-            )
+            ]
         )
         reminders = _reminders(reminders=[{"content": "stay focused"}])
         agent = Agent(FunctionModel(respond), capabilities=[compaction, reminders])
@@ -618,3 +621,61 @@ class TestARemindersSurvivesCompaction:
             for part in message.parts
             if isinstance(part, UserPromptPart)
         )
+
+
+class TestCachePointOnBedrock:
+    """Bedrock's non-Anthropic models refuse a `CachePoint` inside a message.
+
+    The reminder is injected after a tool result - exactly the request on which
+    Amazon Nova answered "extraneous key [cachePoint] is not permitted" and the
+    run failed - so for those models it goes without the cache point.
+    """
+
+    @staticmethod
+    def _bedrock(model: str) -> BedrockConverseModel:
+        provider = BedrockProvider(
+            region_name="eu-central-1", aws_access_key_id="AKIATEST", aws_secret_access_key="secret"
+        )
+        return BedrockConverseModel(model, provider=provider)
+
+    async def test_no_cache_point_for_amazon_nova(self):
+        capability = _reminders(reminders=[{"content": "focus"}])
+        model = self._bedrock("eu.amazon.nova-pro-v1:0")
+        request_context = await _run(capability, [_user_request()], model=model)
+        reminder = _tail_reminder(request_context)
+        assert reminder is not None
+        assert reminder.content == ["<system-reminder>\nfocus\n</system-reminder>"]
+
+    async def test_a_wrapped_nova_model_is_recognised(self):
+        capability = _reminders(reminders=[{"content": "focus"}])
+        model = WrapperModel(self._bedrock("eu.amazon.nova-pro-v1:0"))
+        request_context = await _run(capability, [_user_request()], model=model)
+        reminder = _tail_reminder(request_context)
+        assert reminder is not None
+        assert not any(isinstance(item, CachePoint) for item in reminder.content)
+
+    async def test_claude_on_bedrock_keeps_the_cache_point(self):
+        capability = _reminders(reminders=[{"content": "focus"}])
+        model = self._bedrock("eu.anthropic.claude-sonnet-4-6")
+        request_context = await _run(capability, [_user_request()], model=model)
+        reminder = _tail_reminder(request_context)
+        assert reminder is not None
+        assert isinstance(reminder.content[0], CachePoint)
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5",
+        "arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.anthropic.claude-sonnet-4-6",
+    ],
+)
+async def test_an_identifiable_claude_arn_keeps_the_reminder_cache_point(model_id: str) -> None:
+    request = await _run(
+        _reminders(reminders=[{"content": "focus"}]),
+        [_user_request()],
+        model=WrapperModel(TestCachePointOnBedrock._bedrock(model_id)),
+    )
+    reminder = _tail_reminder(request)
+    assert reminder is not None
+    assert isinstance(reminder.content[0], CachePoint)

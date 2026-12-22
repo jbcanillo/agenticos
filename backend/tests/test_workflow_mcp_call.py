@@ -4,6 +4,7 @@ import asyncio
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -18,7 +19,9 @@ from mcp.types import (
     ToolAnnotations,
 )
 
+from app.core.config import settings
 from app.core.permissions import AuthContext
+from app.db.models.notification import NotificationEventType
 from app.db.models.workflow_approval import WorkflowApprovalStatus
 from app.repositories import mcp_connection_repo
 from app.services.workflow_execution import context
@@ -96,6 +99,7 @@ class _Server:
     asked: list[dict[str, Any]] = field(default_factory=list)
     notified: list[dict[str, Any]] = field(default_factory=list)
     opened_with: list[tuple[str, dict[str, str] | None]] = field(default_factory=list)
+    timeouts: list[float] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -120,8 +124,9 @@ def server(monkeypatch: pytest.MonkeyPatch) -> _Server:
             return state.result
 
     @asynccontextmanager
-    async def mcp_session(url: str, headers: dict[str, str] | None):
+    async def mcp_session(url: str, headers: dict[str, str] | None, *, timeout: float):
         state.opened_with.append((url, headers))
+        state.timeouts.append(timeout)
         if state.connect_failure is not None:
             raise state.connect_failure
         yield _Session()
@@ -152,10 +157,12 @@ def server(monkeypatch: pytest.MonkeyPatch) -> _Server:
         approvals, "NotificationCenterService", lambda _db: SimpleNamespace(write=write)
     )
     monkeypatch.setattr(
-        approvals.member_repo, "list_member_ids_by_role", AsyncMock(return_value=[DECIDER])
+        approvals.member_repo, "list_member_ids_holding", AsyncMock(return_value=[DECIDER])
     )
     monkeypatch.setattr(
-        node.member_repo, "get_active", AsyncMock(return_value=SimpleNamespace(role="owner"))
+        node.member_repo,
+        "get_active",
+        AsyncMock(return_value=SimpleNamespace(role="owner", role_perms=None)),
     )
     return state
 
@@ -193,12 +200,16 @@ async def test_a_tool_not_marked_read_only_waits_for_approval_without_being_call
     result = await _run(_config(tool, approvers=(APPROVER,)), {"name": "Ada"})
 
     assert isinstance(result, Waiting) and result.reason == "approval"
+    assert result.effect_not_started
     assert server.calls == []
     request = server.asked[0]
     assert request["title"] == f"Call {tool} on Acme CRM?"
     assert '"name": "Ada"' in request["details"]
     assert request["approver_user_ids"] == [APPROVER]
     assert server.notified[0]["recipients"] == [APPROVER]
+    # Every channel each approver keeps on for workflow approvals, not the console alone (#3938).
+    assert server.notified[0]["event_type"] is NotificationEventType.WORKFLOW_INPUT_REQUESTED
+    assert server.notified[0]["channels"] is None
 
 
 async def test_a_server_with_no_label_is_named_by_its_name(server):
@@ -256,7 +267,7 @@ async def test_a_call_not_approved_fails_the_step_uncalled(server, status):
     result = await _run(_config("create_lead"))
 
     assert isinstance(result, Failed) and result.error.code == "MCP_CALL_REJECTED"
-    assert server.calls == []
+    assert result.effect_not_started and server.calls == []
 
 
 async def test_a_tool_the_server_does_not_offer_fails_rather_than_asking(server):
@@ -275,6 +286,22 @@ async def test_a_server_that_is_not_the_organizations_or_is_off_is_not_reached(s
 
     assert isinstance(result, Failed) and result.error.code == "MCP_SERVER_UNAVAILABLE"
     assert server.opened_with == []
+
+
+@pytest.mark.security
+async def test_blocked_server_cannot_be_published_or_called(
+    server: _Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "policy.json"
+    path.write_text('{"deployment":{"mode":"allow-list","keys":[]}}')
+    monkeypatch.setattr(settings, "MCP_SERVER_POLICY_FILE", str(path))
+    server.connection.purpose = "mcp"
+    server.connection.catalog_key = None
+    problems = await node.check_resources(MagicMock(), _dispatch().auth, _config())
+    assert problems[0][0] == "connection_id"
+    result = await _run(_config())
+    assert isinstance(result, Failed) and result.error.code == "MCP_SERVER_UNAVAILABLE"
+    assert result.effect_not_started and server.opened_with == []
 
 
 async def test_a_server_whose_credential_cannot_be_used_says_so(server):
@@ -322,7 +349,7 @@ async def test_a_server_that_cannot_be_reached_fails_for_a_retry(server):
 
     assert result.error.code == "MCP_CALL_FAILED" and result.error.retryable is True
     assert result.error.message == "refused"
-    assert server.attempted == 0
+    assert result.effect_not_started and server.attempted == 0
 
 
 async def test_an_unkeyed_write_that_breaks_mid_call_is_uncertain(server):
@@ -345,6 +372,7 @@ async def test_a_keyed_write_that_breaks_mid_call_fails_for_a_retry(server):
 
     assert result.error.code == "MCP_CALL_FAILED" and result.error.retryable is True
     assert result.error.message == "reset by peer"
+    assert not result.effect_not_started and server.attempted == 1
 
 
 async def test_a_read_only_tool_that_breaks_mid_call_fails_for_a_retry(server):
@@ -405,7 +433,9 @@ async def test_a_timeout_after_the_call_is_classified_like_a_break(server):
     read = _config().model_copy(update={"timeout_seconds": 0.01})
 
     assert isinstance(await _run(unkeyed), Uncertain)
-    assert _failure(await _run(read)).error.retryable is True
+    failed = _failure(await _run(read))
+    assert failed.error.retryable is True
+    assert failed.error.message == "The server timed out after 0.01s"
 
 
 async def test_cancellation_inside_the_call_is_not_swallowed(server):
@@ -483,6 +513,7 @@ class TestPublishing:
             ),
             members={APPROVER},
             role="owner",
+            role_perms=None,
         )
         monkeypatch.setattr(
             mcp_connection_repo,
@@ -494,7 +525,9 @@ class TestPublishing:
             "get_active",
             AsyncMock(
                 side_effect=lambda _db, *, organization_id, user_id: (
-                    SimpleNamespace(role=state.role) if user_id in state.members else None
+                    SimpleNamespace(role=state.role, role_perms=None)
+                    if user_id in state.members
+                    else None
                 )
             ),
         )
@@ -551,7 +584,9 @@ async def test_an_ineligible_named_approver_fails_before_parking(
     server, monkeypatch, approval, role
 ):
     monkeypatch.setattr(
-        node.member_repo, "get_active", AsyncMock(return_value=SimpleNamespace(role=role))
+        node.member_repo,
+        "get_active",
+        AsyncMock(return_value=SimpleNamespace(role=role, role_perms=None)),
     )
     result = await _run(_config("create_lead", approval=approval, approvers=(APPROVER,)))
     assert isinstance(result, Failed) and result.error.code == "APPROVER_UNAVAILABLE"
@@ -833,3 +868,9 @@ class TestPublishingAKeyArgument:
             _config("drop_tables", idempotency_key_argument="request_id")
         )
         assert [field for field, _ in problems] == ["tool"]
+
+
+async def test_the_configured_tool_deadline_reaches_the_transport_session(server):
+    result = await _run(_config(timeout_seconds=90))
+    assert isinstance(result, Completed)
+    assert server.timeouts == [90]

@@ -1,14 +1,16 @@
 "use client";
+import { PHONE_QUERY } from "@/hooks/use-phone-layout";
+import { prefersReducedMotion } from "@/lib/motion";
 
 import {
   useCallback,
+  useEffect,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
   type ClipboardEvent,
   type KeyboardEvent,
-  type ReactNode,
   type Ref,
 } from "react";
 import { createPortal } from "react-dom";
@@ -17,12 +19,15 @@ import { readableLink, richSegments } from "@/lib/rich-text";
 import { cn } from "@/lib/utils";
 import type { Mentionable } from "@/types/mention";
 
+import { highlightComposer, highlightDictation } from "./composer-highlight";
+import { codeBlocks, listEdit } from "./composer-markdown";
 import { LinkFavicon } from "./link-favicon";
 import { MentionMark } from "./mention-chip";
 
 /** What the composer can ask of the editor it types into. */
 export interface ComposerEditorHandle {
-  focus: () => void;
+  focus: (options?: FocusOptions) => void;
+  blur: () => void;
   /** Put the caret `offset` characters into the message, after a chip that spans it. */
   setCaret: (offset: number) => void;
   /**
@@ -45,14 +50,19 @@ type Piece =
 function piecesOf(value: string, mentions: readonly Mentionable[]): Piece[] {
   let offset = 0;
   const pieces: Piece[] = [];
+  const blocks = codeBlocks(value);
+  let block = blocks.next();
   for (const segment of richSegments(value, mentions)) {
+    while (!block.done && offset >= block.value.end) block = blocks.next();
+    const inCode = !block.done && offset >= block.value.start;
     offset += segment.text.length;
     const settled = /\s/.test(value.charAt(offset));
-    const piece: Piece = segment.item
-      ? { kind: "mention", text: segment.text, item: segment.item }
-      : segment.url && settled
-        ? { kind: "link", text: segment.text, url: segment.url }
-        : { kind: "text", text: segment.text };
+    const piece: Piece =
+      !inCode && segment.item
+        ? { kind: "mention", text: segment.text, item: segment.item }
+        : !inCode && segment.url && settled
+          ? { kind: "link", text: segment.text, url: segment.url }
+          : { kind: "text", text: segment.text };
     const last = pieces.at(-1);
     if (piece.kind === "text" && last?.kind === "text") last.text += piece.text;
     else pieces.push(piece);
@@ -119,6 +129,9 @@ function shapeOf(pieces: readonly Piece[]): string {
 
 /** How many characters of the message come before `node` at `nodeOffset`: the slice of the DOM before it, read. */
 function offsetOf(root: HTMLElement, node: Node, nodeOffset: number): number {
+  // Plain typing in the first text node needs no cloned DOM fragment.
+  // Non-breaking spaces normalise one-to-one, preserving UTF-16 offsets.
+  if (node instanceof Text && root.firstChild === node) return nodeOffset;
   const range = document.createRange();
   range.setStart(root, 0);
   range.setEnd(node, nodeOffset);
@@ -159,6 +172,7 @@ function selectionIn(root: HTMLElement): { from: number; to: number } | null {
   if (!selection || !anchorNode || !focusNode) return null;
   if (!root.contains(anchorNode) || !root.contains(focusNode)) return null;
   const anchor = offsetOf(root, anchorNode, selection.anchorOffset);
+  if (selection.isCollapsed) return { from: anchor, to: anchor };
   const focus = offsetOf(root, focusNode, selection.focusOffset);
   return { from: Math.min(anchor, focus), to: Math.max(anchor, focus) };
 }
@@ -194,13 +208,16 @@ export function ComposerEditor({
   value,
   mentions,
   onChange,
+  onBlur,
   onKeyDown,
   onPaste,
   placeholder,
-  idle,
   disabled = false,
   readOnly = false,
+  dictated,
+  listening,
   enterKeyHint,
+  suggestions,
   className,
   ref,
 }: {
@@ -208,19 +225,62 @@ export function ComposerEditor({
   mentions: readonly Mentionable[];
   /** The new message and where the caret is in it. */
   onChange: (text: string, caret: number) => void;
+  onBlur?: () => void;
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   onPaste?: (event: ClipboardEvent<HTMLDivElement>) => void;
   placeholder: string;
-  /** Shown instead of the placeholder while the box is empty and not being typed in. */
-  idle?: ReactNode;
   disabled?: boolean;
   /** Shown, focusable and dimmed, but not editable - the box while a dictation runs. */
   readOnly?: boolean;
+  dictated?: { at: number; length: number } | null;
+  listening?: boolean;
   enterKeyHint?: "enter" | "send";
+  suggestions?: { id: string; activeIndex?: number };
   className?: string;
   ref?: Ref<ComposerEditorHandle>;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const editor = rootRef.current;
+    const shell = editor?.parentElement;
+    if (
+      !editor ||
+      !shell ||
+      !editor.closest("[data-main-composer]") ||
+      typeof ResizeObserver === "undefined" ||
+      !window.matchMedia
+    )
+      return;
+
+    // WebKit measures the dock in the same delivery. Resize its shell on the
+    // next frame to avoid a second layout pass inside the observer.
+    const phone = window.matchMedia(PHONE_QUERY);
+    let frame: number | undefined;
+    const observer = new ResizeObserver(([entry]) => {
+      const height = entry?.borderBoxSize?.[0]?.blockSize ?? editor.offsetHeight;
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (height > 0) shell.style.setProperty("--draft-height", height + "px");
+        else shell.style.removeProperty("--draft-height");
+      });
+    });
+    const disconnect = () => {
+      observer.disconnect();
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      shell.style.removeProperty("--draft-height");
+    };
+    const sync = () => {
+      if (phone.matches) observer.observe(editor, { box: "border-box" });
+      else disconnect();
+    };
+    sync();
+    phone.addEventListener("change", sync);
+    return () => {
+      phone.removeEventListener("change", sync);
+      disconnect();
+    };
+  }, []);
   const [hosts, setHosts] = useState<ChipHost[]>([]);
   // What this editor last reported, and where its caret was then: a rebuild for
   // a value it reported itself (a space typed after an address) keeps the caret;
@@ -228,7 +288,7 @@ export function ComposerEditor({
   // it at the end.
   const reported = useRef<{ text: string; caret: number } | null>(null);
   const composing = useRef(false);
-  const [focused, setFocused] = useState(false);
+  const [isComposing, setIsComposing] = useState(false);
   // The selection as focus left: a control outside the box - the `+` menu's
   // Dictate - acts on where the person was, which is no longer the document's.
   const leftAt = useRef<{ from: number; to: number } | null>(null);
@@ -244,13 +304,14 @@ export function ComposerEditor({
   useImperativeHandle(ref, () => ({
     // A disabled box takes no focus, as a disabled field does not: the call bar
     // that stands in for the composer keeps the focus it was given.
-    focus: () => {
-      if (!disabled) rootRef.current?.focus();
+    focus: (options) => {
+      if (!disabled) rootRef.current?.focus(options ?? { preventScroll: true });
     },
+    blur: () => rootRef.current?.blur(),
     setCaret: (offset: number) => {
       const root = rootRef.current;
       if (root === null) return;
-      root.focus();
+      root.focus({ preventScroll: true });
       placeCaret(root, offset);
     },
     selection: () => (rootRef.current && selectionIn(rootRef.current)) ?? leftAt.current,
@@ -259,6 +320,17 @@ export function ComposerEditor({
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (root === null || composing.current) return;
+    // Let WebKit own plain typing, selection and undo. Only decorated or
+    // externally changed content needs parsing and DOM reconciliation.
+    if (
+      mentions.length === 0 &&
+      root.childNodes.length === 1 &&
+      root.firstChild instanceof Text &&
+      root.firstChild.data === value &&
+      !value.includes("://") &&
+      !value.endsWith("\n")
+    )
+      return;
     const pieces = piecesOf(value, mentions);
     const held = read(root);
     if (held.text === value && held.shape === shapeOf(pieces)) return;
@@ -289,6 +361,29 @@ export function ComposerEditor({
     if (focused) placeCaret(root, keep);
   }, [value, mentions]);
 
+  useEffect(() => {
+    if (rootRef.current && !isComposing) return highlightComposer(rootRef.current);
+  }, [value, mentions, isComposing]);
+
+  const lastInsert = useRef(dictated);
+  useLayoutEffect(() => {
+    const fresh = lastInsert.current !== dictated;
+    lastInsert.current = dictated;
+    const root = rootRef.current;
+    if (
+      !root ||
+      (!listening && !fresh) ||
+      isComposing ||
+      prefersReducedMotion() ||
+      !window.matchMedia?.(PHONE_QUERY).matches
+    )
+      return;
+    if (listening)
+      return highlightDictation(root, Math.max(0, value.lastIndexOf("\u200B")), value.length, 1);
+    if (dictated && fresh)
+      return highlightDictation(root, dictated.at - dictated.length, dictated.at, 8);
+  }, [dictated, isComposing, listening, value]);
+
   /** Tell the composer what the editor now says, and where its caret is. */
   const report = (root: HTMLElement) => {
     const text = read(root).text;
@@ -297,28 +392,34 @@ export function ComposerEditor({
 
   /** Put `text` where the caret is, through the message rather than the DOM. */
   const insert = (root: HTMLElement, text: string) => {
-    const at = caretIn(root) ?? value.length;
-    emit(value.slice(0, at) + text + value.slice(at), at + text.length);
+    const selected = selectionIn(root);
+    const from = selected?.from ?? caretIn(root) ?? value.length;
+    const to = selected?.to ?? from;
+    emit(value.slice(0, from) + text + value.slice(to), from + text.length);
   };
 
   return (
     <div className="composer-editor-shell relative [--composer-padding:0.375rem] sm:[--composer-padding:0.625rem]">
-      {value === "" &&
-        (idle && !focused ? (
-          idle
-        ) : (
-          <span
-            aria-hidden
-            className="text-muted-foreground pointer-events-none absolute inset-x-0 top-0 truncate py-(--composer-padding) text-base"
-          >
-            {placeholder}
-          </span>
-        ))}
+      {value === "" && !isComposing && (
+        <span
+          aria-hidden
+          className="text-muted-foreground pointer-events-none absolute inset-x-0 top-0 truncate py-(--composer-padding) text-base"
+        >
+          {placeholder}
+        </span>
+      )}
       <div
         ref={rootRef}
         role="textbox"
         aria-multiline="true"
         aria-label={placeholder}
+        aria-autocomplete={suggestions ? "list" : undefined}
+        aria-controls={suggestions?.id}
+        aria-activedescendant={
+          suggestions?.activeIndex === undefined
+            ? undefined
+            : `${suggestions.id}-${suggestions.activeIndex}`
+        }
         aria-disabled={disabled || undefined}
         aria-readonly={readOnly || undefined}
         contentEditable={!disabled && !readOnly}
@@ -333,24 +434,28 @@ export function ComposerEditor({
           readOnly && "text-foreground/55",
           className,
         )}
-        onFocus={() => setFocused(true)}
         onBlur={(event) => {
           leftAt.current = selectionIn(event.currentTarget);
-          setFocused(false);
+          onBlur?.();
         }}
         onInput={(event) => {
           if (!composing.current) report(event.currentTarget);
         }}
         onCompositionStart={() => {
           composing.current = true;
+          setIsComposing(true);
         }}
         onCompositionEnd={(event) => {
           composing.current = false;
+          setIsComposing(false);
           report(event.currentTarget);
         }}
         onKeyDown={(event) => {
+          // Enter can confirm an IME candidate, including Safari's out-of-order
+          // compositionend. Leave that keystroke to the editor, never the send menu.
+          if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
           onKeyDown?.(event);
-          if (event.defaultPrevented) return;
+          if (event.defaultPrevented || disabled || readOnly) return;
           // Formatting has nowhere to go in a plain message.
           if (
             (event.metaKey || event.ctrlKey) &&
@@ -359,10 +464,50 @@ export function ComposerEditor({
             event.preventDefault();
             return;
           }
+          if (
+            ["Enter", "Tab", "Backspace"].includes(event.key) &&
+            !event.altKey &&
+            !event.metaKey &&
+            !event.ctrlKey
+          ) {
+            const selected = selectionIn(event.currentTarget);
+            if (!selected || selected.from === selected.to) {
+              const edit = listEdit(
+                value,
+                selected?.from ?? value.length,
+                event.key,
+                event.shiftKey,
+              );
+              if (edit) {
+                event.preventDefault();
+                emit(edit.text, edit.caret);
+                return;
+              }
+            }
+          }
           if (event.key === "Enter") {
             event.preventDefault();
             insert(event.currentTarget, "\n");
           }
+        }}
+        onCopy={(event) => {
+          const selected = selectionIn(event.currentTarget);
+          if (selected === null) return;
+          event.preventDefault();
+          event.clipboardData.setData(
+            "text/plain",
+            messageOf(event.currentTarget).slice(selected.from, selected.to),
+          );
+        }}
+        onCut={(event) => {
+          const selected = selectionIn(event.currentTarget);
+          if (selected === null || disabled || readOnly) return;
+          event.preventDefault();
+          event.clipboardData.setData(
+            "text/plain",
+            messageOf(event.currentTarget).slice(selected.from, selected.to),
+          );
+          insert(event.currentTarget, "");
         }}
         onPaste={(event) => {
           onPaste?.(event);

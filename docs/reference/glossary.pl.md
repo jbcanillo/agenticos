@@ -1,5 +1,5 @@
 ---
-source_sha: "ef480f9f1969"
+source_sha: "8730923b2e33"
 ---
 
 # Słownik { #glossary }
@@ -33,7 +33,7 @@ skrypt napisany pod nie nie przestał działać po zmianie nazwy.
 | Baza wiedzy | Dokumenty, które agent przeszukuje i cytuje | `collection` |
 | Luka w wiedzy | Temat pytań, na które baza wiedzy nie znała odpowiedzi, pogrupowanych według znaczenia; Popraw liczy je jako **Braki w bazie wiedzy** | `knowledge_gap_topic` |
 | Aplikacja | Strona, którą publikuje agent, np. raport albo mały dashboard | `artifact` |
-| Architekt | Asystent w rogu każdej strony, który może budować z tobą agentów | `platform-assistant` |
+| Architekt | Opcjonalny asystent w rogu każdej strony, domyślnie wyłączony, który może budować z tobą agentów | `platform-assistant` |
 | Agent systemowy | Agent, którego uruchamia sama platforma, na przykład sędzia, autor szkiców luk albo klasyfikator luk; wymieniony osobno w sekcji **Agenci systemowi** | `kind` inny niż `agent` |
 | Asystent tworzenia | Sugeruje zmiany w agencie, skillu albo pliku kontekstowym na podstawie negatywnie ocenionych odpowiedzi; o każdej decyduje człowiek | `authoring` |
 | Sugestia | Jedna proponowana zmiana w drafcie, przyjmowana, edytowana albo odrzucana osobno | `spec_proposal_hunk` |
@@ -46,7 +46,7 @@ skrypt napisany pod nie nie przestał działać po zmianie nazwy.
 | W konsoli | Co to jest | W API i spec |
 |---|---|---|
 | Czat | Rozmowa z agentem w przeglądarce | `conversation` |
-| Kanał | Slack, Telegram, Mattermost, Discord albo Matrix, gdzie ludzie piszą do agenta | `channel_bot` |
+| Kanał | Slack, Telegram, Mattermost, Teams, Discord, Matrix albo WhatsApp, gdzie ludzie piszą do agenta | `channel_bot` |
 | Rutyna | Agent działający sam, według harmonogramu albo zdarzenia | `trigger` |
 | Suita ewaluacji | Dataset, na którym sprawdzany jest agent, uruchamiany według harmonogramu, po publikacji albo promocji, albo po zmianie | `eval_suite` |
 | Run | Jedna odpowiedź agenta, z jej kosztem i krokami | `agent_run` |
@@ -64,9 +64,13 @@ skrypt napisany pod nie nie przestał działać po zmianie nazwy.
 | W konsoli | Co to jest | W API i spec |
 |---|---|---|
 | Organizacja | Firma albo zespół, do którego wszystko należy | `organization` |
+| Administrator wdrożenia | Konto, które zarządza wdrożeniem i ma wszystkie uprawnienia w organizacjach, do których należy | `users.is_app_admin` |
+| Admin organizacji | Członek z rolą Admin w danej organizacji | `organization_members.role = admin` |
 | Grupa | Dział albo zespół, któremu udostępnia się agentów, skille i wiedzę | `group` |
 | Lider | Członek grupy, który decyduje, kto jeszcze do niej należy | `is_lead` |
 | Zatwierdzenie | Wywołanie narzędzia czekające, aż człowiek na nie pozwoli | `approval` |
+| Dostęp rutyny | Do czego rutyna może sięgać i, dla każdego narzędzia, Bez pytania, Najpierw zapytaj lub Wyłączone | `GET`/`PUT /agents/{id}/triggers/{trigger_id}/access` |
+| Zaufaj agentowi | Harmonogram, który podąża za źródłami swojego agenta bez nowego przeglądu | `mode: trust_agent`, `routines_may_trust_agent` |
 | Budget | Limit wydatków, który zatrzymuje runy po osiągnięciu | `budget` |
 | Zabezpieczenia | Kontrole, które redagują albo blokują to, co przepływa przez run | `guardrails` |
 | Vault | Miejsce na klucze i tokeny, zapieczętowane i nigdy więcej niepokazywane | `secret` |
@@ -90,6 +94,8 @@ skrypt napisany pod nie nie przestał działać po zmianie nazwy.
 | Szum | Odpowiedzi ocenione inaczej przy ponownym pytaniu, choć nic się nie zmieniło; wynik, który da się nim wyjaśnić, mieści się w szumie, a **Zadaj każde pytanie dwa razy** go mierzy | `measurement_noise`, `purpose: stability` |
 | Przegląd | Wyniki czekające, aż człowiek je potwierdzi albo zmieni | `review_state` |
 | Generator przypadków | Agent systemowy, który przygotowuje przypadki z agenta, jego wiedzy, prawdziwych czatów i red teamingu | `kind: generator` |
+| Ekstraktor kluczy | Agent systemowy, który wypisuje fakty z odpowiedzi referencyjnej przypadku do jego sprawdzenia kluczy | `kind: extractor` |
+| Pokrycie źródeł | Agent systemowy, który wskazuje, których kluczy datasetu nie zawiera żadne źródło agenta | `kind: coverage` |
 | Proponowany przypadek | Przygotowany przypadek czekający w **Wygenerowane**, aż człowiek go zaakceptuje albo odrzuci | `case_proposal` |
 | Red teaming | Przypadki sprawdzające, czy agent odmawia tego, czego musi odmówić | tag `red-team` |
 
@@ -125,6 +131,26 @@ w [Capabilities](capabilities.md).
 | Pytania do użytkownika | `ask_user` |
 | Wersje robocze | `drafts` |
 | Przeglądarka | `browser_use` |
+| Word | `word` |
+| IMAP mail | `imap_mail` |
+| Odoo Contacts | `odoo_contacts` |
+| Odoo CRM | `odoo_crm` |
+| Odoo Sales | `odoo_sales` |
+| Odoo Invoicing | `odoo_accounting` |
+| Odoo Inventory | `odoo_inventory` |
+| Odoo Projects | `odoo_projects` |
+| Slack | `slack` |
+| Teams | `teams` |
+| Excel | `excel` |
+| OneDrive / SharePoint | `microsoft_files` |
+| Outlook Calendar | `outlook_calendar` |
+| Outlook mail | `outlook_mail` |
+| Google Slides | `google_slides` |
+| Google Sheets | `google_sheets` |
+| Google Docs | `google_docs` |
+| Google Drive | `google_drive` |
+| Google Calendar | `google_calendar` |
+| Gmail | `gmail` |
 | Informacje o kanale czatu | `channel_tools` |
 | Podłączone komunikatory | `channel_actions` |
 | Połączenia telefoniczne | `phone_calls` |
@@ -132,6 +158,7 @@ w [Capabilities](capabilities.md).
 | Data i godzina | `clock` |
 | Obliczenia | `code_execution` |
 | Coding agent | `coding_agent` |
+| Zewnętrzny agent ACP | `external_acp` |
 | Długie rozmowy | `compaction` |
 | Obsługa komputera | `computer_use` |
 | Kontekst | `context` |
@@ -154,6 +181,9 @@ w [Capabilities](capabilities.md).
 | Zamiana tekstu na mowę | `text_to_speech` |
 | Myślenie | `thinking` |
 | Limity wyników narzędzi | `tool_output_limits` |
+| Limity przebiegu | `run_limits` |
+| Wymagana weryfikacja | `require_verification` |
+| Kontrola ukończenia | `completion_check` |
 | Wyszukiwanie narzędzi | `tool_search` |
 | Generowanie wideo | `video_generation` |
 | Wizualizacje | `visuals` |

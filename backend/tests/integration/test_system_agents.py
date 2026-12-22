@@ -1,6 +1,7 @@
 """System agents against Postgres (#2575): configuration, history and the memory extraction job."""
 
 import asyncio
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -17,9 +18,9 @@ from app.db.locks import LockScope, hold_subject
 from app.db.models.agent import Agent, AgentVersion
 from app.db.models.agent_run import RunStatus, RunSurface
 from app.db.models.background_job import BackgroundJob
-from app.db.models.conversation import Conversation, Message
+from app.db.models.conversation import Conversation, Message, ToolCall
 from app.db.models.credential import ModelProfile
-from app.db.models.memory_claim import MemoryClaim
+from app.db.models.memory_claim import MemoryClaim, MemoryClaimEvidence
 from app.db.models.organization import Organization, OrganizationMember
 from app.db.models.system_agent_profile import DAILY_BRIEFING, MEMORY_MAINTENANCE
 from app.db.models.user import User
@@ -97,31 +98,31 @@ async def _chat_run(db, org, agent, version, user, *, status=RunStatus.COMPLETED
     return run, conversation
 
 
-async def test_a_profile_is_provisioned_once_and_spends_nothing_until_a_model_is_chosen(
+async def test_a_profile_is_provisioned_once_on_and_waiting_for_a_model(
     db: AsyncSession,
 ) -> None:
+    """On from the start (#3959), so choosing a model is the only step left; nothing
+    runs until one is chosen."""
     user, org, *_ = await _world(db)
 
     first = await system_agent_repo.provision(db, organization_id=org.id, role=MEMORY_MAINTENANCE)
     again = await system_agent_repo.provision(db, organization_id=org.id, role=MEMORY_MAINTENANCE)
 
-    assert not first.enabled and first.model_profile_id is None and first.role == MEMORY_MAINTENANCE
+    assert first.enabled and first.model_profile_id is None and first.role == MEMORY_MAINTENANCE
     assert (again.organization_id, again.role) == (first.organization_id, first.role)
 
 
-async def test_legacy_enabled_memory_without_a_model_reads_as_off(db: AsyncSession) -> None:
+async def test_memory_on_without_a_model_reads_as_on_and_waiting(db: AsyncSession) -> None:
     _, org, _, _, _, ctx = await _world(db)
-    profile = await system_agent_repo.provision(db, organization_id=org.id, role=MEMORY_MAINTENANCE)
-    profile.enabled = True
-    await db.flush()
+    await system_agent_repo.provision(db, organization_id=org.id, role=MEMORY_MAINTENANCE)
 
     memory = (await SystemAgentService(db).overview(ctx)).items[1]
 
-    assert not memory.enabled
-    assert memory.model_profile_id is None
+    assert memory.enabled
+    assert memory.model_profile_id is None and memory.model_label is None
 
 
-async def test_legacy_enabled_briefing_without_a_model_reads_as_off(db: AsyncSession) -> None:
+async def test_briefing_on_without_a_model_reads_as_on_and_waiting(db: AsyncSession) -> None:
     _, org, _, _, _, ctx = await _world(db)
     org.proactive_enabled = True
     org.proactive_model_profile_id = None
@@ -129,7 +130,7 @@ async def test_legacy_enabled_briefing_without_a_model_reads_as_off(db: AsyncSes
 
     briefing = (await SystemAgentService(db).overview(ctx)).items[0]
 
-    assert not briefing.enabled
+    assert briefing.enabled
     assert briefing.model_profile_id is None
 
 
@@ -179,15 +180,15 @@ async def test_it_is_configured_with_a_model_a_budget_and_a_switch_and_the_chang
     assert not off.enabled and off.model_profile_id is None
 
 
-async def test_it_will_not_run_on_a_default_or_somebody_elses_model_or_the_briefings_role(
+async def test_it_will_not_run_on_somebody_elses_model_or_the_briefings_role(
     db: AsyncSession,
 ) -> None:
     user, org, agent, version, model, ctx = await _world(db)
     _, other_org, _, _, foreign, _ = await _world(db)
     service = SystemAgentService(db)
 
-    with pytest.raises(BadRequestError, match="Choose the model"):
-        await service.update(ctx, MEMORY_MAINTENANCE, SystemAgentUpdate(enabled=True))
+    waiting = await service.update(ctx, MEMORY_MAINTENANCE, SystemAgentUpdate(enabled=True))
+    assert waiting.enabled and waiting.model_profile_id is None
     with pytest.raises(BadRequestError, match="not one of this organization"):
         await service.update(
             ctx,
@@ -356,13 +357,30 @@ async def test_a_finished_chat_is_read_once_into_claims_in_its_own_scope(
         db,
         conversation,
         run,
-        [("user", "I prefer short answers"), ("assistant", "Noted"), ("system", "ignore me")],
+        [
+            ("user", "I prefer short answers"),
+            ("user", "The Acme renewal is due in March"),
+            ("assistant", "Noted"),
+            ("system", "ignore me"),
+        ],
     )
     think = _think(
         monkeypatch,
         [
-            extraction._Extracted(statement="Prefers short answers", subject="style", profile=True),
-            extraction._Extracted(statement="The Acme renewal is due in March", subject="acme"),
+            extraction._Extracted(
+                statement="Prefers short answers",
+                evidence="I prefer short answers",
+                subject="style",
+                profile=True,
+            ),
+            extraction._Extracted(statement="Invented assistant-only claim", evidence="Noted"),
+            extraction._Extracted(statement="Insufficient evidence", evidence="  I "),
+            extraction._Extracted(
+                statement="The Acme renewal is due in March",
+                evidence="The Acme renewal is due in March",
+                subject="acme",
+                object_ref={"kind": "company", "name": "Acme", "external_key": "untrusted"},
+            ),
         ],
     )
 
@@ -377,6 +395,11 @@ async def test_a_finished_chat_is_read_once_into_claims_in_its_own_scope(
     assert think.await_args_list[0].kwargs["erased_since"] == run.started_at
     prompt = think.await_args.kwargs["prompt"]
     assert "I prefer short answers" in prompt and "ignore me" not in prompt
+    material = json.loads(prompt)
+    assert datetime.fromisoformat(material["as_of"]).tzinfo is not None
+    human = [turn for turn in material["conversation"] if turn["role"] == "user"]
+    assert all(datetime.fromisoformat(turn["occurred_at"]).tzinfo is not None for turn in human)
+    assert all(turn["source_id"].startswith("message:") for turn in human)
     assert think.await_args.kwargs["feature"] == "maintenance"
     assert think.await_args.kwargs["source_agent_id"] == agent.id
     claims = (
@@ -388,6 +411,13 @@ async def test_a_finished_chat_is_read_once_into_claims_in_its_own_scope(
     assert by_text["Prefers short answers"].agent_id is None
     assert by_text["The Acme renewal is due in March"].agent_id == agent.id
     assert all(claim.source_run_id == run.id and claim.origin == "agent" for claim in claims)
+    linked = by_text["The Acme renewal is due in March"]
+    assert linked.object_id is not None
+    from app.services.memory import MemoryService
+
+    detail = await MemoryService(db).claim_detail(ctx, linked.id)
+    assert [evidence.quote for evidence in detail.evidence] == ["The Acme renewal is due in March"]
+    assert detail.evidence[0].source_id == human[1]["source_id"]
 
 
 @pytest.mark.parametrize(
@@ -433,7 +463,14 @@ async def test_a_person_with_no_account_left_gets_no_claim(
     user, org, agent, version, model, ctx = await _world(db)
     run, conversation = await _chat_run(db, org, agent, version, user)
     await _transcript(db, conversation, run, [("user", "I prefer short answers")])
-    _think(monkeypatch, [extraction._Extracted(statement="Prefers short answers")])
+    _think(
+        monkeypatch,
+        [
+            extraction._Extracted(
+                statement="Prefers short answers", evidence="I prefer short answers"
+            )
+        ],
+    )
     monkeypatch.setattr(extraction, "person_still_exists", AsyncMock(return_value=False))
 
     assert await extraction.extract(db, org.id, run.id) == 0
@@ -458,7 +495,7 @@ async def test_the_job_reads_one_run_in_its_own_session(
     assert (
         await memory_tasks.extract_memory(ExtractMemory(organization_id=org_id, run_id=run_id)) == 3
     )
-    read.assert_awaited_once_with(db, org_id, run_id)
+    read.assert_awaited_once_with(db, org_id, run_id, write_notes=True)
 
 
 @pytest.mark.parametrize("moved", ["project", "edit share"])
@@ -472,7 +509,14 @@ async def test_a_chat_others_read_by_the_time_the_job_runs_records_nothing(
     user, org, agent, version, model, ctx = await _world(db)
     run, conversation = await _chat_run(db, org, agent, version, user)
     await _transcript(db, conversation, run, [("user", "I prefer short answers")])
-    think = _think(monkeypatch, [extraction._Extracted(statement="Prefers short answers")])
+    think = _think(
+        monkeypatch,
+        [
+            extraction._Extracted(
+                statement="Prefers short answers", evidence="I prefer short answers"
+            )
+        ],
+    )
     if moved == "project":
         project = Project(organization_id=org.id, owner_user_id=user.id, name="Launch")
         db.add(project)
@@ -505,7 +549,9 @@ async def test_a_chat_shared_during_the_model_call_records_nothing(
     user, org, agent, version, model, ctx = await _world(db)
     run, conversation = await _chat_run(db, org, agent, version, user)
     await _transcript(db, conversation, run, [("user", "I prefer short answers")])
-    found = extraction._Extraction(claims=[extraction._Extracted(statement="Prefers short")])
+    found = extraction._Extraction(
+        claims=[extraction._Extracted(statement="Prefers short", evidence="I prefer short answers")]
+    )
 
     async def moved_meanwhile(*args, **kwargs):
         project = Project(organization_id=org.id, owner_user_id=user.id, name="Launch")
@@ -530,7 +576,14 @@ async def test_extraction_holds_off_clearing_its_agents_memory(
     user, org, agent, version, model, ctx = await _world(db)
     run, conversation = await _chat_run(db, org, agent, version, user)
     await _transcript(db, conversation, run, [("user", "I prefer short answers")])
-    _think(monkeypatch, [extraction._Extracted(statement="Prefers short answers")])
+    _think(
+        monkeypatch,
+        [
+            extraction._Extracted(
+                statement="Prefers short answers", evidence="I prefer short answers"
+            )
+        ],
+    )
     remember = extraction._claims.remember
     clear_could_start: list[bool] = []
 
@@ -556,7 +609,14 @@ async def test_a_chat_read_after_its_person_was_forgotten_records_nothing(
     run, conversation = await _chat_run(db, org, agent, version, user)
     run.ended_at = datetime(2020, 1, 1, tzinfo=UTC)
     await _transcript(db, conversation, run, [("user", "I prefer short answers")])
-    think = _think(monkeypatch, [extraction._Extracted(statement="Prefers short answers")])
+    think = _think(
+        monkeypatch,
+        [
+            extraction._Extracted(
+                statement="Prefers short answers", evidence="I prefer short answers"
+            )
+        ],
+    )
     await record_audit(
         db,
         actor_user_id=user.id,
@@ -581,7 +641,14 @@ async def test_an_erasure_made_while_the_run_was_still_going_is_not_read_past(
     run.started_at = datetime(2020, 1, 1, tzinfo=UTC)
     run.ended_at = datetime.now(UTC) + timedelta(hours=1)
     await _transcript(db, conversation, run, [("user", "I prefer short answers")])
-    think = _think(monkeypatch, [extraction._Extracted(statement="Prefers short answers")])
+    think = _think(
+        monkeypatch,
+        [
+            extraction._Extracted(
+                statement="Prefers short answers", evidence="I prefer short answers"
+            )
+        ],
+    )
     await record_audit(
         db,
         actor_user_id=user.id,
@@ -605,7 +672,14 @@ async def test_a_chat_read_after_its_agent_was_cleared_records_nothing(
     run, conversation = await _chat_run(db, org, agent, version, user)
     run.ended_at = datetime(2020, 1, 1, tzinfo=UTC)
     await _transcript(db, conversation, run, [("user", "I prefer short answers")])
-    _think(monkeypatch, [extraction._Extracted(statement="Prefers short answers")])
+    _think(
+        monkeypatch,
+        [
+            extraction._Extracted(
+                statement="Prefers short answers", evidence="I prefer short answers"
+            )
+        ],
+    )
     await record_audit(
         db,
         actor_user_id=user.id,
@@ -639,7 +713,11 @@ async def test_an_erasure_that_lands_while_the_model_is_answering_still_wins(
             target_id=str(user.id),
             details={},
         )
-        return extraction._Extraction(claims=[extraction._Extracted(statement="Prefers short")])
+        return extraction._Extraction(
+            claims=[
+                extraction._Extracted(statement="Prefers short", evidence="I prefer short answers")
+            ]
+        )
 
     monkeypatch.setattr(_thinker.ProactiveThinker, "think", forgotten_meanwhile)
     # The first check is before the call, and sees nothing yet.
@@ -663,7 +741,14 @@ async def test_channel_capture_preserves_the_admitted_audience(
     audience = RunAudience(user_id=user.id, room_key="room:slack:C123" if room else None)
     _think(
         monkeypatch,
-        [extraction._Extracted(statement="Acme renews in March", kind="decision", profile=True)],
+        [
+            extraction._Extracted(
+                statement="Acme renews in March",
+                evidence="We decided to renew Acme in March",
+                kind="decision",
+                profile=True,
+            )
+        ],
     )
     assert not await extraction.queue_extraction(db, run, SPEC), (
         "legacy jobs cannot guess a channel audience"
@@ -707,7 +792,14 @@ async def test_a_group_chat_shared_to_edit_still_records_the_rooms_claims(
     )
     await db.flush()
     audience = RunAudience(user_id=user.id, room_key="room:slack:C123", shared_transcript=True)
-    _think(monkeypatch, [extraction._Extracted(statement="Acme renews in March")])
+    _think(
+        monkeypatch,
+        [
+            extraction._Extracted(
+                statement="Acme renews in March", evidence="We decided to renew Acme in March"
+            )
+        ],
+    )
 
     assert await extraction.queue_extraction(db, run, SPEC, audience=audience)
     assert await extraction.extract(db, org.id, run.id, audience=audience) == 1
@@ -737,7 +829,9 @@ async def test_capture_refusals_are_rechecked_by_the_worker(
     if case == "embed":
         run.surface = RunSurface.EMBED.value
     await db.flush()
-    think = _think(monkeypatch, [extraction._Extracted(statement="Prefers tea")])
+    think = _think(
+        monkeypatch, [extraction._Extracted(statement="Prefers tea", evidence="I prefer tea")]
+    )
     assert not await extraction.queue_extraction(db, run, SPEC, audience=audience)
     assert await extraction.extract(db, org.id, run.id, audience=audience) == 0
     think.assert_not_awaited()
@@ -760,7 +854,9 @@ async def test_erasure_committing_while_capture_waits_for_its_write_lock_wins(
     async def answer(*args: object, **kwargs: object) -> extraction._Extraction:
         model_reading.set()
         await erasure_ready.wait()
-        return extraction._Extraction(claims=[extraction._Extracted(statement="Prefers tea")])
+        return extraction._Extraction(
+            claims=[extraction._Extracted(statement="Prefers tea", evidence="I prefer tea")]
+        )
 
     async def write_lock(session: AsyncSession, scope: LockScope, person: uuid.UUID) -> None:
         writer_waiting.set()
@@ -819,7 +915,11 @@ async def test_the_worker_preserves_a_room_audience(
     )
     assert await memory_tasks.extract_memory(payload) == 1
     read.assert_awaited_once_with(
-        db, org_id, run_id, audience=RunAudience(user_id=user_id, room_key="room:slack:C123")
+        db,
+        org_id,
+        run_id,
+        audience=RunAudience(user_id=user_id, room_key="room:slack:C123"),
+        write_notes=True,
     )
 
 
@@ -852,7 +952,9 @@ async def test_membership_removed_during_extraction_prevents_writing(
         assert member is not None
         await db.delete(member)
         await db.flush()
-        return extraction._Extraction(claims=[extraction._Extracted(statement="Prefers tea")])
+        return extraction._Extraction(
+            claims=[extraction._Extracted(statement="Prefers tea", evidence="I prefer tea")]
+        )
 
     monkeypatch.setattr(_thinker.ProactiveThinker, "think", answer)
     assert await extraction.extract(db, org.id, run.id) == 0
@@ -862,6 +964,8 @@ async def test_membership_removed_during_extraction_prevents_writing(
 async def test_memory_extraction_reads_the_end_of_a_long_run_in_chronological_order(
     db: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Isolate the message-count window from the independent serialized-character limit.
+    monkeypatch.setattr(extraction, "MAX_TRANSCRIPT_CHARS", 100_000)
     user, org, agent, version, model, ctx = await _world(db)
     run, conversation = await _chat_run(db, org, agent, version, user)
     await _transcript(
@@ -875,6 +979,32 @@ async def test_memory_extraction_reads_the_end_of_a_long_run_in_chronological_or
     assert "Fact number 015" in prompt
     assert "Fact number 074" in prompt
     assert prompt.index("Fact number 015") < prompt.index("Fact number 074")
+
+
+async def test_memory_extraction_keeps_the_end_of_a_turn_that_fills_the_budget(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user, org, agent, version, _, _ = await _world(db)
+    run, conversation = await _chat_run(db, org, agent, version, user)
+    await _transcript(
+        db,
+        conversation,
+        run,
+        [
+            ("user", "An older turn"),
+            (
+                "user",
+                "Start of the turn" + "x" * extraction.MAX_TRANSCRIPT_CHARS + "End of the turn",
+            ),
+        ],
+    )
+    think = _think(monkeypatch, [])
+
+    assert await extraction.extract(db, org.id, run.id) == 0
+    prompt = think.await_args.kwargs["prompt"]
+    assert "End of the turn" in prompt
+    assert "Start of the turn" not in prompt
+    assert "An older turn" not in prompt
 
 
 async def test_removing_a_maintenance_model_disables_its_role(db: AsyncSession) -> None:
@@ -892,3 +1022,38 @@ async def test_removing_a_maintenance_model_disables_its_role(db: AsyncSession) 
     await ModelProfileService(db).delete_profile(ctx, model.id)
     profile = await system_agent_repo.get(db, organization_id=org.id, role=MEMORY_MAINTENANCE)
     assert profile is not None and profile.enabled is False and profile.model_profile_id is None
+
+
+async def test_native_answer_contributes_without_forging_message_evidence(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user, org, agent, version, _, _ = await _world(db)
+    run, conversation = await _chat_run(db, org, agent, version, user)
+    await _transcript(db, conversation, run, [("assistant", "")])
+    message_id = await db.scalar(select(Message.id).where(Message.run_id == run.id))
+    assert message_id is not None
+    db.add(
+        ToolCall(
+            message_id=message_id,
+            tool_call_id="question-about-dates",
+            tool_name="ask_user_question",
+            tool_id="ask_user_question",
+            args={"questions": [{"header": "Dates", "question": "Report date format?"}]},
+            result=json.dumps({"Dates": ["ISO dates"]}),
+            status="completed",
+            started_at=datetime.now(UTC),
+            completed_at=datetime.now(UTC),
+        )
+    )
+    await db.flush()
+    _think(
+        monkeypatch,
+        [extraction._Extracted(statement="Use ISO dates in reports", evidence="ISO dates")],
+    )
+    assert await extraction.extract(db, org.id, run.id) == 1
+    claim = await db.scalar(select(MemoryClaim).where(MemoryClaim.source_run_id == run.id))
+    assert claim is not None and claim.statement == "Use ISO dates in reports"
+    assert (
+        await db.scalar(select(MemoryClaimEvidence).where(MemoryClaimEvidence.claim_id == claim.id))
+        is None
+    )

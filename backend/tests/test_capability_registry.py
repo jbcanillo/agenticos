@@ -47,6 +47,7 @@ from app.agents.capabilities.mirage import (
 from app.agents.capabilities.skills import SAFE_SKILL_TOOLS, Skills
 from app.agents.capabilities.web_research import WebResearch, WebResearchConfig
 from app.agents.hand_off import HAND_OFF_TOOL
+from app.agents.pass_turn import PASS_TURN
 from app.agents.subagent_runtime import (
     SUBAGENT_RUNTIME_RESOURCE,
     DynamicSpecialists,
@@ -167,7 +168,7 @@ class TestToolDeclarations:
         # Any object at all: `channel_tools` builds when a run is in a channel
         # and contributes nothing when it is not, and this test is about the
         # names it offers rather than what a platform answers.
-        CHANNEL_DIRECTORY_RESOURCE: SimpleNamespace(),
+        CHANNEL_DIRECTORY_RESOURCE: SimpleNamespace(adapter=SimpleNamespace(platform="slack")),
         "channel_actions": SimpleNamespace(),
         # The folders the runner resolved; one scratch folder needs no credential.
         MIRAGE_MOUNTS_RESOURCE: ResolvedTerminal(
@@ -181,11 +182,13 @@ class TestToolDeclarations:
                 name="refunds",
                 description="How refunds work.",
                 content="…",
+                manifest_metadata={},
                 resources=[
                     SimpleNamespace(
                         name="template.md",
                         description="Reply template",
                         content="Dear {name},",
+                        encoding="utf8",
                     )
                 ],
             )
@@ -277,6 +280,7 @@ class TestToolDeclarations:
         )
 
     CONFIGS: dict[str, dict[str, Any]] = {
+        "external_acp": {"agent_id": "test-agent"},
         "phone_calls": {"endpoint_id": "00000000-0000-4000-8000-000000000001"},
         # The only capability whose *tools* are configuration rather than a fixed
         # list: a binding names which lookups it allows, so the widest
@@ -524,7 +528,7 @@ class TestEffectiveTools:
 
     def test_a_rename_keeps_the_id_and_the_declared_description(self):
         """Half an override is an override: the other half falls back to code."""
-        (tool,) = get("knowledge").effective_tools(
+        tool, _picture = get("knowledge").effective_tools(
             {"search_documents": ToolOverride(name="search_refund_policy")}
         )
 
@@ -544,7 +548,7 @@ class TestEffectiveTools:
         assert shared.always_requires_approval
 
     def test_a_reworded_description_keeps_the_declared_name(self):
-        (tool,) = get("knowledge").effective_tools(
+        tool, _picture = get("knowledge").effective_tools(
             {"search_documents": ToolOverride(description="Look up the refund policy.")}
         )
 
@@ -571,12 +575,65 @@ class TestReadOnlyDeclarations:
 
     WRITES = frozenset(
         {
+            ("gmail", "gmail_create_draft"),
+            ("gmail", "gmail_send_message"),
+            ("gmail", "gmail_modify_labels"),
+            ("google_calendar", "google_calendar_create_event"),
+            ("google_calendar", "google_calendar_update_event"),
+            ("google_drive", "google_drive_copy_file"),
+            ("google_drive", "google_drive_upload_file"),
+            ("google_docs", "google_docs_create"),
+            ("google_docs", "google_docs_batch_update"),
+            ("google_sheets", "google_sheets_create"),
+            ("google_sheets", "google_sheets_batch_update"),
+            ("google_sheets", "google_sheets_append_rows"),
+            ("google_sheets", "google_sheets_update_cells"),
+            ("google_slides", "google_slides_create"),
+            ("google_slides", "google_slides_batch_update"),
+            ("outlook_mail", "outlook_mail_create_draft"),
+            ("outlook_mail", "outlook_mail_send_mail"),
+            ("outlook_calendar", "outlook_calendar_create_event"),
+            ("outlook_calendar", "outlook_calendar_update_event"),
+            ("microsoft_files", "microsoft_files_upload_file"),
+            ("excel", "excel_append_rows"),
+            ("teams", "teams_post_message"),
+            ("teams", "teams_post_channel"),
+            ("slack", "slack_post_message"),
+            ("slack", "slack_open_dm"),
+            ("slack", "slack_react"),
+            ("word", "word_write_document"),
+            ("odoo_contacts", "odoo_contacts_create_contacts"),
+            ("odoo_contacts", "odoo_contacts_update_contacts"),
+            ("odoo_crm", "odoo_crm_create_leads"),
+            ("odoo_crm", "odoo_crm_update_leads"),
+            ("odoo_sales", "odoo_sales_create_orders"),
+            ("odoo_sales", "odoo_sales_update_orders"),
+            ("odoo_sales", "odoo_sales_create_order_lines"),
+            ("odoo_sales", "odoo_sales_update_order_lines"),
+            ("odoo_sales", "odoo_sales_confirm_orders"),
+            ("odoo_accounting", "odoo_accounting_create_invoices"),
+            ("odoo_accounting", "odoo_accounting_update_invoices"),
+            ("odoo_accounting", "odoo_accounting_create_invoice_lines"),
+            ("odoo_accounting", "odoo_accounting_update_invoice_lines"),
+            ("odoo_accounting", "odoo_accounting_post_invoices"),
+            ("odoo_inventory", "odoo_inventory_create_products"),
+            ("odoo_inventory", "odoo_inventory_update_products"),
+            ("odoo_inventory", "odoo_inventory_create_transfers"),
+            ("odoo_inventory", "odoo_inventory_update_transfers"),
+            ("odoo_inventory", "odoo_inventory_create_moves"),
+            ("odoo_inventory", "odoo_inventory_update_moves"),
+            ("odoo_inventory", "odoo_inventory_confirm_transfers"),
+            ("odoo_inventory", "odoo_inventory_reserve_transfers"),
+            ("odoo_inventory", "odoo_inventory_validate_transfers"),
+            ("odoo_projects", "odoo_projects_create_projects"),
+            ("odoo_projects", "odoo_projects_update_projects"),
+            ("odoo_projects", "odoo_projects_create_tasks"),
+            ("odoo_projects", "odoo_projects_update_tasks"),
             ("background_tasks", "list_background_tasks"),
             ("background_tasks", "start_background_task"),
             ("background_tasks", "stop_background_task"),
             ("drafts", "write_draft"),
             ("memory_files", "correct_memory"),
-            ("memory_files", "recall"),
             ("memory_files", "remember"),
             ("memory_files", "share_memory"),
             ("mirage", "mirage_edit_file"),
@@ -615,12 +672,15 @@ class TestReadOnlyDeclarations:
             ("browser_use", "browser_switch_tab"),
             ("browser_use", "browser_close_tab"),
             ("coding_agent", "run_coding_agent"),
+            ("external_acp", "run_acp_agent"),
+            ("external_acp", "inspect_acp_agent"),
             ("monitor", "start_monitor"),
             ("monitor", "list_monitors"),
             ("monitor", "stop_monitor"),
             ("image_generation", "generate_image"),
             ("text_to_speech", "generate_speech"),
             ("follow_ups", "suggest_next_steps"),
+            ("follow_ups", "offer_buttons"),
             ("follow_ups", "propose_setup"),
             ("video_generation", "generate_video"),
             ("memory_files", "write_memory"),
@@ -644,6 +704,20 @@ class TestReadOnlyDeclarations:
         }
 
         assert writes == self.WRITES
+
+    def test_the_capabilities_page_lists_exactly_the_tools_an_eval_holds(self):
+        """`docs/reference/capabilities.md` is where an eval's author reads what is held."""
+        page = (
+            Path(__file__).resolve().parents[2] / "docs" / "reference" / "capabilities.md"
+        ).read_text(encoding="utf-8")
+        table = page.split("| id | Tools that write |\n|---|---|\n", 1)[1].split("\n\n", 1)[0]
+        listed = {
+            (capability, tool)
+            for capability, tools in re.findall(r"^\| `([a-z0-9_]+)` \| (.+) \|$", table, re.M)
+            for tool in re.findall(r"`([a-z0-9_]+)`", tools)
+        }
+
+        assert listed == self.WRITES
 
     def test_a_capability_that_declares_nothing_writes(self):
         tool = CapabilityToolInfo(id="send_email", description="Send it.")
@@ -1025,7 +1099,7 @@ class TestBuilding:
         capability = built[0]
         assert isinstance(capability, Knowledge)
         assert capability.default_top_k == 9
-        assert list(capability.get_toolset().tools) == ["search_documents"]
+        assert list(capability.get_toolset().tools) == ["search_documents", "view_picture"]
 
     def test_sandbox_limits_reach_the_capability_and_default_when_absent(self):
         """Both halves of the config contract: a stated limit is carried, and a
@@ -1103,7 +1177,7 @@ class TestToolsets:
         assert list(WebResearch().get_toolset().tools) == ["web_search"]
 
     def test_knowledge_default_tool_name(self):
-        assert list(Knowledge().get_toolset().tools) == ["search_documents"]
+        assert list(Knowledge().get_toolset().tools) == ["search_documents", "view_picture"]
 
     def test_toolsets_are_built_once_per_instance(self):
         capability = Clock()
@@ -1116,6 +1190,7 @@ class TestToolsets:
             name = "template.md"
             description = "Reply template"
             content = "Dear {name},"
+            encoding = "utf8"
 
         class _Skill:
             name = "refunds"
@@ -1163,7 +1238,7 @@ ART_DIR = (
 
 
 def _capabilities_with_art() -> frozenset[str]:
-    """The capability ids the Toolbox has a scene for, read out of the two art tables.
+    """The capability ids the Toolbox has a scene for, read out of the scene tables and product-mark map.
 
     `art.generated.ts` is the design canvas's export, one key per scene at two
     spaces; `art.drawn.ts` holds the scenes drawn by hand since, in `DRAWN_ART`.
@@ -1171,9 +1246,12 @@ def _capabilities_with_art() -> frozenset[str]:
     generated = (ART_DIR / "art.generated.ts").read_text(encoding="utf-8")
     drawn = (ART_DIR / "art.drawn.ts").read_text(encoding="utf-8")
     table = drawn[drawn.index("export const DRAWN_ART") :]
-    return frozenset(
-        re.findall(r"^  ([a-z0-9_]+):\n    '<svg", generated, re.MULTILINE)
-    ) | frozenset(re.findall(r"^  ([a-z0-9_]+): [A-Z0-9_]+,$", table, re.MULTILINE))
+    integrations = (ART_DIR / "integration-art.tsx").read_text(encoding="utf-8")
+    return (
+        frozenset(re.findall(r"^  ([a-z0-9_]+):\n    '<svg", generated, re.MULTILINE))
+        | frozenset(re.findall(r"^  ([a-z0-9_]+): [A-Z0-9_]+,$", table, re.MULTILINE))
+        | frozenset(re.findall(r'^  ([a-z0-9_]+): "[a-z0-9_]+",$', integrations, re.MULTILINE))
+    )
 
 
 class TestToolboxArt:
@@ -1232,6 +1310,13 @@ class TestFrontendToolCatalog:
         body = source[source.index("{", start) : source.index("\n};", start)]
         assert re.findall(r"^  ([a-z][a-z0-9_]*): \{", body, flags=re.MULTILINE) == [HAND_OFF_TOOL]
 
+    def test_the_tool_a_chat_with_several_agents_adds_has_its_own_row(self):
+        """`pass_turn` is no capability's either, so it is checked by name too."""
+        source = CATALOG_PATH.read_text(encoding="utf-8")
+        start = source.index("export const CHAT_TOOLS")
+        body = source[source.index("{", start) : source.index("\n};", start)]
+        assert re.findall(r"^  ([a-z][a-z0-9_]*): \{", body, flags=re.MULTILINE) == [PASS_TURN]
+
 
 def test_exactly_the_capabilities_a_call_cannot_run_live_say_so():
     """#54: a realtime session cannot carry these, so a call hands them to the
@@ -1255,6 +1340,7 @@ def test_exactly_the_capabilities_a_call_cannot_run_live_say_so():
             "background_tools",
             "background_tasks",
             "coding_agent",
+            "external_acp",
             "video_generation",
             "monitor",
         },

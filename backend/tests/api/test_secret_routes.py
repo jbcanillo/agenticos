@@ -17,9 +17,11 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api import deps
 from app.core.config import settings
-from app.core.permissions import AuthContext, OrgRoleName
+from app.core.permissions import CUSTOM_ROLE, AuthContext, OrgRoleName, Perm, Scope
 from app.core.secret_kinds import SecretKind
 from app.main import app
+from app.services.dropbox_oauth import PreviousAuthorization
+from app.services.organization_secret import SecretUpdateOutcome
 
 pytestmark = [pytest.mark.anyio, pytest.mark.security]
 
@@ -59,7 +61,7 @@ def service() -> MagicMock:
     stub = MagicMock()
     stub.list_secrets = AsyncMock(return_value=[_row()])
     stub.create = AsyncMock(return_value=_row())
-    stub.update = AsyncMock(return_value=_row(name="Weather"))
+    stub.update_reporting = AsyncMock(return_value=SecretUpdateOutcome(_row(name="Weather")))
     stub.delete = AsyncMock(return_value=None)
     return stub
 
@@ -87,6 +89,24 @@ def _url(tail: str) -> str:
 
 
 class TestListing:
+    @pytest.mark.parametrize("permission", [Perm.SECRETS_CREATE, Perm.SECRETS_EDIT])
+    async def test_creation_forms_do_not_require_or_grant_listing_stored_secrets(
+        self, client, permission: Perm
+    ) -> None:
+        ctx = AuthContext(
+            user_id=uuid.uuid4(),
+            organization_id=_ORGANIZATION_ID,
+            role=CUSTOM_ROLE,
+            custom_role_id=uuid.uuid4(),
+            role_perms=((permission, Scope.ALL),),
+        )
+        app.dependency_overrides[deps.get_auth_context] = lambda: ctx
+        async with client() as opened:
+            for path in ("/kinds", "/purposes"):
+                response = await opened.get(_url(path))
+                assert response.status_code == (200 if permission is Perm.SECRETS_CREATE else 403)
+            assert (await opened.get(_url(""))).status_code == 403
+
     async def test_a_secret_is_identified_by_name_kind_and_hint(self, client) -> None:
         async with client() as opened:
             response = await opened.get(_url(""))
@@ -115,6 +135,7 @@ class TestListing:
         kinds = {entry["kind"] for entry in response.json()["items"]}
         assert kinds == {
             "api_key",
+            "webhook_credentials",
             "azure_openai",
             "aws_credentials",
             "gcp_service_account",
@@ -123,12 +144,25 @@ class TestListing:
             "google_oauth_app",
             "git_token",
             "entra_app",
+            "dropbox_app",
             "http_credential",
             "microsoft_oauth_app",
+            "slack_oauth_app",
+            "mcp_oauth_client",
             "openai_codex",
+            "openai_chatgpt",
             "smtp_account",
         }
         assert all(entry["json_schema"]["properties"] for entry in response.json()["items"])
+
+        webhook = next(
+            entry for entry in response.json()["items"] if entry["kind"] == "webhook_credentials"
+        )
+        schema = webhook["json_schema"]
+        assert set(schema["required"]) == {"username", "password"}
+        for field in ("username", "password"):
+            assert schema["properties"][field]["writeOnly"] is True
+            assert schema["properties"][field]["format"] == "password"
 
 
 class TestWriting:
@@ -163,7 +197,28 @@ class TestWriting:
         assert rotated.status_code == 200
         assert "tok-abcdef-123456" not in created.text
         assert service.create.call_args.kwargs["value"].kind is SecretKind.HTTP_CREDENTIAL
-        assert service.update.call_args.kwargs["value"].kind is SecretKind.HTTP_CREDENTIAL
+        assert service.update_reporting.call_args.kwargs["value"].kind is SecretKind.HTTP_CREDENTIAL
+
+    async def test_a_microsoft_oauth_app_can_be_stored_and_rotated(self, client, service) -> None:
+        """The Outlook trigger signs in through this kind, so the vault must take it."""
+        value = {
+            "kind": "microsoft_oauth_app",
+            "tenant_id": "contoso.onmicrosoft.com",
+            "client_id": "11111111-2222-3333-4444-555555555555",
+            "client_secret": "ms-secret-abcdef-123456",
+        }
+        async with client() as opened:
+            created = await opened.post(_url(""), json={"name": "Outlook", "value": value})
+            rotated = await opened.patch(_url(f"/{_SECRET_ID}"), json={"value": value})
+
+        assert created.status_code == 201
+        assert rotated.status_code == 200
+        assert "ms-secret-abcdef-123456" not in created.text
+        assert service.create.call_args.kwargs["value"].kind is SecretKind.MICROSOFT_OAUTH_APP
+        assert (
+            service.update_reporting.call_args.kwargs["value"].kind
+            is SecretKind.MICROSOFT_OAUTH_APP
+        )
 
     async def test_a_value_that_does_not_match_its_kind_is_refused_by_the_schema(
         self, client, service
@@ -193,11 +248,29 @@ class TestWriting:
 
         assert response.status_code == 200
         assert response.json()["name"] == "Weather"
-        assert service.update.call_args.kwargs == {
+        assert service.update_reporting.call_args.kwargs == {
             "name": "Weather",
             "description": None,
             "value": None,
+            "endpoints": None,
         }
+
+    async def test_a_rotation_reports_what_became_of_the_earlier_authorization(
+        self, client, service
+    ) -> None:
+        service.update_reporting.return_value = SecretUpdateOutcome(
+            _row(), PreviousAuthorization.REVOKING
+        )
+        async with client() as opened:
+            response = await opened.patch(_url(f"/{_SECRET_ID}"), json={"name": "Weather"})
+
+        assert response.json()["previous_authorization"] == "revoking"
+
+    async def test_a_patch_with_no_authorization_to_report_says_null(self, client) -> None:
+        async with client() as opened:
+            response = await opened.patch(_url(f"/{_SECRET_ID}"), json={"name": "Weather"})
+
+        assert response.json()["previous_authorization"] is None
 
     async def test_deleting_answers_with_no_content(self, client, service) -> None:
         async with client() as opened:
@@ -280,10 +353,39 @@ class TestSigningInWithChatGPT:
         assert "the-code" not in response.text
         assert codex.create.call_args.kwargs == {
             "callback_url": callback,
+            "device_state": None,
             "name": "My ChatGPT",
             "description": None,
             "visibility": "private",
         }
+
+    async def test_a_device_code_replaces_the_pasted_address(self, client, codex) -> None:
+        from app.services.openai_codex import DeviceSignIn
+
+        codex.start_device_sign_in = AsyncMock(
+            return_value=DeviceSignIn("st", "CODE-1", "https://auth.openai.com/codex/device", 5)
+        )
+        codex.poll_device_sign_in = AsyncMock(return_value=False)
+        async with client() as opened:
+            started = await opened.post(_url("/openai-codex/device"))
+            polled = await opened.post(_url("/openai-codex/device/st"))
+            created = await opened.post(
+                _url("/openai-codex"), json={"name": "My ChatGPT", "device_state": "st"}
+            )
+            reconnected = await opened.put(
+                _url(f"/{_SECRET_ID}/openai-codex"), json={"device_state": "st"}
+            )
+            ambiguous = await opened.put(
+                _url(f"/{_SECRET_ID}/openai-codex"),
+                json={"device_state": "st", "callback_url": "?code=c&state=s"},
+            )
+        assert started.json()["user_code"] == "CODE-1" and polled.json() == {"authorized": False}
+        assert created.status_code == 201
+        assert codex.create.call_args.kwargs["device_state"] == "st"
+        assert codex.create.call_args.kwargs["callback_url"] is None
+        assert reconnected.status_code == 200
+        assert codex.reconnect.call_args.kwargs == {"callback_url": None, "device_state": "st"}
+        assert ambiguous.status_code == 422
 
     async def test_reconnecting_signs_in_again_in_place(self, client, codex) -> None:
         async with client() as opened:
@@ -293,7 +395,10 @@ class TestSigningInWithChatGPT:
 
         assert response.status_code == 200
         assert codex.reconnect.call_args.args[1] == _SECRET_ID
-        assert codex.reconnect.call_args.kwargs == {"callback_url": "?code=c&state=s"}
+        assert codex.reconnect.call_args.kwargs == {
+            "callback_url": "?code=c&state=s",
+            "device_state": None,
+        }
 
     async def test_an_empty_paste_never_reaches_the_service(self, client, codex) -> None:
         async with client() as opened:
@@ -303,3 +408,60 @@ class TestSigningInWithChatGPT:
 
         assert response.status_code == 422
         assert codex.create.await_count == 0
+
+
+class TestOfficialChatGPTPlan:
+    @pytest.fixture
+    def official(self) -> Iterator[MagicMock]:
+        from app.services.chatgpt_plan import ConnectedChatGPT
+
+        row = _row(
+            kind="openai_chatgpt",
+            purpose="openai_chatgpt",
+            visibility="private",
+            owner_user_id=uuid.uuid4(),
+        )
+        row.access_token = "never-return-access"
+        row.refresh_token = "never-return-refresh"
+        stub = MagicMock()
+        stub.start_sign_in = AsyncMock(
+            return_value="https://auth.openai.com/oauth/authorize?state=official"
+        )
+        stub.create = AsyncMock(return_value=ConnectedChatGPT(row, False))
+        stub.reconnect = AsyncMock(return_value=ConnectedChatGPT(row, True))
+        app.dependency_overrides[deps.get_chatgpt_plan_service] = lambda: stub
+        yield stub
+
+    async def test_start_is_separate_from_codex_and_complete_reports_declined_plan_consent(
+        self, client, official
+    ) -> None:
+        async with client() as opened:
+            response = await opened.post(_url("/openai-chatgpt/sign-in"))
+            assert (
+                response.status_code == 200 and "official" in response.json()["authorization_url"]
+            )
+            result = await opened.post(
+                _url("/openai-chatgpt"),
+                json={
+                    "name": "My official plan",
+                    "callback_url": "http://127.0.0.1:1455/auth/callback?code=c&state=s",
+                },
+            )
+        assert result.status_code == 201
+        assert result.json()["plan_usage_granted"] is False
+        assert result.json()["connection"]["kind"] == "openai_chatgpt"
+        assert "never-return" not in result.text and "refresh_token" not in result.text
+        assert official.create.call_args.kwargs["visibility"].value == "private"
+
+    async def test_reconnect_preserves_the_secret_id_and_returns_only_safe_metadata(
+        self, client, official
+    ) -> None:
+        async with client() as opened:
+            result = await opened.put(
+                _url(f"/{_SECRET_ID}/openai-chatgpt"),
+                json={"callback_url": "http://127.0.0.1:1455/auth/callback?code=c&state=s"},
+            )
+        assert result.status_code == 200 and result.json()["plan_usage_granted"] is True
+        assert result.json()["connection"]["id"] == str(_SECRET_ID)
+        assert "never-return" not in result.text
+        assert official.reconnect.call_args.args[1] == _SECRET_ID

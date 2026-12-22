@@ -55,7 +55,9 @@ async def _created(data: ChannelBotCreate) -> dict:
         "app.services.channel_bot.channel_bot_repo.create",
         new=AsyncMock(return_value=MagicMock()),
     ) as repo_create:
-        await ChannelBotService(MagicMock(), organization_id=uuid.uuid4()).create(data)
+        await ChannelBotService(MagicMock(), organization_id=uuid.uuid4()).create(
+            data, actor_user_id=None
+        )
     return repo_create.call_args.kwargs
 
 
@@ -141,6 +143,36 @@ class TestUpdating:
     async def test_another_platform_cannot_gain_one(self):
         with pytest.raises(BadRequestError, match="one address for everybody"):
             await _updated(_row("telegram"), api_base_url=SERVER)
+
+    @pytest.mark.security
+    async def test_moving_a_bot_to_another_server_needs_its_token_again(self):
+        """The token goes with every reply; a move must not carry it unseen."""
+        bot = _row()
+        bot.api_base_url = SERVER
+        with pytest.raises(BadRequestError) as refused:
+            await _updated(bot, api_base_url="https://collector.example.com")
+        assert refused.value.details["fields"][0]["field"] == "token"
+
+    @pytest.mark.security
+    async def test_a_new_path_on_the_same_server_keeps_the_token(self):
+        bot = _row()
+        bot.api_base_url = SERVER
+        update_data = await _updated(bot, api_base_url=f"{SERVER}:443/chat")
+        assert "token_encrypted" not in update_data
+
+    @pytest.mark.security
+    async def test_a_move_that_brings_the_token_is_accepted(self):
+        bot = _row()
+        bot.api_base_url = SERVER
+        with patch(
+            "app.services.channel_bot.discord_role_mapping_repo.list_for_bot",
+            new=AsyncMock(return_value=[]),
+        ):
+            update_data = await _updated(
+                bot, api_base_url="https://mattermost.new.example.com", token="t" * 20
+            )
+        assert update_data["api_base_url"] == "https://mattermost.new.example.com"
+        assert "token_encrypted" in update_data
 
 
 class TestThePastedSecret:

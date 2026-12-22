@@ -1,11 +1,17 @@
 "use client";
 
 import { useState } from "react";
-import { PencilLine, Search, ShieldCheck, ShieldOff } from "lucide-react";
+import { Eye, EyeOff, PencilLine, Search, ShieldCheck, ShieldOff } from "lucide-react";
 import { useTranslations } from "next-intl";
 
 import {
   Checkbox,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
   IconButton,
   Input,
   Select,
@@ -19,10 +25,33 @@ import {
   TooltipTrigger,
 } from "@/components/ui";
 import type { McpToolInfo } from "@/lib/mcp-connections-api";
-import type { McpApproval, McpToolApproval } from "@/types/agents";
+import { narrowedSelection } from "@/lib/mcp-servers";
+import type {
+  McpApproval,
+  McpToolApproval,
+  McpToolVisibility,
+  ToolUIVisibility,
+} from "@/types/agents";
 
 /** Past this many tools the list gets a search box. */
 const SEARCHABLE = 8;
+
+/** What people see of a tool's calls, as the capability tools' own select says it. */
+const VISIBILITY_WORDS: Record<ToolUIVisibility, string> = {
+  public: "callsShownAll",
+  redacted: "callsShownArgs",
+  private: "callsShownNone",
+};
+
+/** The tools' visibilities with one changed, `public` written as no entry at all. */
+export function withVisibility(
+  shown: McpToolVisibility,
+  tool: string,
+  visibility: ToolUIVisibility,
+): McpToolVisibility {
+  const { [tool]: _previous, ...rest } = shown;
+  return visibility === "public" ? rest : { ...rest, [tool]: visibility };
+}
 
 /**
  * A tool's name as a person reads it: `notion-create-pages` is "Create pages".
@@ -51,9 +80,35 @@ export function asksFirst(
   tool: McpToolInfo,
   approval: McpApproval,
   toolApproval: McpToolApproval,
+  defaultAllow = false,
 ): boolean {
   if (Object.hasOwn(toolApproval, tool.name)) return toolApproval[tool.name] === "required";
-  return approval === "all" || (approval === "writes" && tool.read_only !== true);
+  return approval === "all" || (approval === "writes" && tool.read_only !== true && !defaultAllow);
+}
+
+/**
+ * Whether a binding set to run freely lets a tool that changes something run
+ * without asking: one of its tools the server does not mark read-only, or a server
+ * whose tools are not listed yet. Only `none` says so, and a binding that allows no
+ * tools says nothing; a tool set to never ask on its own is a choice made for that tool.
+ */
+export function runsChangesUnasked(
+  binding: {
+    approval: McpApproval;
+    allowed_tools: string[] | null;
+    tool_approval?: McpToolApproval;
+  },
+  tools: McpToolInfo[] | null,
+): boolean {
+  const allowed = binding.allowed_tools;
+  if (binding.approval !== "none" || allowed?.length === 0) return false;
+  if (tools === null) return true;
+  return tools.some(
+    (tool) =>
+      (allowed === null || allowed.includes(tool.name)) &&
+      tool.read_only !== true &&
+      !asksFirst(tool, binding.approval, binding.tool_approval ?? {}),
+  );
 }
 
 /** What a group's select says: one answer for all of its tools, or each their own. */
@@ -117,7 +172,7 @@ export function NewToolsSwitch({
  * what a fresh binding means; unticking one narrows to the rest, and ticking it
  * back gives today's tools only. `NewToolsSwitch` says which of the two it is.
  *
- * The group selects say the binding's one setting per group, `none` until
+ * The group selects say the binding's one setting per group, `writes` until
  * somebody sets it; `writes` lets reads run and asks before changes. Asking
  * before a read means asking before everything, and letting changes run means
  * letting everything run. Choosing for a group sets every tool in it, so the
@@ -135,6 +190,7 @@ export function McpToolChecklist({
   approval,
   toolApproval,
   onApproval,
+  visibility,
   prefix,
   disabled,
 }: {
@@ -146,6 +202,8 @@ export function McpToolChecklist({
   toolApproval: McpToolApproval;
   /** One callback for both: choosing for a group changes the two together. */
   onApproval: (approval: McpApproval, toolApproval: McpToolApproval) => void;
+  /** Who sees each tool's calls, on a binding that holds the choice. */
+  visibility?: { hidden: McpToolVisibility; onChange: (next: McpToolVisibility) => void };
   /** The server's catalog key, which its tool names usually start with. */
   prefix: string | null;
   disabled?: boolean;
@@ -164,7 +222,7 @@ export function McpToolChecklist({
       if (on) next.add(name);
       else next.delete(name);
     }
-    onChange(chosenTools(tools, next));
+    onChange(narrowedSelection(next, tools, allowed));
   };
 
   const reads = tools.filter((tool) => tool.read_only === true);
@@ -192,6 +250,13 @@ export function McpToolChecklist({
         : { ...others, [tool.name]: ask ? "required" : "never" },
     );
   };
+  const seen =
+    visibility &&
+    ((tool: McpToolInfo): ToolUIVisibility => visibility.hidden[tool.name] ?? "public");
+  const setToolSeen =
+    visibility &&
+    ((tool: McpToolInfo, next: ToolUIVisibility) =>
+      visibility.onChange(withVisibility(visibility.hidden, tool.name, next)));
 
   return (
     <div className="space-y-4">
@@ -220,6 +285,8 @@ export function McpToolChecklist({
           }
           asks={asks}
           onToolAsk={setToolAsks}
+          seen={seen}
+          onToolSeen={setToolSeen}
           onToggle={toggle}
           prefix={prefix}
           disabled={disabled}
@@ -238,10 +305,15 @@ export function McpToolChecklist({
         }
         asks={asks}
         onToolAsk={setToolAsks}
+        seen={seen}
+        onToolSeen={setToolSeen}
         onToggle={toggle}
         prefix={prefix}
         disabled={disabled}
       />
+      {approval === "none" && writes.some((tool) => chosen.has(tool.name) && !asks(tool)) && (
+        <p className="text-warning-ink text-xs">{t("runsChangesUnaskedHint")}</p>
+      )}
     </div>
   );
 }
@@ -252,7 +324,7 @@ export function McpToolChecklist({
  *
  * `changes` marks a tool that changes something, for a group that mixes reads
  * and changes; `fixed` names why a tool's approval cannot be changed, for a tool
- * that never asks whatever the binding says.
+ * that always or never asks whatever the binding says.
  */
 export function ToolGroup({
   label,
@@ -263,6 +335,8 @@ export function ToolGroup({
   onAsk,
   asks,
   onToolAsk,
+  seen,
+  onToolSeen,
   onToggle,
   prefix,
   changes,
@@ -277,6 +351,9 @@ export function ToolGroup({
   onAsk: (ask: boolean) => void;
   asks: (tool: McpToolInfo) => boolean;
   onToolAsk: (tool: McpToolInfo, ask: boolean) => void;
+  /** What people see of each tool's calls; left out, the group offers no choice. */
+  seen?: (tool: McpToolInfo) => ToolUIVisibility;
+  onToolSeen?: (tool: McpToolInfo, visibility: ToolUIVisibility) => void;
   onToggle: (names: string[], on: boolean) => void;
   prefix: string | null;
   changes?: (tool: McpToolInfo) => boolean;
@@ -309,7 +386,9 @@ export function ToolGroup({
           // No value where the tools differ, so the trigger says so; either
           // choice then sets every one of them.
           value={approval === "mixed" ? "" : approval}
-          disabled={disabled}
+          disabled={
+            disabled || (fixed !== undefined && tools.every((tool) => fixed(tool) !== null))
+          }
           onValueChange={(next) => onAsk(next === "ask")}
         >
           <SelectTrigger
@@ -335,6 +414,8 @@ export function ToolGroup({
             asks={asks(tool)}
             onToggle={(on) => onToggle([tool.name], on)}
             onAsk={(ask) => onToolAsk(tool, ask)}
+            seen={seen?.(tool)}
+            onSeen={onToolSeen && ((next) => onToolSeen(tool, next))}
             prefix={prefix}
             changes={changes?.(tool) ?? false}
             fixed={fixed?.(tool) ?? null}
@@ -346,13 +427,15 @@ export function ToolGroup({
   );
 }
 
-/** One tool: whether the agent may call it, and whether it asks first. */
+/** One tool: whether the agent may call it, whether it asks first, and who sees its calls. */
 function ToolRow({
   tool,
   chosen,
   asks,
   onToggle,
   onAsk,
+  seen,
+  onSeen,
   prefix,
   changes,
   fixed,
@@ -363,6 +446,8 @@ function ToolRow({
   asks: boolean;
   onToggle: (on: boolean) => void;
   onAsk: (ask: boolean) => void;
+  seen?: ToolUIVisibility;
+  onSeen?: (visibility: ToolUIVisibility) => void;
   prefix: string | null;
   changes: boolean;
   fixed: string | null;
@@ -410,6 +495,53 @@ function ToolRow({
       >
         {asks ? <ShieldCheck /> : <ShieldOff />}
       </IconButton>
+      {seen !== undefined && onSeen && (
+        <ToolVisibility tool={tool.name} seen={seen} onSeen={onSeen} disabled={disabled} />
+      )}
     </li>
+  );
+}
+
+/** Who sees one tool's calls: everything, the call without its result, or nothing. */
+function ToolVisibility({
+  tool,
+  seen,
+  onSeen,
+  disabled,
+}: {
+  tool: string;
+  seen: ToolUIVisibility;
+  onSeen: (visibility: ToolUIVisibility) => void;
+  disabled?: boolean;
+}) {
+  const t = useTranslations("agents");
+  const words = VISIBILITY_WORDS[seen];
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild disabled={disabled}>
+        <IconButton
+          aria-label={t("callsShownForTool", { tool })}
+          title={t("callsShownNow", { shown: t(words) })}
+          className={seen === "public" ? "text-muted-foreground/60" : "text-foreground"}
+        >
+          {seen === "public" ? <Eye /> : <EyeOff />}
+        </IconButton>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuLabel className="text-muted-foreground text-xs font-normal">
+          {t("callsShown")}
+        </DropdownMenuLabel>
+        <DropdownMenuRadioGroup
+          value={seen}
+          onValueChange={(value) => onSeen(value as ToolUIVisibility)}
+        >
+          {Object.entries(VISIBILITY_WORDS).map(([value, label]) => (
+            <DropdownMenuRadioItem key={value} value={value} indicator="check">
+              {t(label)}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

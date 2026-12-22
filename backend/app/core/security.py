@@ -1,6 +1,7 @@
 """Security utilities for JWT authentication."""
 
 import hashlib
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -59,7 +60,7 @@ def create_refresh_token(
     subject: str | Any,
     expires_delta: timedelta | None = None,
     *,
-    credential_version: int = 0,
+    credential_version: int,
     jti: str | None = None,
     expires_at: datetime | None = None,
 ) -> str:
@@ -149,6 +150,8 @@ def read_uuid_claim(payload: dict[str, Any], name: str) -> UUID | None:
 def create_password_reset_token(
     subject: str | Any,
     expires_delta: timedelta | None = None,
+    *,
+    credential_version: int,
 ) -> str:
     """Single-use JWT for password reset.
 
@@ -157,7 +160,13 @@ def create_password_reset_token(
     access token.
     """
     expire = datetime.now(UTC) + (expires_delta or timedelta(hours=1))
-    to_encode = {"exp": expire, "sub": str(subject), "type": "password_reset"}
+    to_encode = {
+        "exp": expire,
+        "sub": str(subject),
+        "type": "password_reset",
+        "cv": credential_version,
+        "jti": str(uuid4()),
+    }
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 
@@ -166,6 +175,9 @@ def create_email_change_token(
     new_email: str,
     credential_version: int,
     expires_delta: timedelta | None = None,
+    *,
+    nonce: str | None = None,
+    session_id: str | None = None,
 ) -> str:
     """Proof that whoever holds it can read `new_email`. Short-lived (1h).
 
@@ -182,14 +194,43 @@ def create_email_change_token(
     at the moment the person acts on the warning, rather than moving the account
     to the attacker afterwards. It is the same claim the refresh gate uses, for
     the same reason.
+
+    `n` names the staging it was minted for (`users.email_change_nonce`), and
+    `sid` the session that asked, which is the one confirming spares while every
+    other session of the account is signed out.
     """
     expire = datetime.now(UTC) + (expires_delta or timedelta(hours=1))
-    to_encode = {
+    to_encode: dict[str, Any] = {
         "exp": expire,
         "sub": str(subject),
         "type": "email_change",
         "new": new_email,
         "cv": credential_version,
+    }
+    if nonce is not None:
+        to_encode["n"] = nonce
+    if session_id is not None:
+        to_encode["sid"] = session_id
+    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
+
+def create_email_change_cancel_token(
+    subject: str | Any, pending_email: str, nonce: str, expires_delta: timedelta | None = None
+) -> str:
+    """The link the account's current address is sent to cancel a requested change.
+
+    Works without signing in, so the person whose session was taken can act on
+    it. It cancels the one staging it was minted for - the address and the
+    `email_change_nonce` both have to match - and lasts as long as the link to
+    confirm it, so it can neither be replayed nor cancel a later request.
+    """
+    expire = datetime.now(UTC) + (expires_delta or timedelta(hours=1))
+    to_encode = {
+        "exp": expire,
+        "sub": str(subject),
+        "type": "email_change_cancel",
+        "new": pending_email,
+        "n": nonce,
     }
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
@@ -199,8 +240,15 @@ def create_magic_link_token(
     expires_delta: timedelta | None = None,
     return_to: str | None = None,
     email: str | None = None,
+    *,
+    nonce: str | None = None,
+    credential_version: int | None = None,
 ) -> str:
     """Sign-in-by-email JWT. Short-lived (15 min default).
+
+    `n` is the account's `magic_link_nonce`, which using the link clears, so it
+    signs in once and a newer link replaces it. `cv` is the credential version, so
+    a password change or reset revokes a link already sent.
 
     `email` binds mailbox proof to the address this link was actually sent to.
     Legacy links without it can still sign in, but cannot prove a current address.
@@ -214,10 +262,42 @@ def create_magic_link_token(
     """
     expire = datetime.now(UTC) + (expires_delta or timedelta(minutes=15))
     to_encode: dict[str, Any] = {"exp": expire, "sub": str(subject), "type": "magic_link"}
+    if nonce is not None:
+        to_encode["n"] = nonce
+    if credential_version is not None:
+        to_encode["cv"] = credential_version
     if email is not None:
         to_encode["email"] = email
     if return_to is not None:
         to_encode["rt"] = return_to
+    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
+
+def create_embedding_probe_token(
+    *,
+    subject: UUID,
+    organization_id: UUID | None,
+    purpose: str,
+    fingerprint: str,
+    dim: int | None,
+    expires_in: timedelta,
+) -> str:
+    """A short-lived proof that one caller's embedding test passed for exact settings.
+
+    `aud` is the purpose the test was for, so a proof for one save is not read as
+    another's. `fp` is a digest of the settings that were tested and `dim` the
+    width that was measured; neither the address nor the key is in the token, and
+    it authenticates nothing - an access token is `type="access"` and this is not.
+    """
+    to_encode: dict[str, Any] = {
+        "exp": datetime.now(UTC) + expires_in,
+        "sub": str(subject),
+        "type": "embedding_probe",
+        "aud": purpose,
+        "org": None if organization_id is None else str(organization_id),
+        "fp": fingerprint,
+        "dim": dim,
+    }
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 
@@ -265,8 +345,8 @@ def create_artifact_view_token(
     (`uid`, `org`) and `inj` - whether the page is served with its data written
     in, which the route decides afresh for that viewer on every load, and `acts` - the
     address is the page viewer's, whose frame may start the page's declared actions (not
-    the impersonation `act`). A public
-    token carries `pk`, a hash of the link's key - which the route requires to still be
+    the impersonation `act`). A public token sets `visitor` for the interactive host,
+    which requires a separate current grant for each task. Every public token carries `pk`, a hash of the link's key - which the route requires to still be
     the link's - and, when the link's data gate held at mint time, `inj`, with `pw`,
     a digest of the link's password hash (`None` with no password); the route serves data only while both
     hold, and decides the rest afresh on every load. `n` is the
@@ -288,9 +368,40 @@ def create_artifact_view_token(
         to_encode.update(uid=str(user_id), org=str(organization_id), inj=inject, acts=actions)
     elif public_key is not None:
         to_encode.update(
-            pk=public_key_digest(public_key), inj=inject, pw=password_digest(password_hash)
+            visitor=actions,
+            pk=public_key_digest(public_key),
+            inj=inject,
+            pw=password_digest(password_hash),
         )
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
+
+def create_mcp_app_view_token(
+    tool_call_id: UUID,
+    *,
+    user_id: UUID,
+    organization_id: UUID,
+    bridge_nonce: str,
+    expires_in: timedelta,
+) -> str:
+    """A short-lived address for the MCP Apps page shown with one tool call (#3450).
+
+    The page is served without console cookies. Claims identify its source row,
+    reader and document-bound bridge nonce; the content service rechecks current
+    membership, conversation access and connection authority on every load.
+    """
+    return jwt.encode(
+        {
+            "exp": datetime.now(UTC) + expires_in,
+            "sub": str(tool_call_id),
+            "type": "mcp_app_view",
+            "uid": str(user_id),
+            "org": str(organization_id),
+            "bridge_nonce": bridge_nonce,
+        },
+        settings.SECRET_KEY,
+        algorithm=settings.ALGORITHM,
+    )
 
 
 def verify_special_token(
@@ -336,3 +447,23 @@ def get_password_hash(password: str) -> str:
         _bcrypt_bytes(password),
         bcrypt.gensalt(),
     ).decode("utf-8")
+
+
+def read_mcp_app_page_identity(token: str) -> tuple[UUID, UUID, UUID] | None:
+    """Verified organization, member and saved call, independent of token rotation."""
+    payload = verify_special_token(token, "mcp_app_view")
+    if payload is None:
+        return None
+    organization = read_uuid_claim(payload, "org")
+    member = read_uuid_claim(payload, "uid")
+    call = read_uuid_claim(payload, "sub")
+    nonce = payload.get("bridge_nonce")
+    if (
+        organization is None
+        or member is None
+        or call is None
+        or not isinstance(nonce, str)
+        or re.fullmatch(r"[A-Za-z0-9_-]{43}", nonce) is None
+    ):
+        return None
+    return organization, member, call

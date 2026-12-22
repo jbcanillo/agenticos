@@ -1,5 +1,5 @@
 ---
-source_sha: "e885d6a41f7e"
+source_sha: "bc9888ca51e9"
 ---
 
 # Auf einem Server deployen { #deploy-to-a-server }
@@ -457,7 +457,7 @@ beispielsweise als `/etc/nginx/conf.d/agenticos.conf`, und führen Sie vor dem
 Neuladen `nginx -t` aus.
 
 Der API-Host und die aufgeführten Multipart-Upload-Routen der Konsole setzen
-`client_max_body_size 55m;`: den größten Wert aus
+`client_max_body_size 105m;`: den größten Wert aus
 `MAX_UPLOAD_SIZE_MB`, `CHAT_MAX_UPLOAD_SIZE_MB`, `EMBED_MAX_UPLOAD_SIZE_MB` und
 `ML_MAX_UPLOAD_SIZE_MB` plus 5 MiB für den Multipart-Rahmen. Erhöhen Sie **beide**
 Proxy-Grenzen, wenn Sie diesen größten Wert erhöhen. Nginx erlaubt sonst nur
@@ -591,6 +591,10 @@ oder `0` bei Docker Desktop, wo der eingebundene Socket der VM gehört. Ein expl
 über eine Sandbox-*Connection*, die jemand in der Konsole anlegt, und
 `http://sandboxd:8080` wird als die eigene dieses Deployments erkannt.
 
+Um aufwendige Builds von diesem Host fernzuhalten, betreiben Sie die Sandbox
+stattdessen oder zusätzlich auf einer eigenen Maschine:
+[Sandboxes auf einer eigenen Maschine betreiben](howto/remote-sandbox.md).
+
 !!! warning "Ein Profil, von dem Compose nichts weiß, ist ein Dienst, den Compose stoppt"
 
     Ein `up -d` auf demselben Projekt ohne `--profile sandbox` lässt die Sandbox nicht
@@ -683,6 +687,8 @@ Wert ungleich null zurückkehrt oder eben nicht. Es nimmt einen **Commit** statt
 eines Branches entgegen, das Deployte ist also das Geprüfte und nicht das, wohin
 `main` seither gewandert ist - und was läuft, ist Byte für Byte das, was die CI
 gebaut hat, auf einem Host, der die Toolchain nie braucht.
+
+Nach dem Abruf der Images und der Vorbereitung der Laufzeitumgebungen stoppt das Skript API und Hintergrund-Worker des aktuellen Compose-Stacks vor den Migrationen. Alte Prozesse schreiben damit nicht nach veralteten Datenschutzregeln. Scheitert das Stoppen, bricht das Deployment vor der Migration ab. Das Skript prüft den Dienstzustand vor der Erfolgsmeldung. Bei mehreren Hosts müssen die übrigen API- und Worker-Replikate separat angehalten werden.
 
 !!! warning "Kopieren Sie es auf den Host und führen Sie es dann aus — leiten Sie es nicht in `bash -s`"
 
@@ -859,6 +865,7 @@ Vorbeigehen niemand liest.
 | **Code** | Den vorherigen Commit deployen: `workflow_dispatch` mit seinem SHA, oder `scripts/deploy.sh`. Die Images liegen noch in der Registry, das ist also ein Pull und kein Build. Ein Commit ohne `sha-<short>`-Images - älter als `images.yml`, oder sein Lauf ging verloren - wird zuerst mit `gh workflow run images.yml --ref main -f sha=<commit>` veröffentlicht; der Deploy nennt dieses Kommando, wenn er das Warten aufgibt |
 | **Schema** | `agenticos db downgrade --revision=-1`, dann den passenden Code deployen |
 | **Daten** | Den Dump per `pg_restore` einspielen, dann die Migration prüfen, die der Code erwartet |
+| **Sandbox-Dienst** | Kommt mit dem Code zurück: Die Compose-Dateien des vorherigen Releases nennen dessen `sandboxd`, also von diesem Tag deployen, wie es `scripts/deploy.sh` tut. Aufbewahrte Workspaces und Browser-Profile bleiben in `SANDBOX_WORKSPACE_ROOT`. Ein Host mit dem Updater folgt dessen [Betriebsanleitung](https://github.com/vstorm-co/agenticos/tree/main/deploy/updater#returning-to-the-previous-sandboxd) |
 
 Code **über eine Migration hinweg** zurückzurollen **ist eine Entscheidung, kein
 Kommando**. Der alte Code trifft auf ein Schema, das er nie gesehen hat; ob das

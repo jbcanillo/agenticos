@@ -1,11 +1,12 @@
 "use client";
 
+import { NativeDisclosure } from "@/components/ui/native-disclosure";
+
 import { useId, useState, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import {
   CheckCheck,
-  ChevronRight,
   Code2,
   GitCompareArrows,
   History,
@@ -55,6 +56,7 @@ import type { DatasetScoring } from "@/types/scoring";
 import { DatasetChip } from "./dataset-chip";
 import { CaseCallsEditor } from "./case-calls-editor";
 import { CaseChecksEditor } from "./case-checks-editor";
+import { KeyDraftPanel } from "./key-draft-panel";
 import { CaseGradedBy } from "./case-graded-by";
 import { CaseTwinNotice } from "./case-twin-notice";
 import {
@@ -63,6 +65,7 @@ import {
   contentOf,
   draftOf,
   expectsSomething,
+  withKeys,
   type CaseDraft,
   type CaseField,
 } from "./case-form";
@@ -89,6 +92,8 @@ interface CaseEditorDialogProps {
   scoring?: DatasetScoring;
   /** Tool names the dataset's cases already expect. */
   knownTools?: string[];
+  /** A stored case its editor may list the keys of, from its saved reference answer. */
+  keyDraft?: { datasetId: string; caseId: string };
   /**
    * For a new case: `find` reads the case already asking its question, if one
    * does, and `open` shows that case in place of the new one.
@@ -199,21 +204,17 @@ function CaseGroup({
       </section>
     );
   return (
-    <details
+    <NativeDisclosure
       data-tour={`case-group-${group}`}
       open={expanded || undefined}
       className="group min-w-0 border-t"
     >
       <summary className="text-muted-foreground hover:text-foreground flex cursor-pointer list-none items-center gap-2 py-3 text-sm font-medium [&::-webkit-details-marker]:hidden">
-        <ChevronRight
-          aria-hidden
-          className="size-4 shrink-0 transition-transform group-open:rotate-90"
-        />
         {Icon && <Icon className="size-4" aria-hidden />}
         {t(`caseSection.${group}`)}
       </summary>
       <div className="space-y-4 pb-4">{children}</div>
-    </details>
+    </NativeDisclosure>
   );
 }
 
@@ -236,6 +237,7 @@ export function CaseEditorDialog({
   nextVersion,
   scoring,
   knownTools,
+  keyDraft,
   twins,
   startFrom,
   localCopy,
@@ -585,6 +587,15 @@ export function CaseEditorDialog({
                             if (slot === "checks") {
                               return (
                                 <ListField key={slot} field={slot} error={errors.checks}>
+                                  {keyDraft && (
+                                    <KeyDraftPanel
+                                      datasetId={keyDraft.datasetId}
+                                      caseId={keyDraft.caseId}
+                                      savedReference={viewing?.reference_answer ?? null}
+                                      editedReference={draft.reference_answer}
+                                      onUse={(keys) => edit("checks", withKeys(draft.checks, keys))}
+                                    />
+                                  )}
                                   <CaseChecksEditor
                                     checks={draft.checks}
                                     onChange={(checks) => edit("checks", checks)}
@@ -714,7 +725,10 @@ export function CaseEditorDialog({
             </Button>
           )}
           {!readOnly && missing !== null && (
-            <p className="text-muted-foreground text-xs" role="status">
+            <p
+              className="text-muted-foreground text-xs max-md:basis-full max-md:text-center"
+              role="status"
+            >
               {t(missing)}
             </p>
           )}

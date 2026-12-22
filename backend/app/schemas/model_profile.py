@@ -16,8 +16,10 @@ from uuid import UUID
 from pydantic import Field, computed_field
 
 from app.agents.model_resolver import ModelApi, ModelRegion, is_decision_api, lacks_key
+from app.agents.model_resolver import signs_in as provider_signs_in
 from app.core.secret_kinds import SecretKind
 from app.schemas.base import BaseSchema, TimestampSchema
+from app.schemas.token_pricing import TokenPricing
 from app.services.model_outputs import listed_model_outputs
 
 
@@ -44,7 +46,8 @@ class ProviderInfo(BaseSchema):
     apis: list[ModelApi] = Field(
         description=(
             "The APIs a profile on this provider chooses between - `responses` and `chat` "
-            "for the providers that serve both of OpenAI's, empty for every other"
+            "for the providers that serve both of OpenAI's, `chat` and `interactions` for "
+            "Google's Gemini API, plus `decisions` where a decision endpoint is served"
         )
     )
     native_api: ModelApi | None = Field(
@@ -61,6 +64,13 @@ class ProviderInfo(BaseSchema):
             "only for Stav.ai, whose listing states it per model (`apis` on each model)."
         ),
     )
+    personal_gateway: bool = Field(
+        default=False,
+        description=(
+            "Whether models run on each person's own subscription accounts, signed in under "
+            "Settings. A profile takes no key and no endpoint; only a person's own run uses it."
+        ),
+    )
     regions: list[ModelRegion] = Field(
         default_factory=list,
         description=(
@@ -71,9 +81,18 @@ class ProviderInfo(BaseSchema):
     )
 
 
+class NativeRuntimeAvailability(BaseSchema):
+    """Operator-enabled primary Desktop runtimes; not account entitlement."""
+
+    codex: bool = False
+    claude_code: bool = False
+    external: bool = False
+
+
 class ProviderCatalog(BaseSchema):
     items: list[ProviderInfo]
     total: int
+    native_runtimes: NativeRuntimeAvailability = Field(default_factory=NativeRuntimeAvailability)
 
 
 class ModelProfileCreate(BaseSchema):
@@ -103,11 +122,12 @@ class ModelProfileCreate(BaseSchema):
     api: ModelApi | None = Field(
         default=None,
         description=(
-            "Which API the requests go to: `responses` or `chat`. Accepted only for a "
-            "provider whose catalog entry lists `apis`, and stored for every profile on "
-            "one. Omitted, it is `native_api` without a `base_url` and `chat` with one - "
-            "set it for an endpoint that serves the other, such as a regional OpenAI "
-            "endpoint, which serves Responses."
+            "Which API the requests go to: `responses` or `chat`, or `interactions` for "
+            "Google's stateless Interactions API. Accepted only for a provider whose "
+            "catalog entry lists it in `apis`, and stored for every profile on one. "
+            "Omitted, it is `native_api` without a `base_url` and `chat` with one - set it "
+            "for an endpoint that serves the other, such as a regional OpenAI endpoint, "
+            "which serves Responses."
         ),
     )
     region: ModelRegion | None = Field(
@@ -118,6 +138,7 @@ class ModelProfileCreate(BaseSchema):
             "one. Omitted, it is the first of `regions`."
         ),
     )
+    custom_pricing: TokenPricing | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     fallback_profile_ids: list[UUID] = Field(default_factory=list)
 
@@ -134,6 +155,11 @@ class ModelProfileUpdate(BaseSchema):
     an explicit `null` clears the value, under the same rules creation applies;
     `label` and `params` cannot be cleared, and `null` leaves them as they are.
     """
+
+    custom_pricing: TokenPricing | None = Field(
+        default=None,
+        description="Flat token pricing override; null restores automatic pricing. Omission keeps the saved rates.",
+    )
 
     label: str | None = Field(
         default=None,
@@ -162,7 +188,8 @@ class ModelProfileUpdate(BaseSchema):
     api: ModelApi | None = Field(
         default=None,
         description=(
-            "`responses` or `chat`, for a provider whose catalog entry lists `apis`. "
+            "`responses`, `chat` or `interactions`, for a provider whose catalog entry "
+            "lists it in `apis`. "
             "`null` stores the default for the endpoint. Omitted, the stored choice "
             "stays, unless it was the old endpoint's default and `base_url` changes - "
             "then it moves to the new endpoint's default, as on creation."
@@ -207,6 +234,7 @@ class ModelProfileRead(BaseSchema, TimestampSchema):
             "which `missing_key` then reports."
         ),
     )
+    custom_pricing: TokenPricing | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     fallback_profile_ids: list[str] = Field(default_factory=list)
     context_length: int | None = Field(
@@ -218,6 +246,14 @@ class ModelProfileRead(BaseSchema, TimestampSchema):
             "and not that the model accepts none."
         ),
     )
+
+    @computed_field
+    @property
+    def automatic_pricing(self) -> TokenPricing | None:
+        """Indicative base-tier USD rates, independent of a custom override."""
+        from app.agents.profile_pricing import catalog_token_pricing
+
+        return catalog_token_pricing(self.provider, self.model)
 
     @computed_field  # type: ignore[prop-decorator]  # pydantic's documented form
     @property
@@ -247,6 +283,18 @@ class ModelProfileRead(BaseSchema, TimestampSchema):
             not is_decision_api(self.provider, self.api)
             and listed_model_outputs(self.provider, self.model, base_url=self.base_url).chat
         )
+
+    @computed_field  # type: ignore[prop-decorator]  # pydantic's documented form
+    @property
+    def signs_in(self) -> bool:
+        """Whether runs on this profile spend one person's own subscription (#2535).
+
+        A ChatGPT sign-in or a personal-gateway subscription account. The
+        platform never picks such a profile for an agent on somebody's behalf,
+        nor one that falls back to it within the first three fallbacks; an
+        author may still choose it deliberately.
+        """
+        return provider_signs_in(self.provider)
 
     @computed_field
     @property
@@ -280,6 +328,7 @@ class ModelProfileList(BaseSchema):
 class ProviderModelRead(BaseSchema):
     """One model a provider offers, as the picker renders it."""
 
+    automatic_pricing: TokenPricing | None = None
     id: str = Field(description="The string sent as `model`, verbatim")
     name: str = Field(description="What to show; falls back to the id")
     context_length: int | None = Field(

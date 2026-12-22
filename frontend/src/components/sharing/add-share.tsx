@@ -15,15 +15,12 @@ import {
 } from "@/components/ui";
 import type { Group } from "@/types/groups";
 import type { OrganizationMember } from "@/types";
-import type { GrantLevel, ShareInput, SharingResourceType } from "@/types/sharing";
-import { EditDataConfirm } from "./edit-data-confirm";
-import { encodeSubject, levelOptions, parseSubject, shareInput, toLevel } from "./grants";
+import type { ShareInput, SharingResourceType } from "@/types/sharing";
+import { type AccessChoice, levelOptions, parseSubject, shareInput, toLevel } from "./grants";
 import { SubjectPicker } from "./subject-picker";
 
 interface AddShareProps {
   resourceType: SharingResourceType;
-  /** Whether the caller may give "including data" - the server's answer, never worked out here. */
-  mayGrantEditData: boolean;
   /** Members who do not reach the resource yet - the owner and the shared already left out. */
   members: OrganizationMember[];
   /** Groups the resource is not shared with yet. */
@@ -41,18 +38,10 @@ interface AddShareProps {
  * share box does: adding somebody is what the panel is opened for, and the list
  * under it is what that changed.
  */
-export function AddShare({
-  resourceType,
-  mayGrantEditData,
-  members,
-  groups,
-  pending,
-  onShare,
-}: AddShareProps) {
+export function AddShare({ resourceType, members, groups, pending, onShare }: AddShareProps) {
   const t = useTranslations("sharing");
   const [subject, setSubject] = useState("");
-  const [level, setLevel] = useState<GrantLevel>("read");
-  const [asking, setAsking] = useState(false);
+  const [level, setLevel] = useState<AccessChoice>(resourceType === "agent" ? "use_only" : "read");
   const empty = members.length === 0 && groups.length === 0;
 
   function send() {
@@ -60,21 +49,9 @@ export function AddShare({
     setSubject("");
   }
 
-  // The names the confirmation says, as the picker shows them, by the picker's own values.
-  const names = new Map<string, string>([
-    ...members.map((member): [string, string] => [
-      encodeSubject({ kind: "user", id: member.user_id }),
-      member.full_name || member.email,
-    ]),
-    ...groups.map((group): [string, string] => [
-      encodeSubject({ kind: "group", id: group.id }),
-      group.name,
-    ]),
-  ]);
-
   return (
-    <div className="flex flex-wrap items-end gap-2">
-      <div className="min-w-56 flex-1 space-y-2">
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2 sm:grid-cols-[minmax(0,1fr)_9rem_auto]">
+      <div className="col-span-2 min-w-0 space-y-2 sm:col-span-1">
         <Label htmlFor="share-with">{t("addSubject")}</Label>
         <SubjectPicker
           id="share-with"
@@ -83,17 +60,21 @@ export function AddShare({
           value={subject}
           onChange={setSubject}
           placeholder={empty ? t("everyoneAlreadyHasAccess") : t("chooseSubject")}
-          disabled={empty}
+          disabled={empty || pending}
         />
       </div>
-      <div className="w-36 space-y-2">
+      <div className="min-w-0 space-y-2">
         <Label htmlFor="share-level">{t("access")}</Label>
-        <Select value={level} onValueChange={(value) => setLevel(toLevel(value))}>
-          <SelectTrigger id="share-level">
+        <Select
+          value={level}
+          onValueChange={(value) => setLevel(toLevel(value))}
+          disabled={pending}
+        >
+          <SelectTrigger id="share-level" className="touch-hit h-10 w-full">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {levelOptions(resourceType, { mayGrantEditData }).map((option) => (
+            {levelOptions(resourceType).map((option) => (
               <SelectItem key={option.value} value={option.value}>
                 {t(option.words)}
               </SelectItem>
@@ -101,25 +82,10 @@ export function AddShare({
           </SelectContent>
         </Select>
       </div>
-      <Button
-        onClick={() => (level === "edit_data" ? setAsking(true) : send())}
-        disabled={subject === "" || pending}
-      >
+      <Button className="touch-hit h-10" onClick={send} disabled={subject === "" || pending}>
         <UserPlus className="h-4 w-4" />
         {t("share")}
       </Button>
-      {asking && (
-        <EditDataConfirm
-          open
-          onOpenChange={setAsking}
-          name={names.get(subject) ?? subject}
-          kind={parseSubject(subject).kind}
-          onConfirm={() => {
-            setAsking(false);
-            send();
-          }}
-        />
-      )}
     </div>
   );
 }

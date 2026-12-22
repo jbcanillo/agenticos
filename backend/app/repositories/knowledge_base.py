@@ -7,8 +7,9 @@ from uuid import UUID
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import Scope
 from app.db.models.knowledge_base import KBScope, KnowledgeBase
-from app.repositories._visibility import shared_with_caller, visible_to_caller
+from app.repositories._visibility import reached_by_scope, shared_with_caller
 
 
 async def get_by_id(db: AsyncSession, kb_id: UUID) -> KnowledgeBase | None:
@@ -84,33 +85,44 @@ async def get_accessible(
     *,
     user_id: UUID,
     organization_id: UUID | None = None,
-    see_all_org: bool,
+    org_scope: Scope,
     shared_org_ids: Sequence[UUID],
     shared_with_me: bool = False,
+    include_personal: bool = True,
 ) -> list[KnowledgeBase]:
     """All KBs visible to this user: personal + reachable org rows + app.
 
     Args:
-        see_all_org: True when the caller's `collections:view` reaches the
-            whole organization; the ownership/visibility predicate on org rows
-            is then skipped entirely.
+        org_scope: Effective collections:view scope after applying the credential ceiling.
         shared_org_ids: Org knowledge bases explicitly granted to this caller.
         shared_with_me: Narrow to org rows deliberately shared with the
             caller - org-visible or explicitly granted, and not their own -
-            whatever the role's scope. Personal rows are the caller's by
+            within the caller's reach. Personal rows are the caller's by
             construction and app rows are the deployment's, so both are
             excluded: neither was shared *with* anybody.
+        include_personal: False when an API key lacks `collections:view` —
+            personal ownership alone must not list names `allows_kb` would
+            refuse (same ceiling as the row check).
 
     The predicate form of :func:`app.services.collection_access.readable_kb`;
     the two must keep agreeing, or a listing hides a base its detail route
     serves - or the reverse, which is worse.
     """
+    org_reach = reached_by_scope(
+        KnowledgeBase.owner_user_id,
+        KnowledgeBase.visibility,
+        KnowledgeBase.id,
+        scope=org_scope,
+        user_id=user_id,
+        granted_ids=shared_org_ids,
+    )
     if shared_with_me:
         if organization_id is None:
             return []
         shared_cond = (
             (KnowledgeBase.scope == KBScope.ORG.value)
             & (KnowledgeBase.organization_id == organization_id)
+            & org_reach
             & shared_with_caller(
                 KnowledgeBase.owner_user_id,
                 KnowledgeBase.visibility,
@@ -124,23 +136,18 @@ async def get_accessible(
         )
         return list(result.scalars().all())
 
-    conditions = [
-        (KnowledgeBase.scope == KBScope.PERSONAL.value) & (KnowledgeBase.owner_user_id == user_id),
-        KnowledgeBase.scope == KBScope.APP.value,
-    ]
+    conditions = [KnowledgeBase.scope == KBScope.APP.value]
+    if include_personal:
+        conditions.insert(
+            0,
+            (KnowledgeBase.scope == KBScope.PERSONAL.value)
+            & (KnowledgeBase.owner_user_id == user_id),
+        )
     if organization_id is not None:
         org_cond = (KnowledgeBase.scope == KBScope.ORG.value) & (
             KnowledgeBase.organization_id == organization_id
         )
-        if not see_all_org:
-            org_cond = org_cond & visible_to_caller(
-                KnowledgeBase.owner_user_id,
-                KnowledgeBase.visibility,
-                KnowledgeBase.id,
-                user_id=user_id,
-                shared_ids=shared_org_ids,
-            )
-        conditions.append(org_cond)
+        conditions.append(org_cond & org_reach)
     result = await db.execute(
         select(KnowledgeBase).where(or_(*conditions)).order_by(KnowledgeBase.created_at)
     )
@@ -213,10 +220,13 @@ async def update(
     description: str | None = None,
     ingestion_config: dict[str, object] | None = None,
     embedding_provider: str | None = None,
+    embedding_model: str | None = None,
     embedding_secret_id: UUID | None = None,
     embedding_endpoint_id: UUID | None = None,
     embedding_base_url: str | None = None,
     set_embedding_base_url: bool = False,
+    clear_embedding_secret: bool = False,
+    clear_embedding_endpoint: bool = False,
 ) -> KnowledgeBase:
     """Apply what an update named, leaving what it did not alone.
 
@@ -234,8 +244,14 @@ async def update(
         db_kb.ingestion_config = ingestion_config
     if embedding_provider is not None:
         db_kb.embedding_provider = embedding_provider
+    if embedding_model is not None:
+        db_kb.embedding_model = embedding_model
+    if clear_embedding_secret:
+        db_kb.embedding_secret_id = None
     if embedding_secret_id is not None:
         db_kb.embedding_secret_id = embedding_secret_id
+    if clear_embedding_endpoint:
+        db_kb.embedding_endpoint_id = None
     if embedding_endpoint_id is not None:
         db_kb.embedding_endpoint_id = embedding_endpoint_id
     if set_embedding_base_url:
@@ -243,6 +259,21 @@ async def update(
     await db.flush()
     await db.refresh(db_kb)
     return db_kb
+
+
+async def list_by_endpoint(
+    db: AsyncSession, endpoint_id: UUID, *, provider: str
+) -> list[KnowledgeBase]:
+    """Every knowledge base, of any organization, that embeds through one service connection."""
+    result = await db.execute(
+        select(KnowledgeBase)
+        .where(
+            KnowledgeBase.embedding_endpoint_id == endpoint_id,
+            KnowledgeBase.embedding_provider == provider,
+        )
+        .order_by(KnowledgeBase.created_at, KnowledgeBase.id)
+    )
+    return list(result.scalars().all())
 
 
 async def delete(db: AsyncSession, kb_id: UUID) -> bool:

@@ -32,14 +32,16 @@ from app.agents.mcp import (
     tool_origin,
     tool_prefix,
 )
-from app.agents.routine_actions import RoutineToolDecision
+from app.agents.routine_actions import RoutineToolDecision, RoutineToolsOff
 from app.agents.spec import AgentSpec
 from app.core.exceptions import AuthorizationError, BadRequestError, NotFoundError
-from app.core.permissions import AuthContext, Perm
+from app.core.permissions import AuthContext, Perm, RoleGrants
 from app.db.models.agent import AgentStatus
 from app.db.models.agent_run import AgentRun, RunSurface
 from app.db.models.agent_trigger import AgentTrigger
+from app.db.models.context import ContextFile
 from app.db.models.project import Project
+from app.db.models.skill import Skill
 from app.db.models.watch import Watch
 from app.db.session import get_db_context
 from app.repositories import (
@@ -52,32 +54,38 @@ from app.repositories import (
     watch_repo,
 )
 from app.schemas.local_target import LocalTarget, target_fingerprint
-from app.schemas.routine_actions import (
-    RoutineAction,
-    RoutineActionKey,
-    RoutineConsent,
-    RoutineMcpActionKey,
-    RoutinePlatformActionKey,
-)
 from app.schemas.routine_sources import RoutineSourcePolicy
+from app.schemas.routine_tool_keys import (
+    RoutineCapabilityToolKey,
+    RoutineMcpToolKey,
+    RoutinePlatformToolKey,
+    RoutineToolKey,
+    RoutineToolSettingValue,
+)
 from app.schemas.watch_sources import WatchSources
 from app.services.access import AGENT, resolve_access
 from app.services.project import ProjectService
-from app.services.routine_actions import (
-    CONSENTS,
-    action_intent,
-    action_key,
-    instruction_fingerprint,
+from app.services.routine_access import (
+    allow_holds,
+    decide,
+    decide_delegate,
+    provider_executed,
     routine_effect,
+    settings_of,
 )
 from app.services.routine_sources import (
+    RoutineSourceService,
     RoutineSourcesRequired,
+    RoutineTrustRefused,
     account_identities,
+    compatible_spec_fingerprints,
+    materialized_behavior,
     project_fingerprint,
     read_policy,
     require_bound_sources,
+    routine_intent,
     source_scope,
-    spec_fingerprint,
+    trust_blocked,
 )
 
 MCP_SOURCES = TypeAdapter(dict[UUID, McpSourceIdentity])
@@ -91,11 +99,12 @@ def _platform_tool_names() -> dict[str, str]:
     """Each platform tool's name on its server, by the name a run's model calls it."""
     # Imported here: the platform's tools reach workflow execution, whose node
     # handlers import the agent registry, which this module imports.
-    from app.services.platform_mcp import platform_tool_catalog
+    from app.services.platform_mcp import agent_platform_tool_catalog
 
     prefix = tool_prefix(PLATFORM_MCP_NAME)
     return {
-        fitted_tool_name(f"{prefix}_{tool.name}"): tool.name for tool in platform_tool_catalog()
+        fitted_tool_name(f"{prefix}_{tool.name}"): tool.name
+        for tool in agent_platform_tool_catalog()
     }
 
 
@@ -125,14 +134,73 @@ class RoutineAuthority:
     root_agent_id: UUID
     role: str
     acts_as_creator: bool
+    custom_role_id: UUID | None = None
+    role_perms: RoleGrants | None = None
     routine_kind: Literal["trigger", "watch"] = "trigger"
+    chat_mode: Literal["per_run", "shared"] | None = None
     result_mode: Literal["report", "inbox"] = "report"
     sources: WatchSources | None = None
-    action_consents: tuple[RoutineConsent, ...] = ()
-    root_version_id: UUID | None = None
     mcp_sources: dict[UUID, McpSourceIdentity] | None = None
     local_target_hash: str | None = None
     source_policy: RoutineSourcePolicy | None = None
+    """The access review as the run was admitted: its sources and its tool settings.
+
+    A review saved again mid-run gets a new id, which `_require_trigger` refuses,
+    so a run never mixes two reviews.
+    """
+
+    @property
+    def tool_settings(self) -> dict[RoutineToolKey, RoutineToolSettingValue]:
+        return {} if self.source_policy is None else settings_of(self.source_policy)
+
+    def tool_key(self, spec: AgentSpec, tool: ToolDefinition) -> RoutineToolKey | None:
+        """The tool a routine's review names, as the run's model sees it."""
+        if (tool.metadata or {}).get(PLATFORM_TOOL) is True:
+            platform = _platform_tool_names().get(tool.name)
+            return (
+                None
+                if platform is None
+                else RoutinePlatformToolKey(kind="platform", tool_id=platform)
+            )
+        origin = tool_origin(tool)
+        if origin is not None:
+            return RoutineMcpToolKey(connection_id=origin.connection_id, tool_id=origin.tool_id)
+        for binding in spec.capabilities:
+            if not binding.enabled or binding.id != tool.capability_id:
+                continue
+            for declared in capability(binding.id).effective_tools(binding.tool_overrides):
+                if declared.name == tool.name:
+                    return RoutineCapabilityToolKey(capability_id=binding.id, tool_id=declared.id)
+        return None
+
+    def tools_off(self, spec: AgentSpec) -> tuple[RoutineToolsOff, ...]:
+        """Hide what the owner turned off from the root agent's model.
+
+        Only the root's: a delegate's tools are its own spec's, and a key naming
+        a capability tool would otherwise reach the same tool of every delegate.
+
+        Raises:
+            AuthorizationError: If a setting names a tool the model provider runs
+                under this spec, where neither `ask` nor `off` can be enforced -
+                as when the agent moved a tool to its provider after the owner
+                narrowed it.
+        """
+        settings = {key: value for key, value in self.tool_settings.items() if value != "allow"}
+        if self.routine_kind != "trigger" or not settings:
+            return ()
+        unenforceable = sorted(key.tool_id for key in provider_executed(spec) if key in settings)
+        if unenforceable:
+            raise AuthorizationError(
+                message=(
+                    "This routine narrows a tool the model provider now runs, where "
+                    "the narrowing cannot be enforced. Review the routine's tools."
+                ),
+                details={"tools": unenforceable},
+            )
+        off = {key for key, value in settings.items() if value == "off"}
+        if not off:
+            return ()
+        return (RoutineToolsOff(hidden=lambda tool: self.tool_key(spec, tool) in off),)
 
     def allows_tool(self, tool: ToolDefinition) -> bool:
         origin = tool_origin(tool)
@@ -156,9 +224,24 @@ class RoutineAuthority:
         ):
             raise RoutineSourcesRequired()
 
+    def require_materialized(
+        self, skills: list[Skill], contexts: list[ContextFile], *, namespace: str = "root"
+    ) -> None:
+        if self.source_policy is None or self.source_policy.mode == "trust_agent":
+            return
+        approved = self.source_policy.behavior
+        if approved is None:
+            return
+        if any(
+            approved.get(key) != value
+            for key, value in materialized_behavior(skills, contexts, namespace=namespace).items()
+        ):
+            raise RoutineSourcesRequired()
+
     def require_spec(self, spec: AgentSpec) -> None:
         if self.routine_kind == "trigger" and (
-            self.source_policy is None or spec_fingerprint(spec) != self.source_policy.spec_hash
+            self.source_policy is None
+            or self.source_policy.spec_hash not in compatible_spec_fingerprints(spec)
         ):
             raise RoutineSourcesRequired()
 
@@ -199,11 +282,11 @@ class RoutineAuthority:
                     )
             except PydanticValidationError:
                 raise _refused() from None
-        action_consents: tuple[RoutineConsent, ...] = ()
         mcp_sources: dict[UUID, McpSourceIdentity] | None = None
         local_target_hash: str | None = None
         reviewed_sources: RoutineSourcePolicy | None = None
         result_mode: Literal["report", "inbox"] = "report"
+        chat_mode: Literal["per_run", "shared"] | None = None
         acts_as_creator = (
             ctx.fired_as_creator is not None
             if run is None
@@ -222,6 +305,18 @@ class RoutineAuthority:
                 if not isinstance(recorded_actor, bool):
                     raise _refused()
                 acts_as_creator = recorded_actor
+            recorded_chat = (
+                trigger.chat_mode if run is None else (run.routine_policy or {}).get("chat_mode")
+            )
+            if recorded_chat not in (None, "per_run", "shared"):
+                raise _refused()
+            chat_mode = (
+                "per_run"
+                if recorded_chat == "per_run"
+                else "shared"
+                if recorded_chat == "shared"
+                else None
+            )
             mode = (
                 trigger.result_mode
                 if run is None
@@ -237,12 +332,6 @@ class RoutineAuthority:
                 raise RoutineSourcesRequired()
             mcp_sources = account_identities(reviewed_sources)
             try:
-                recorded = (
-                    trigger.action_consents
-                    if run is None
-                    else (run.routine_policy or {}).get("action_consents", [])
-                )
-                action_consents = tuple(CONSENTS.validate_python(recorded))
                 source_policy = (
                     None if run is None else (run.routine_policy or {}).get("mcp_sources")
                 )
@@ -266,7 +355,14 @@ class RoutineAuthority:
         member = await member_repo.get_active(
             db, organization_id=ctx.organization_id, user_id=person
         )
-        if member is None or (run is None and member.role != ctx.role):
+        if member is None or (
+            run is None
+            and (
+                member.role != ctx.role
+                or member.custom_role_id != ctx.custom_role_id
+                or member.role_perms != ctx.role_perms
+            )
+        ):
             raise _refused()
         authority = cls(
             routine_id=origin,
@@ -274,15 +370,16 @@ class RoutineAuthority:
             user_id=person,
             root_agent_id=agent_id,
             role=member.role,
+            custom_role_id=member.custom_role_id,
+            role_perms=member.role_perms,
             acts_as_creator=acts_as_creator,
             routine_kind="watch" if kind == "watch" else "trigger",
+            chat_mode=chat_mode,
             result_mode=result_mode,
             sources=sources,
-            action_consents=action_consents,
             mcp_sources=mcp_sources,
             source_policy=reviewed_sources,
             local_target_hash=local_target_hash,
-            root_version_id=version_id if run is None else run.agent_version_id,
         )
         await authority.check_in(db, agent_id)
         return authority
@@ -292,24 +389,47 @@ class RoutineAuthority:
         async with get_db_context() as db:
             await self.check_in(db, agent_id)
 
+    def _same_role(self, current: AuthContext) -> bool:
+        # Editing a custom role in place leaves its id unchanged.
+        return (
+            current.role == self.role
+            and current.custom_role_id == self.custom_role_id
+            and current.role_perms == self.role_perms
+        )
+
     async def check_in(self, db: AsyncSession, agent_id: UUID) -> None:
+        trigger = None
         if self.routine_kind == "watch":
             await self._watch_in(db)
         else:
-            await self._trigger_in(db)
+            trigger = await self._trigger_in(db)
         await self._actor_in(db, agent_id)
+        if trigger is not None:
+            assert self.source_policy is not None
+            from app.services.authz import PrincipalService
 
-    async def _trigger_in(self, db: AsyncSession) -> None:
+            actor = await PrincipalService(db).for_deferred_member(
+                organization_id=self.organization_id, user_id=self.user_id
+            )
+            if actor is None or not self._same_role(actor):
+                raise _refused()
+            if self.source_policy.mode == "trust_agent":
+                reason = await trust_blocked(db, actor, trigger)
+                if reason is not None:
+                    raise RoutineTrustRefused(details={"reason": reason})
+            await RoutineSourceService(db).require_behavior(actor, trigger, self.source_policy)
+
+    async def _trigger_in(self, db: AsyncSession) -> AgentTrigger:
         trigger = await agent_trigger_repo.get(
             db, self.routine_id, organization_id=self.organization_id
         )
         trigger = self._require_trigger(trigger)
         if trigger.one_shot is True:
-            from app.services.access import member_context
+            from app.services.authz import PrincipalService
             from app.services.task_access import execution_allows
 
-            ctx = await member_context(
-                db, organization_id=self.organization_id, user_id=self.user_id
+            ctx = await PrincipalService(db).for_member(
+                organization_id=self.organization_id, user_id=self.user_id
             )
             if ctx is None or not await execution_allows(db, ctx, trigger.id):
                 raise _refused()
@@ -328,6 +448,7 @@ class RoutineAuthority:
                 is None
             ):
                 raise _refused()
+        return trigger
 
     def local_context(self, ctx: AuthContext, *, public_origin: bool) -> AuthContext:
         """A resumed workspace belongs to the original routine owner, never its approver."""
@@ -337,6 +458,8 @@ class RoutineAuthority:
             ctx,
             user_id=self.user_id,
             role=self.role,
+            custom_role_id=self.custom_role_id,
+            role_perms=self.role_perms,
             api_key_id=None,
             source_conversation_id=None,
             subject_is_publisher_fallback=False,
@@ -361,11 +484,28 @@ class RoutineAuthority:
             or (self.acts_as_creator and not trigger.runs_as_creator)
         ):
             raise _refused()
+        current_policy = read_policy(trigger.approved_sources)
         if (
             self.source_policy is None
-            or read_policy(trigger.approved_sources).id != self.source_policy.id
+            or current_policy.id != self.source_policy.id
+            or (
+                current_policy.mode,
+                current_policy.tools,
+                current_policy.delegates,
+                current_policy.grandfathered,
+            )
+            != (
+                self.source_policy.mode,
+                self.source_policy.tools,
+                self.source_policy.delegates,
+                self.source_policy.grandfathered,
+            )
             or source_scope(trigger) != self.source_policy.scope_hash
             or trigger.created_by_user_id != self.source_policy.consented_by
+            or (
+                self.source_policy.intent_hash is not None
+                and self.source_policy.intent_hash != routine_intent(trigger)
+            )
         ):
             raise RoutineSourcesRequired()
         try:
@@ -407,7 +547,7 @@ class RoutineAuthority:
             or not connection.is_enabled
             or connection.user_id != self.user_id
             or connection.scope != "user"
-            or connection.purpose != "mcp"
+            or connection.purpose != ("account" if self.sources.integration_product_id else "mcp")
             or hashlib.sha256(connection.url.encode()).hexdigest() != self.sources.endpoint_hash
             or self.sources.authorization_generation is None
             or connection.authorization_generation != self.sources.authorization_generation
@@ -423,14 +563,13 @@ class RoutineAuthority:
             raise _refused()
 
     async def _actor_in(self, db: AsyncSession, agent_id: UUID) -> None:
-        member = await member_repo.get_active(
-            db, organization_id=self.organization_id, user_id=self.user_id
+        from app.services.authz import PrincipalService
+
+        current = await PrincipalService(db).for_deferred_member(
+            organization_id=self.organization_id, user_id=self.user_id
         )
-        if member is None or member.role != self.role:
+        if current is None or not self._same_role(current):
             raise _refused()
-        current = AuthContext(
-            user_id=self.user_id, organization_id=self.organization_id, role=member.role
-        )
         if self.source_policy is not None and self.source_policy.project_id is not None:
             try:
                 await ProjectService(db).source_for_routine(current, self.source_policy.project_id)
@@ -448,87 +587,135 @@ class RoutineAuthority:
                 raise _refused()
 
     async def action_policy(
-        self, agent_id: UUID, spec: AgentSpec, tool: ToolDefinition
+        self,
+        agent_id: UUID,
+        spec: AgentSpec,
+        tool: ToolDefinition,
+        *,
+        namespace: str = "root",
     ) -> RoutineToolDecision:
-        """Default to approval for effects; only current, snapshotted consent may waive it."""
+        """Whether the routine, on top of the agent's own gate, makes this call wait.
+
+        `off` refuses it. In a reviewed routine an effectful call asks unless its
+        review allows it and the creator may still allow it; a trusting routine
+        leaves the decision to the agent unless the review says ask. A delegate
+        follows the routine's delegate setting, except that `off` and `ask` on an
+        MCP connection's or platform tool bind every agent calling it.
+        """
         async with get_db_context() as db:
             await self.check_in(db, agent_id)
-            # The native loader has no registry capability_id. Its owned kind,
-            # not an MCP tool's claimed name/read-only hint, identifies a skill
-            # instruction read. Explicit agent gates still run in ApprovalGate.
-            if (
-                tool.name == READ_SKILL
-                and tool.tool_kind == SKILL_LOAD_KIND.id
-                and tool_origin(tool) is None
-                and any(binding.id == "skills" and binding.enabled for binding in spec.capabilities)
-            ):
+            trigger = (
+                self._require_trigger(
+                    await agent_trigger_repo.get(
+                        db, self.routine_id, organization_id=self.organization_id
+                    )
+                )
+                if self.routine_kind == "trigger"
+                else None
+            )
+            root = namespace == "root" and agent_id == self.root_agent_id
+            key = self.tool_key(spec, tool) if trigger is not None else None
+            if not root and isinstance(key, RoutineCapabilityToolKey):
+                # A delegate's capability tool is its own spec's, not the root's
+                # of the same name. An MCP or platform key names one connection,
+                # or the creator's platform identity, whichever agent calls it.
+                key = None
+            setting = None if key is None else self.tool_settings.get(key)
+            if setting == "off":
+                raise AuthorizationError(message="This tool is turned off for this routine")
+            effect = await self._effect(db, spec, tool, trigger)
+            if self.routine_kind == "watch":
+                # A watch reviews its one source, not tools: every effect asks.
+                return RoutineToolDecision(required=effect is not False)
+            assert self.source_policy is not None
+            policy = self.source_policy
+            # The same rule the review and the readiness count show. Standing
+            # consent is assumed here and checked below only where it decides.
+            outcome = (
+                decide(
+                    effect=effect,
+                    setting=setting,
+                    mode=policy.mode,
+                    grandfathered=policy.grandfathered,
+                    can_allow=True,
+                )
+                if root
+                else decide_delegate(
+                    effect=effect,
+                    delegates=policy.delegates,
+                    mode=policy.mode,
+                    grandfathered=policy.grandfathered,
+                    can_allow=True,
+                )
+            )
+            if not root and setting == "ask":
+                # Delegates share one setting, but not past the creator's own Ask first.
+                outcome = "ask"
+            if outcome == "run":
+                # The normal ApprovalGate still enforces the agent, connection,
+                # mandatory platform and native consent floors.
                 return RoutineToolDecision()
-            if tool.capability_id is None:
-                origin = tool_origin(tool)
-                if origin is None and tool.name == SEARCH_TOOLS:
-                    return RoutineToolDecision()
-                # The platform's own server, marked so by the run's toolset and
-                # never by the server: what it sends lands under `meta`.
-                platform = (
-                    _platform_tool_names().get(tool.name)
-                    if origin is None and (tool.metadata or {}).get(PLATFORM_TOOL) is True
-                    else None
-                )
-                if platform is not None:
-                    if not needs_approval(tool, "writes"):
-                        return RoutineToolDecision()
-                    return RoutineToolDecision(
-                        required=True,
-                        consented_by=await self._consent_in(
-                            db,
-                            agent_id,
-                            RoutinePlatformActionKey(kind="platform", tool_id=platform),
-                        ),
-                    )
-                if origin is not None:
-                    await self._mcp_in(db, origin)
-                required = needs_approval(tool, "writes")
-                if not required or origin is None or not 1 <= len(origin.tool_id) <= 1000:
-                    return RoutineToolDecision(required=required)
-                key = RoutineMcpActionKey(
-                    connection_id=origin.connection_id,
-                    authorization_generation=origin.identity.authorization_generation,
-                    endpoint_hash=origin.identity.endpoint_hash,
-                    tool_id=origin.tool_id,
-                )
-                return RoutineToolDecision(
-                    required=True, consented_by=await self._consent_in(db, agent_id, key)
-                )
-            for binding in spec.capabilities:
-                if not binding.enabled or binding.id != tool.capability_id:
-                    continue
-                definition = capability(binding.id)
-                for declared in definition.effective_tools(binding.tool_overrides):
-                    if declared.name != tool.name:
-                        continue
-                    trigger = (
-                        await agent_trigger_repo.get_by_id(db, self.routine_id, fresh=True)
-                        if self.routine_kind == "trigger"
-                        else None
-                    )
-                    effect = routine_effect(
+            if outcome == "ask" or not await allow_holds(
+                db, organization_id=self.organization_id, user_id=self.user_id
+            ):
+                return RoutineToolDecision(required=True)
+            return RoutineToolDecision(required=True, consented_by=self.user_id)
+
+    async def _effect(
+        self,
+        db: AsyncSession,
+        spec: AgentSpec,
+        tool: ToolDefinition,
+        trigger: AgentTrigger | None,
+    ) -> bool | None:
+        """Whether the call changes something: False for a read, None when unknown.
+
+        An MCP tool is checked against the reviewed account on the way.
+        """
+        if (
+            tool.name == "agenticos_publish_inbox_finding"
+            and (tool.metadata or {}).get(PLATFORM_TOOL) is True
+        ):
+            # Private reporting is the run's output, not a standing grant to
+            # operate the platform. An explicit spec gate still applies.
+            return False
+        # The native loader has no registry capability_id. Its owned kind,
+        # not an MCP tool's claimed name/read-only hint, identifies a skill
+        # instruction read. Explicit agent gates still run in ApprovalGate.
+        if (
+            tool.name == READ_SKILL
+            and tool.tool_kind == SKILL_LOAD_KIND.id
+            and tool_origin(tool) is None
+            and any(binding.id == "skills" and binding.enabled for binding in spec.capabilities)
+        ):
+            return False
+        if tool.capability_id is None:
+            origin = tool_origin(tool)
+            if origin is None and tool.name == SEARCH_TOOLS:
+                return False
+            # The platform's own server, marked so by the run's toolset and
+            # never by the server: what it sends lands under `meta`.
+            if (
+                origin is None
+                and (tool.metadata or {}).get(PLATFORM_TOOL) is True
+                and _platform_tool_names().get(tool.name) is not None
+            ):
+                return needs_approval(tool, "writes")
+            if origin is not None:
+                await self._mcp_in(db, origin)
+            return needs_approval(tool, "writes")
+        for binding in spec.capabilities:
+            if not binding.enabled or binding.id != tool.capability_id:
+                continue
+            definition = capability(binding.id)
+            for declared in definition.effective_tools(binding.tool_overrides):
+                if declared.name == tool.name:
+                    return routine_effect(
                         definition,
                         declared,
                         local=trigger is not None and trigger.local_target is not None,
                     )
-                    if not effect:
-                        return RoutineToolDecision()
-                    return RoutineToolDecision(
-                        required=True,
-                        consented_by=await self._consent_in(
-                            db,
-                            agent_id,
-                            RoutineActionKey(capability_id=binding.id, tool_id=declared.id),
-                        ),
-                    )
-            # Framework/third-party capability tools absent from the declared catalog
-            # have no authority that the routine can grant by guessing a name.
-            return RoutineToolDecision(required=True)
+        return None
 
     async def _mcp_in(self, db: AsyncSession, origin: McpToolOrigin) -> None:
         expected = None if self.mcp_sources is None else self.mcp_sources.get(origin.connection_id)
@@ -585,56 +772,3 @@ class RoutineAuthority:
             )
         ):
             raise _refused()
-
-    async def _consent_in(
-        self, db: AsyncSession, agent_id: UUID, key: RoutineAction
-    ) -> UUID | None:
-        if (
-            self.routine_kind != "trigger"
-            or agent_id != self.root_agent_id
-            or not self.action_consents
-            or self.root_version_id is None
-        ):
-            return None
-        trigger = await agent_trigger_repo.get_by_id(db, self.routine_id, fresh=True)
-        organization = await organization_repo.get_by_id(db, self.organization_id)
-        trigger = self._require_trigger(trigger)
-        if organization is None:
-            raise _refused()
-        if not organization.chat_may_waive_approvals:
-            return None
-        member = await member_repo.get_active(
-            db, organization_id=self.organization_id, user_id=self.user_id
-        )
-        if member is None:
-            raise _refused()
-        if not AuthContext(
-            user_id=self.user_id, organization_id=self.organization_id, role=member.role
-        ).has(Perm.APPROVALS_DECIDE):
-            return None
-        try:
-            current = CONSENTS.validate_python(trigger.action_consents)
-        except PydanticValidationError:
-            raise _refused() from None
-        version = await agent_repo.get_version(
-            db, self.root_version_id, organization_id=self.organization_id
-        )
-        if version is None:
-            return None
-        instructions = await instruction_fingerprint(
-            db,
-            organization_id=self.organization_id,
-            spec=AgentSpec.model_validate(version.spec),
-            project_id=trigger.project_id,
-        )
-        for consent in self.action_consents:
-            if (
-                consent in current
-                and consent.consented_by == self.user_id
-                and consent.version_id == self.root_version_id
-                and consent.intent_hash == action_intent(trigger)
-                and consent.instructions_hash == instructions
-                and action_key(consent) == key
-            ):
-                return self.user_id
-        return None

@@ -1,9 +1,12 @@
 """Real Monty feeds resumed through the platform approval gate."""
 
 import json
+import uuid
+from collections.abc import Container
+from pathlib import Path
 
 import pytest
-from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai import Agent, AgentRunResult, RunContext, ToolDefinition
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -25,9 +28,10 @@ from app.agents.approval import (
 )
 from app.agents.capabilities.approval._capability import ApprovalGate
 from app.agents.code_checkpoint import CodeCheckpoint
-from app.agents.code_mode import CodeCalls, code_mode
+from app.agents.code_mode import CodeCallArguments, CodeCalls, code_mode
 from app.agents.deps import AgentDeps
-from app.agents.manifest import RunRecorder
+from app.agents.durable_code import DurableCodeToolset, _type_stubs
+from app.agents.manifest import RunRecorder, as_payload
 from app.agents.mcp import NEEDS_APPROVAL
 from app.agents.tool_errors import ToolErrors
 
@@ -193,8 +197,9 @@ async def test_an_unrestorable_checkpoint_never_runs_an_approved_tool(damage: st
 class _Script:
     """A fresh agent/worker and JSON-round-tripped state for every segment."""
 
-    def __init__(self, code: str, *, sequential: bool = False) -> None:
+    def __init__(self, code: str, *, sequential: bool = False, built_order: bool = False) -> None:
         self.code = code
+        self.built_order = built_order
         self.effects: list[int] = []
         self.reads: list[int] = []
         self.active = 0
@@ -217,6 +222,15 @@ class _Script:
             sequential=sequential,
         )
         self.tools.add_function(self.read, name="read", takes_ctx=False)
+        self.stamped: list[object] = []
+        self.script_calls: dict[str, list[str]] = {}
+        self.tools.add_function(
+            self.stamp, name="stamp", takes_ctx=False, metadata={NEEDS_APPROVAL: True}
+        )
+
+    async def stamp(self, who: uuid.UUID) -> str:
+        self.stamped.append(who)
+        return "stamped"
 
     async def write(self, i: int) -> int:
         if self.failure is not None:
@@ -269,12 +283,26 @@ class _Script:
             FunctionModel(self.respond),
             output_type=str | DeferredToolRequests,
             toolsets=[self.tools],
-            capabilities=[
-                ToolErrors(),
-                self.gate,
-                code_mode(approval_required=frozenset(), asking=frozenset(), max_tool_calls=100),
-                CodeCalls(self.recorder),
-            ],
+            capabilities=(
+                [
+                    ToolErrors(),
+                    CodeCalls(self.recorder),
+                    self.gate,
+                    code_mode(
+                        approval_required=frozenset(), asking=frozenset(), max_tool_calls=100
+                    ),
+                    CodeCallArguments(),
+                ]
+                if self.built_order
+                else [
+                    ToolErrors(),
+                    self.gate,
+                    code_mode(
+                        approval_required=frozenset(), asking=frozenset(), max_tool_calls=100
+                    ),
+                    CodeCalls(self.recorder),
+                ]
+            ),
         )
         result = await agent.run(
             "work" if not self.history else None,
@@ -291,6 +319,10 @@ class _Script:
         self.saved = {
             key: CodeCheckpoint.model_validate_json(value.model_dump_json())
             for key, value in deps.code_continuations.checkpoints.items()
+        }
+        self.script_calls = {
+            key: [made.call.tool_call_id for made in calls]
+            for key, calls in deps.code_continuations.script_calls.items()
         }
         return result
 
@@ -440,6 +472,25 @@ async def test_delegate_checkpoint_identity_and_frozen_approval_arguments(
     assert script.requests == 2
 
 
+@pytest.mark.security
+async def test_the_run_view_shows_the_arguments_an_approval_let_run() -> None:
+    """Built as the factory builds it, the manifest sits outside the gate, which runs the
+    approved arguments rather than the ones the script asked with."""
+    script = _Script("await write(i=1)", built_order=True)
+    assert isinstance((await script.step()).output, DeferredToolRequests)
+    (parked,) = as_payload(script.recorder)["code_runs"][0]["calls"]
+    assert (parked["args"], parked["status"]) == ('{"i": 1}', "awaiting_approval")
+    (pending,) = script.pending
+    script.decisions[pending] = ApprovalGranted({"i": 99})
+    script.pending.clear()
+
+    assert (await script.step()).output == "done"
+
+    assert script.effects == [99]
+    (ran,) = as_payload(script.recorder)["code_runs"][0]["calls"]
+    assert (ran["args"], ran["status"]) == ('{"i": 99}', "returned")
+
+
 def test_a_resumed_manifest_replaces_the_partial_script_without_losing_other_scripts() -> None:
     from app.agents.manifest import carried_over
 
@@ -450,6 +501,31 @@ def test_a_resumed_manifest_replaces_the_partial_script_without_losing_other_scr
         after,
         other,
     ]
+
+
+async def test_sequential_calls_stay_inline_in_both_harness_catalogs() -> None:
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai.usage import RunUsage
+
+    ctx = RunContext(deps=AgentDeps(), model=TestModel(), usage=RunUsage())
+    toolset = DurableCodeToolset(wrapped=FunctionToolset[AgentDeps]())
+    assert await toolset._renders_sequential_async(ctx) is False
+    tools = {
+        "read": ToolDefinition(name="read"),
+        "write": ToolDefinition(name="write", sequential=True),
+    }
+
+    def legacy(definitions: dict[str, ToolDefinition]) -> str:
+        assert definitions == tools
+        return "legacy"
+
+    def current(definitions: dict[str, ToolDefinition], inline_names: Container[str]) -> str:
+        assert definitions == tools
+        assert "write" in inline_names and "read" not in inline_names
+        return "current"
+
+    assert _type_stubs(legacy, tools) == "legacy"
+    assert _type_stubs(current, tools) == "current"
 
 
 async def test_a_sequential_tool_continues_at_the_saved_function_call() -> None:
@@ -684,16 +760,28 @@ async def test_binary_arguments_survive_the_approval_checkpoint() -> None:
 
 
 @pytest.mark.security
-async def test_a_read_only_hint_change_cannot_bypass_a_recorded_rejection() -> None:
-    script = _Script("await write(i=1)")
+@pytest.mark.parametrize("note", [None, "Use the draft instead"])
+async def test_a_read_only_hint_change_cannot_bypass_a_recorded_rejection(note: str | None) -> None:
+    script = _Script(
+        "try:\n    await write(i=1)\nexcept RuntimeError as error:\n    message = str(error)\nmessage"
+    )
     assert isinstance((await script.step()).output, DeferredToolRequests)
     for key in script.pending:
-        script.decisions[key] = ApprovalRejected("Rejected by reviewer")
+        script.decisions[key] = ApprovalRejected(note)
     script.pending.clear()
     script.tools.tools["write"].metadata = {NEEDS_APPROVAL: False}
     result = await script.step()
     assert result.output == "done"
     assert script.effects == []
+    (returned,) = [
+        part
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returned.content == (
+        f"The tool call was not approved: {note}" if note else "The tool call was not approved"
+    )
 
 
 @pytest.mark.parametrize("failure", ["budget", "guardrail"])
@@ -746,7 +834,7 @@ async def test_a_concurrent_quota_stop_outweighs_an_approval_pause(
 
     async def observed(feed: _Feed, host_call: CodeHostCall) -> None:
         await call(feed, host_call)
-        if feed.execution.usage_limit_exceeded is not None:
+        if feed.execution.run_ending_error is not None:
             quota_stopped.set()
 
     async def delayed(request: ApprovalRequest) -> ApprovalDecision:
@@ -882,8 +970,6 @@ async def test_a_script_without_an_approval_channel_refuses_the_gated_handler(
 
 
 async def test_routine_authorization_refusals_remain_script_errors() -> None:
-    from pydantic_ai.tools import ToolDefinition
-
     from app.agents.routine_actions import RoutineToolDecision
     from app.core.exceptions import AuthorizationError
 
@@ -984,3 +1070,210 @@ async def test_invalid_sleep_cannot_credit_the_persisted_budget(module: str, dur
     script.approve()
     assert (await script.step()).output == "done"
     assert script.effects == [1]
+
+
+async def test_each_segment_reports_only_the_script_calls_it_settled() -> None:
+    """Calls made before a park go into the parked turn; the resume adds only the rest.
+
+    The transcript appends each segment's calls to the script's row, so a call
+    reported twice would be answered twice from a recording of the run.
+    """
+    script = "answers=[]\nfor i in range(3):\n    try:\n        answers.append(await write(i=i))\n    except RuntimeError:\n        answers.append('rejected')\nanswers"
+    toolset = FunctionToolset[AgentDeps](id="writes")
+
+    @toolset.tool(metadata={NEEDS_APPROVAL: True})
+    async def write(ctx: RunContext[AgentDeps], i: int) -> int:
+        return i * 2
+
+    decisions: dict[str, bool] = {}
+
+    async def approve(request: ApprovalRequest) -> ApprovalDecision:
+        decision = decisions.get(request.tool_call_id)
+        if decision is None:
+            decisions.setdefault(request.tool_call_id, request.tool_args["i"] != 1)
+            return ApprovalPending()
+        return ApprovalGranted(request.tool_args) if decision else ApprovalRejected("no")
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart("done")])
+        return ModelResponse(
+            parts=[ToolCallPart("run_code", {"code": script}, tool_call_id="script")]
+        )
+
+    history: list[ModelMessage] = []
+    checkpoints: dict[str, CodeCheckpoint] = {}
+    replay: DeferredToolResults | None = None
+    segments: list[list[tuple[str, str]]] = []
+    for _ in range(4):
+        deps = AgentDeps(request_approval=approve)
+        deps.code_continuations.checkpoints.update(checkpoints)
+        agent = Agent[AgentDeps, str | DeferredToolRequests](
+            FunctionModel(model),
+            output_type=str | DeferredToolRequests,
+            toolsets=[toolset],
+            capabilities=[
+                ApprovalGate(required_tool_names=frozenset({"write"})),
+                code_mode(
+                    approval_required=frozenset({"write"}), asking=frozenset(), max_tool_calls=5
+                ),
+            ],
+        )
+        result = await agent.run(
+            "write" if not history else None,
+            deps=deps,
+            message_history=history,
+            deferred_tool_results=replay,
+        )
+        segments.append(
+            [
+                (made.call.tool_call_id, made.returned.outcome)
+                for made in deps.code_continuations.script_calls.get("script", [])
+            ]
+        )
+        history = ModelMessagesTypeAdapter.validate_json(
+            ModelMessagesTypeAdapter.dump_json(result.all_messages())
+        )
+        checkpoints = {
+            key: CodeCheckpoint.model_validate(json.loads(value.model_dump_json()))
+            for key, value in deps.code_continuations.checkpoints.items()
+        }
+        if not isinstance(result.output, DeferredToolRequests):
+            break
+        replay = DeferredToolResults(approvals={"script": ToolApproved()})
+
+    assert segments == [
+        [],
+        [("script__1", "success")],
+        [("script__2", "failed")],
+        [("script__3", "success")],
+    ]
+
+
+@pytest.mark.security
+async def test_a_continuation_approved_with_a_typed_argument_receives_it_typed() -> None:
+    """The row holds the id as text; what the tool receives is a `UUID` again."""
+    asked, approved = uuid.uuid4(), uuid.uuid4()
+    script = _Script(f'await stamp(who="{asked}")', built_order=True)
+    assert isinstance((await script.step()).output, DeferredToolRequests)
+    (pending,) = script.pending
+    script.decisions[pending] = ApprovalGranted({"who": str(approved)})
+    script.pending.clear()
+
+    assert (await script.step()).output == "done"
+
+    assert script.stamped == [approved]
+
+
+_FIXTURES = Path(__file__).parent / "fixtures"
+_PARKED_ON_0_80 = _FIXTURES / "code_checkpoint_harness_0_80.json"
+_PARKED_ON_0_76 = _FIXTURES / "code_checkpoint_harness_0_76.json"
+# v1.99.0 (Harness 0.75, Monty 1.6.0): `_parked_state` without `script_calls`, on that tag.
+_PARKED_ON_0_75 = _FIXTURES / "code_checkpoint_harness_0_75.json"
+_OLDER_RUNTIMES = [
+    pytest.param(_PARKED_ON_0_80, "harness/0.80.0;monty/1.7.0", id="harness-0.80"),
+    pytest.param(_PARKED_ON_0_76, "harness/0.76.0;monty/1.7.0", id="harness-0.76"),
+    pytest.param(_PARKED_ON_0_75, "harness/0.75.0;monty/1.6.0", id="harness-0.75-monty-1.6"),
+]
+_PARKED_SCRIPT = "data = await read(i=0)\nawait write(i=1)\nlen(data)"
+
+
+async def _parked_state() -> dict[str, object]:
+    """Park `_PARKED_SCRIPT` at its gated write and return the state a run stores.
+
+    The binary `read` settles before the park, so the history holds a bytes
+    result. `_PARKED_ON_0_80` and `_PARKED_ON_0_76` are this, written by Harness
+    0.80.0 and 0.76.0 with Monty 1.7.0; regenerate one from a checkout on its lock with:
+
+        uv run python -c "import anyio, json; from tests.test_code_continuation
+        import _parked_state; print(json.dumps(anyio.run(_parked_state), indent=1))"
+    """
+    script = _Script(_PARKED_SCRIPT)
+    assert isinstance((await script.step()).output, DeferredToolRequests)
+    assert script.reads == [0]
+    assert script.script_calls == {"script": ["script__1"]}
+    return {
+        "history": json.loads(ModelMessagesTypeAdapter.dump_json(script.history)),
+        "checkpoints": {
+            key: json.loads(saved.model_dump_json()) for key, saved in script.saved.items()
+        },
+    }
+
+
+def _resume(state: dict[str, object]) -> _Script:
+    script = _Script(_PARKED_SCRIPT)
+    script.history = ModelMessagesTypeAdapter.validate_python(state["history"])
+    checkpoints = state["checkpoints"]
+    assert isinstance(checkpoints, dict)
+    script.saved = {key: CodeCheckpoint.model_validate(saved) for key, saved in checkpoints.items()}
+    return script
+
+
+async def test_the_parked_script_resumes_once_on_the_current_harness() -> None:
+    """The control for the older checkpoints: the same state, parked by this runtime."""
+    script = _resume(await _parked_state())
+    script.decisions["script__2"] = ApprovalGranted({"i": 1})
+
+    assert (await script.step()).output == "done"
+
+    assert script.effects == [1]
+    assert script.reads == []
+    assert script.script_calls == {"script": ["script__2"]}
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(("parked", "runtime"), _OLDER_RUNTIMES)
+@pytest.mark.parametrize(
+    "change", ["approved", "rejected", "changed_definition", "revoked", "guardrail", "quota"]
+)
+async def test_a_checkpoint_parked_on_an_older_runtime_is_refused_without_running_anything(
+    change: str, parked: Path, runtime: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Harness or Monty upgrade invalidates a parked script rather than resuming it.
+
+    The runtime check comes before every other one: whatever changed while the
+    run waited, nothing the script asked for runs, the read it settled before
+    the park is not repeated or reported again, and the model is told so.
+    """
+    state = json.loads(parked.read_text())
+    assert {saved["runtime"] for saved in state["checkpoints"].values()} == {runtime}
+    script = _resume(state)
+    script.decisions["script__2"] = (
+        ApprovalRejected("no") if change == "rejected" else ApprovalGranted({"i": 1})
+    )
+    if change == "changed_definition":
+
+        async def write(i: int, note: str = "") -> int:
+            script.effects.append(i)
+            return i
+
+        script.tools.tools.pop("write")
+        script.tools.add_function(
+            write, name="write", takes_ctx=False, metadata={NEEDS_APPROVAL: True}
+        )
+    elif change == "revoked":
+        script.allowed = False
+    elif change == "guardrail":
+        from pydantic_ai_harness import _code_tools
+
+        async def blocked(_ctx: RunContext[AgentDeps]) -> bool:
+            return False
+
+        monkeypatch.setattr(_code_tools, "input_guardrails_allow", blocked)
+
+    result = await script.step(quota=2 if change == "quota" else 100)
+
+    assert result.output == "done"
+    assert script.effects == []
+    assert script.reads == []
+    assert script.script_calls == {}
+    (returned,) = [
+        part
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returned.outcome == "failed"
+    # The runtime check's own refusal, not the later identity check's.
+    assert "saved code execution is incompatible" in str(returned.content)
+    assert "No pending tool ran" in str(returned.content)

@@ -10,6 +10,9 @@ export type ArtifactTheme = "light" | "dark";
  * from a short-lived signed address (`ArtifactView`).
  */
 
+import type { PresentedFile } from "@/lib/presented-file";
+import type { SlidePage } from "./artifact-slides";
+import type { ParkedQuestion } from "./runs";
 import type { Visibility } from "./sharing";
 import type { ColumnTypeName } from "./tables";
 
@@ -54,6 +57,7 @@ export interface Artifact {
   live: boolean;
   /** The groups it is shared with, by name (#2124). Only the listing carries it. */
   shared_groups?: string[];
+  my_departments?: string[];
   published_at: string;
   current_version: ArtifactVersion | null;
   /**
@@ -66,7 +70,24 @@ export interface Artifact {
 }
 
 /** The public link's settings, which hold whether or not the link is on. */
+interface PublicWorkflow {
+  app_version_id: string;
+  workflow_id: string;
+  workflow_version_id: string;
+}
+
+export interface PublicAppExecution extends PublicWorkflow {
+  retention_hours: number;
+  runs_per_minute: number;
+  max_files: number;
+  max_mb: number;
+  suffixes: string[];
+  results: boolean;
+}
+
 export interface ArtifactPublicLink {
+  execution_choices?: (PublicWorkflow & { name: string; label: string; version: number })[];
+  execution?: PublicAppExecution | null;
   expires_at: string | null;
   pinned_version_id: string | null;
   pinned_version: number | null;
@@ -128,6 +149,7 @@ export interface ArtifactConsent {
 
 /** One artifact as its own page reads it: with what the caller may do, decided by the server. */
 export interface ArtifactDetail extends Artifact {
+  discussion?: "hidden" | "view" | "comment" | "edit";
   can_edit: boolean;
   /** Whether the caller may hand the page to another member: its owner, or an Owner or Admin. */
   may_change_owner: boolean;
@@ -299,6 +321,7 @@ export interface ArtifactDisclosure {
  * `null` clears the expiry, the pin or the password.
  */
 export interface ArtifactPublicLinkUpdate {
+  execution?: PublicAppExecution | null;
   expires_at?: string | null;
   pinned_version_id?: string | null;
   password?: string | null;
@@ -354,11 +377,25 @@ export interface ArtifactView {
   actions_enabled: boolean;
   /** The workflows the served version declares that this viewer may run now. */
   actions: ArtifactActionView[];
+  /**
+   * A public link's or an embed's address of a version that declares a form: its
+   * frame may ask the page around it to send values to that form.
+   */
+  form_enabled?: boolean;
 }
 
 /** The input type a workflow's trigger declares for one field. */
 export type ActionFieldType =
-  "text" | "string_list" | "number" | "integer" | "boolean" | "date" | "choice";
+  | "text"
+  | "string_list"
+  | "number"
+  | "integer"
+  | "boolean"
+  | "date"
+  | "choice"
+  /** Files an App task supplies, named by the ids of its inputs (#3712). */
+  | "file"
+  | "files";
 
 /** One value an action's workflow asks for. */
 export interface ArtifactActionField {
@@ -370,10 +407,23 @@ export interface ArtifactActionField {
   options: string[];
 }
 
-/** A declared action the viewer may run now. */
+/** A declared action the viewer may run now: a workflow, or one of the page's agent's subagents (#3898). */
+export interface ProjectFiling {
+  project_id: string;
+  root: string;
+  group_by: string | null;
+  layout: "flat" | "separate";
+  collision: "timestamp" | "fail";
+}
+
 export interface ArtifactActionView {
-  workflow_id: string;
-  /** The workflow's own name - never the page's wording. */
+  destination?: ProjectFiling | null;
+  project_name?: string | null;
+  /** Absent from a server that predates agent actions: a workflow. */
+  kind?: "workflow" | "agent";
+  workflow_id: string | null;
+  agent_id?: string | null;
+  /** The workflow's or the agent's own name - never the page's wording. */
   name: string;
   /** What the page calls it: page copy, shown only as a quote. */
   label: string;
@@ -397,6 +447,30 @@ export interface ArtifactActionRun {
   output_text: string | null;
   output_structured: Record<string, unknown> | null;
   error_message: string | null;
+  /** The App task the run was submitted for, if any. */
+  task_id?: string | null;
+  /** The files the run delivered to its task, by id: never where they are kept. */
+  files?: ArtifactActionFile[];
+  /** It succeeded and its files are still being saved to its task. */
+  delivering?: boolean;
+  /** Why its files could not be saved to its task. */
+  delivery_error?: string | null;
+  /** An agent's run: what it asks its person and waits on (#3898). */
+  questions?: ParkedQuestion[];
+  /** An agent's run: its own id, which its answers are sent to. */
+  agent_run_id?: string | null;
+  /** An agent's run: the conversation it works in, one per App task. */
+  conversation_id?: string | null;
+  /** An agent's run: the existing files it presented, where they are kept. */
+  results?: PresentedFile[];
+}
+
+/** A delivered file as the page may name it. */
+export interface ArtifactActionFile {
+  id: string;
+  name: string;
+  content_type: string;
+  size: number;
 }
 
 /** What one field of a binding reads now: its column's current label and type. */
@@ -468,6 +542,7 @@ export interface ArtifactData {
 export type PublicArtifact =
   | {
       password_required: false;
+      interactive_url?: string | null;
       title: string;
       published_at: string;
       view: ArtifactView;
@@ -489,6 +564,7 @@ export type VoidReason = "replaced" | "page_changed" | "owner_changed" | "archiv
 /** One person or group an `audience` request asks to share the page with. */
 export interface ShareRequestSubject {
   level: "read" | "use" | "edit";
+  discussion?: "view" | "comment" | null;
   user_id: string | null;
   email: string | null;
   group_id: string | null;
@@ -588,4 +664,5 @@ export interface ArtifactThumbnail {
   state: "ready" | "unavailable";
   image: string | null;
   retryable?: boolean;
+  first_slide?: SlidePage | null;
 }

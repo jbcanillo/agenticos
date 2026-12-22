@@ -10,10 +10,12 @@ import {
   Loader2,
   Paperclip,
   RotateCcw,
+  Play,
   Send,
   X,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
+import { Button } from "@/components/ui/button";
 
 import type { QueuedMessage, SteerDraft } from "@/hooks/use-chat";
 import { cn } from "@/lib/utils";
@@ -32,6 +34,7 @@ interface PendingMessagesProps {
   onSendNow?: (id: string) => void;
   /** Absent where the order cannot change. */
   onMove?: (id: string, to: number) => void;
+  onResume?: () => void;
 }
 
 const ROW_ACTION =
@@ -55,12 +58,14 @@ export function PendingMessages({
   waitingForNetwork = false,
   onSendNow,
   onMove,
+  onResume,
 }: PendingMessagesProps) {
   const t = useTranslations("chat");
   const [open, setOpen] = useState(true);
   const [dragging, setDragging] = useState<string | null>(null);
   const [over, setOver] = useState<number | null>(null);
   if (messages.length === 0 && steers.length === 0) return null;
+  const paused = messages.some((message) => message.paused);
 
   const endDrag = () => {
     setDragging(null);
@@ -68,7 +73,7 @@ export function PendingMessages({
   };
 
   return (
-    <div className="panel border-foreground/8 mb-2 overflow-hidden rounded-xl border">
+    <div className="chat-composer-width panel border-foreground/8 mb-2 overflow-hidden rounded-xl border">
       <button
         type="button"
         aria-expanded={open}
@@ -88,7 +93,11 @@ export function PendingMessages({
               !waitingForNetwork && "max-sm:hidden",
             )}
           >
-            {waitingForNetwork ? t("queuedWaitingForNetwork") : t("queuedSendsAfterCurrent")}
+            {paused
+              ? t("queuedPaused")
+              : waitingForNetwork
+                ? t("queuedWaitingForNetwork")
+                : t("queuedSendsAfterCurrent")}
           </span>
         )}
         <ChevronDown
@@ -98,6 +107,15 @@ export function PendingMessages({
           )}
         />
       </button>
+
+      {paused && onResume && (
+        <div className="border-foreground/8 flex justify-end border-t px-2 py-1">
+          <Button type="button" variant="ghost" size="sm" onClick={onResume}>
+            <Play aria-hidden className="size-3.5" />
+            {t("resumeQueue")}
+          </Button>
+        </div>
+      )}
 
       {open && (
         <div className="border-foreground/8 max-h-56 scrollbar-thin overflow-y-auto border-t p-1.5">
@@ -119,6 +137,7 @@ export function PendingMessages({
               return (
                 <li
                   key={message.id}
+                  data-send-failed={waitingForNetwork || message.refused !== undefined || undefined}
                   draggable={onMove !== undefined}
                   onDragStart={(event) => {
                     event.dataTransfer.effectAllowed = "move";
@@ -150,7 +169,7 @@ export function PendingMessages({
                   <span className="text-muted-foreground w-4 shrink-0 text-center font-mono text-[11px] tabular-nums">
                     {index + 1}
                   </span>
-                  <span className="min-w-0 flex-1">
+                  <span data-queued-body className="min-w-0 flex-1">
                     <span className="text-foreground block truncate text-[13px]">
                       {message.content}
                     </span>
@@ -203,6 +222,7 @@ export function PendingMessages({
                       <button
                         type="button"
                         onClick={() => onRetry(message.id)}
+                        data-queued-retry
                         title={t("queuedRetry")}
                         className={cn(ROW_ACTION, "w-auto gap-1 px-1.5 text-xs")}
                       >
@@ -210,7 +230,7 @@ export function PendingMessages({
                         {t("queuedRetry")}
                       </button>
                     )}
-                    {onSendNow && (
+                    {onSendNow && !paused && !message.retryOf && (
                       <button
                         type="button"
                         onClick={() => onSendNow(message.id)}

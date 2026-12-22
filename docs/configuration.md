@@ -1,7 +1,15 @@
 # Configuration
 
-All configuration is managed via environment variables, loaded from
+Service configuration is managed through environment variables, loaded from
 `backend/.env` using [pydantic-settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/).
+
+Console presentation and notice timing are saved in the database through the UI.
+Deployment availability limits which chat-home elements and setup reminders may
+appear; organization defaults and personal membership preferences choose among
+those available elements. Reminder dismissal lasts 1, 3 or 7 days. Announcement
+expiry is enforced by the server, while a planned maintenance end is informational
+and does not reopen the installation. See [Console experience](console.md#console-experience)
+for the controls and inheritance rules.
 
 Settings are defined in `app/core/config.py` and accessed via the global
 `settings` object:
@@ -40,26 +48,31 @@ The config refuses an unset `VAULT_MASTER_KEY` outside `local`/`development`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `PROJECT_NAME` | `agenticos` | Display name for the project |
+| `PROJECT_NAME` | `AgenticOS` | Display name for the project |
 | `API_V1_STR` | `/api/v1` | API version prefix |
 | `DEBUG` | `false` | Enable debug mode (verbose errors, auto-reload) |
 | `ENVIRONMENT` | `local` | One of: `development`, `local`, `staging`, `production` |
 | `TIMEZONE` | `UTC` | IANA timezone (e.g. `UTC`, `Europe/Warsaw`, `America/New_York`) |
 | `MODELS_CACHE_DIR` | `./models_cache` | Directory for cached ML models |
 | `MEDIA_DIR` | `./media` | Directory for uploaded files |
-| `MAX_UPLOAD_SIZE_MB` | `50` | Knowledge-base document cap, and the number the whole-request ceiling below is derived from. A document at this size is chunked and embedded, not held in one piece |
-| `CHAT_MAX_UPLOAD_SIZE_MB` | `10` | What may be attached in chat. Its own setting rather than the one above, because an attachment to an agent with no workspace is pasted whole into the prompt — so the two surfaces fail differently at the same size. Was a hardcoded 10 MiB no operator could raise ([#498](https://github.com/vstorm-co/agenticos/issues/498)); the frontend container reads the same `CHAT_MAX_UPLOAD_SIZE_MB` at runtime, so give both containers one value or the composer refuses a file the server would take |
+| `MAX_UPLOAD_SIZE_MB` | `100` | Per original in projects and knowledge bases, in MiB |
+| `APP_TASK_SCRATCH_DAYS` | `0` | Days an [App task](artifacts.md#app-tasks) may sit untouched before its own copies of its input files are removed. `0` keeps them until the task is deleted. Its answers, history and delivered files stay; a Project's files are never touched |
+| `CHAT_MAX_UPLOAD_SIZE_MB` | `100` | MiB per chat attachment. Set the same value on the API and frontend containers |
 | `EMBED_MAX_UPLOAD_SIZE_MB` | `5` | What a **stranger** may upload to a hosted page. A ceiling on top of `CHAT_MAX_UPLOAD_SIZE_MB`, never a way past it |
-| `ML_MAX_UPLOAD_SIZE_MB` | `25` | What one call to the [ML services](ml-services.md) may submit — a document to parse, a scan to recognise, a recording to transcribe. Its own setting because the bytes are parsed or sent to an engine inside one request rather than written down, so the ceiling is about what a single synchronous call may occupy. It sits at the transcription client's own 25 MB, the smallest engine ceiling behind that surface |
+| `EMBED_MAX_PENDING_UPLOAD_MB` | `100` | Total MiB awaiting a message across all visitors to one hosted page. The page also accepts at most 100 pending files. |
+| `ML_MAX_UPLOAD_SIZE_MB` | `100` | MiB per [ML service](ml-services.md) upload. A processing engine may have a lower limit |
 | `ML_MAX_CONCURRENT_PARSES` | `4` | How many documents one worker parses at once for the [ML services](ml-services.md). A rate limit counts starts and cannot see what is still running, so without this a minute's allowance of OCR calls is that many recognitions in flight. Over it a caller is refused with a `Retry-After` rather than queued |
+| `DOCLING_MAX_RESULT_MB` | `256` | The largest Docling result a worker reads, at least `1`. With image description on, pictures come inside the result and the whole of it is parsed in memory, at about twice its size; a 40-page document with 30 pictures is about 90 MB. A larger result refuses the document and names this setting. See [Image description](file-processing.md#image-description) |
 | `BROWSER_CDP_ALLOWED_HOSTS` | `[]` (empty) | Hostnames a browsing agent may drive a Chromium at. A `cdp_url` comes from an agent spec, which anyone holding `edit` on that agent writes, so the address is tenant-controlled and the request is this deployment's - the reason this is an allowlist rather than the SSRF guard every other tenant-supplied URL goes through. That guard admits only _public_ addresses, so it refuses the isolated browser service on the deployment's own network that [the capability](reference/capabilities.md#browser-automation) tells you to run, and accepts a CDP debugger exposed to the internet, which is worse. Matching is exact and case-folded, with no globs. Empty refuses browser automation outright |
 | `SMS_LINK_MAX_AGE_DAYS` | `90` | How long a phone number stays linked to an account before the person has to link it again. A number can be reassigned or taken over, so an SMS link lapses; `0` keeps links for ever. |
 | `MIRAGE_ALLOWED_HOSTS` | `[]` (empty) | Hostnames a [virtual terminal](reference/capabilities.md#mirage) folder may connect to when its author types the address: an SSH server, the host in a Postgres or MongoDB DSN, an IMAP server. The address comes from an agent spec or a secret it names, and the connection is made from this deployment. Matching is exact and case-folded. Publishing checks a typed host, and each run checks the hosts inside secrets. Empty allows no typed address. Services with a fixed API, such as Drive, GitHub and Notion, need no entry |
+| `ODOO_ALLOWED_HOSTS` | `[]` | Exact HTTPS Odoo hosts permitted to receive database API keys; empty denies every host. Checked at connection and on every request. |
 | `COMPUTER_DAEMON_ALLOWED_HOSTS` | `[]` (empty) | Hostnames a [computer-use](reference/capabilities.md#computer-use) agent may drive a `computerd` desktop at. `daemon_url` is in the agent spec and a run sends the daemon's token to whatever it names, so this is the same allowlist as `BROWSER_CDP_ALLOWED_HOSTS`: exact and case-folded, with no globs. Checked at publish and again whenever a run opens the daemon, so removing a host stops agents already published. The token is not a setting: it is the organization's, in its vault, so every organization can name an allowed host and only the one holding that desktop's token gets in. Empty refuses the daemon backend; a desktop in the agent's sandbox needs no entry |
 | `BROWSER_SIGN_IN_CDP_URL` | `""` (empty) | The browser a person signs in to a site with from **Settings → Sign-ins**, where no agent names one - the compose `browser` service is `http://browser:9222`. Its host must be in `BROWSER_CDP_ALLOWED_HOSTS`. The site has to be a public address, and only the person who opened it may watch it. Empty hides the option |
 | `VISUAL_RENDER_CDP_URL` | `""` (empty) | The browser a [visual](reference/capabilities.md#visuals) is drawn to a picture with where no frame can run it - a reply in Slack, Telegram or Mattermost, and the dashboard thumbnail of a page. The compose `browser` service is `http://browser:9222`; its host must be in `BROWSER_CDP_ALLOWED_HOSTS`. The drawing reaches nothing from there: every request it makes is answered by the deployment or refused. Empty sends a chat app the answer without the picture |
 | `BROWSER_EGRESS_PROXY` | `""` (empty); compose sets `http://browser-egress:3128` | The proxy the deployment's own browser reaches every site through. The compose `browser-egress` service is `http://browser-egress:3128` (`docker compose --profile browser up -d browser-egress`): it resolves each host itself, refuses private, loopback, link-local and metadata addresses and connects to the address it checked, so neither a redirect nor DNS rebinding takes a page inside the network. Used by every browse without an organization proxy and not on a hosted browser. An internal tool an agent should browse needs an exception in `docker/browser-egress/squid.conf`. Empty sends the browser straight out: set `BROWSER_EGRESS_PROXY=` in the root `.env` only for a browser outside compose that cannot reach the proxy. Without a proxy each site is checked on its first request in a tab and the browser resolves its name itself afterwards, so a name that rebinds to a private address later in the same tab is not caught |
 | `OUTBOUND_PRIVATE_ALLOWLIST` | `[]` (empty) | Hosts and networks on your own network that a request may reach although they resolve to a private address, such as a wiki, a Git server or an MCP server: `["wiki", ".corp.example", "10.1.2.0/24"]`. An entry is an exact host (`wiki`, ignoring case), a suffix with a leading dot (`.corp.example` matches `mcp.corp.example` and `a.b.corp.example`, not `corp.example` itself), an IP address (`10.0.0.5`, `fd00::1`) or a CIDR range (`10.1.2.0/24`). One trailing dot is dropped, so `wiki.` is `wiki`. Read by the workflow `http.request`, `http.download` and `http.upload` steps, the `git`, `web` and `s3` connectors, the A2A client and MCP connections. A request chain gets the list only when its first URL, the one a person typed or bound, needs it: a chain that starts at a public host never does, so a public site's redirect, OAuth metadata, A2A card or crawl cannot reach a listed host. Every account of every organization can reach every port on an admitted host, so list only services that check their own credential: a URL bound from a public trigger (a webhook, a form, an email) or from an agent's tool arguments can name any listed host. Loopback, link-local, multicast and cloud metadata addresses are refused whatever is listed: a listed name that answers one is refused wherever the name is resolved (workflow HTTP steps, git, web, S3, A2A, the MCP OAuth flow and an MCP connection's own URL; a listed name that does not resolve yet can still be saved), and so is a name with one unlisted private answer, naming that address. Startup refuses an entry that is malformed, that reaches those addresses (`localhost`, `.internal`, `169.254.169.254`, `127.0.0.0/8`, or the same addresses written through the NAT64 well-known prefix or 6to4 such as `64:ff9b::/96` and `2002::/16`; another network's own NAT64 prefix cannot be recognised, so do not list it if it translates to those addresses), or that names the database host, the Redis host or the API's own host, by name or address (a suffix that covers the API's name is allowed; `doctor` catches a range that covers a store's resolved address). `agenticos cmd doctor` reports it as `private network`: a warning for a range wider than /16 (IPv4) or /48 (IPv6), a failure when a range covers the database or Redis. The [HIPAA sheet](security.md#the-sheet) lists it as `private-network`. Empty refuses every private address. See [Services on your own network](deploy.md#services-on-your-own-network) and [a connection](mcp.md#a-connection) |
+| `MCP_SERVER_POLICY_FILE` | — | [Optional JSON file that limits remote MCP use across the deployment and by organization.](mcp.md#enforce-server-access) |
 | `MCP_ALLOWED_HOSTS` | `[]` (empty) | Hosts that an MCP connection's URL alone can name although they resolve to a private address, for example a compose service: `["postgres-mcp"]`. It is kept from before `OUTBOUND_PRIVATE_ALLOWLIST`, which covers MCP too, and it is not an alias: a host listed only here is not reachable by workflow HTTP steps, connectors or A2A. Use it when only MCP should reach the host. It is read by the same parser, so it takes the same forms (a suffix such as `.corp.example`, an IP address, a CIDR range), one trailing dot is dropped (`name.` is `name`), and a listed name that answers a loopback, link-local or cloud metadata address is refused wherever it is resolved, an MCP connection's own URL included; a listed name that does not resolve yet can still be saved. A listed host may resolve to a private address, but a loopback, link-local or metadata answer is still refused: the URL still needs `http` or `https`. People can sign in to a listed server with OAuth: its discovery, registration and token requests may reach the listed hosts, pinned, and a public server's sign-in reaches none. Every account on the deployment can reach every port on a listed host, so list only a server that checks a token. An entry that reaches cloud metadata, link-local or loopback addresses, such as `169.254.169.254` or `localhost`, or names the database, Redis or the API itself, by name or address, is refused at startup. Empty refuses every internal address. See [a connection](mcp.md#a-connection) |
 | `FILE_IO_MAX_WORKERS` | `8` | Size of the dedicated thread pool that runs blocking file work — parsing an upload and reading or writing its bytes. Kept off `asyncio`'s shared default executor, which also runs `bcrypt` and pinned-host DNS, so a burst of uploads cannot leave sign-in and outbound requests queued behind them ([#1108](https://github.com/vstorm-co/agenticos/issues/1108)). Raise it on a host that parses many uploads at once. Must be a positive integer — a `0` or negative value is refused at startup |
 | `CHAT_CONVERT_TIMEOUT_SECONDS` | `60` | How long a single DOC → text LibreOffice conversion may run before it is killed. Far below the knowledge base's 600s because this is an interactive upload |
@@ -68,22 +81,34 @@ The config refuses an unset `VAULT_MASTER_KEY` outside `local`/`development`.
 | `CHAT_CONVERT_OUTPUT_MAX_BYTES` | `20971520` (20 MiB) | Ceiling on a conversion's output file, checked before it is read back |
 | `CHAT_TIFF_MAX_INLINE_PAGES` | `10` | How many pages of a multi-page TIFF are converted to PNG and shown to the model |
 | `CHAT_IMAGE_MAX_PIXELS` | `40000000` (~40 MP) | Per-image pixel bound checked before a TIFF page is decoded — a decompression-bomb guard |
-| `CHAT_ARCHIVE_MEMBER_MAX_BYTES` | `52428800` (50 MiB) | Decompressed-size cap per member of a ZIP-backed office file (ODF, PPTX) |
+| `CHAT_ARCHIVE_MEMBER_MAX_BYTES` | `104857600` (100 MiB) | Decompressed-size cap per member of a ZIP-backed office file (ODF, PPTX) |
 | `CHAT_ARCHIVE_TOTAL_MAX_BYTES` | `104857600` (100 MiB) | Total decompressed-size cap across a ZIP-backed office file |
 | `CHAT_ARCHIVE_MAX_MEMBERS` | `2000` | Member-count cap for a ZIP-backed office file |
 | `WORKSPACE_ARCHIVE_MAX_ENTRIES` | `5000` | Most files and folders an attached `.zip`/`.tar.gz` may hold, and most files a workspace folder's zip may hold |
 | `WORKSPACE_ARCHIVE_MAX_BYTES` | `209715200` (200 MiB) | Most an attached archive may unpack to, and most a workspace folder's zip may carry |
 | `WORKSPACE_ARCHIVE_MAX_RATIO` | `100` | Most an attached archive may unpack to, as a multiple of its compressed size — past it, it is refused as a decompression bomb |
-| `WORKSPACE_ARCHIVE_MAX_MEMBER_BYTES` | `52428800` (50 MiB) | Most one file in an attached archive may unpack to — what an unpack holds in memory at once |
+| `WORKSPACE_ARCHIVE_MAX_MEMBER_BYTES` | `104857600` (100 MiB) | Most one file in an attached archive may unpack to — what an unpack holds in memory at once |
 | `CHAT_PARSED_TEXT_MAX_CHARS` | `1000000` | Cap on stored extracted text, so a small ZIP/OLE cannot expand the row |
 | `CHAT_PROMPT_TEXT_MAX_CHARS` | `200000` | Per-file cap on the parsed text pasted into a no-workspace prompt |
+| `CHAT_ATTACHMENT_READ_WAIT_SECONDS` | `120` | How long a turn waits for an attachment a document parser connection is still reading, from 0 to 900. Past it the turn goes on and the agent is told the text is still being read. Kept short because the turn holds its database transaction while it waits; the composer holds Send until the read has finished, so this wait is for the API, channels and widgets |
+| `CHAT_ATTACHMENT_READ_MAX_PAGES` | `300` | Pages a document parser connection reads of one chat attachment |
+| `CHAT_ATTACHMENT_READ_TIMEOUT_SECONDS` | `1800` | How long the background job waits for a document parser connection on one chat attachment |
+| `CHAT_ATTACHMENT_READS_PER_MINUTE` | `20` | Chat attachments one person may send to a document parser connection per minute. One past it is not read and fails with the reason; the person's next message about it reads it |
+| `CHAT_ATTACHMENT_ORG_READS_PER_MINUTE` | `60` | Chat attachments one organization may send to its document parser connections per minute, whoever uploads them, a hosted page's visitors included. One past it is not read and fails with the reason; the next message about it reads it |
+| `CHAT_EXTRA_UPLOAD_EXTENSIONS` | empty | Comma-separated extensions a chat also accepts beyond the built-in ones, such as `parquet,bin`. Such a file is stored with no text: an agent with a workspace gets the file, and one without is told it cannot read it. A built-in extension listed here keeps its own reader |
 | `CHAT_TURN_TEXT_MAX_CHARS` | `500000` | Aggregate cap on attachment text across one turn |
 | `DEFAULT_ORG_MONTHLY_BUDGET_USD` | `100` | The monthly spend ceiling a **new** organization starts with, in USD, so it is not one runaway agent away from a surprise bill. Applies at creation only; existing organizations are untouched and any organization can be cleared back to no cap afterwards. Must be positive; leave **empty** to start organizations uncapped (the older opt-in posture) |
-| `STAV_NOK_PER_USD` | empty | Operator-maintained NOK per USD for Stav billed costs. Finite and positive; for example, `10` divides NOK by 10 (illustrative, not a current rate). USD needs no setting. No rate is fetched; without conversion, the price catalog is used and unknown models remain partial |
+| `STAV_NOK_PER_USD` | empty | Operator-maintained NOK per USD for Stav billed costs. Finite and positive; for example, `10` divides NOK by 10 (illustrative, not a current rate). USD and zero-value bills need no rate. A valid nonzero bill without a usable rate retains its original amount and currency, remains unpriced and blocks further capped requests; it does not fall back to catalog pricing |
+| `DEFAULT_ORG_CURRENCY` | `USD` | Default organization currency when deployment settings do not override it. USD if unset; the currency must have a rate. This does not change the units of existing prices or USD limits. |
+| `CURRENCY_RATES` | `{"USD":"1"}` | JSON object of currency units per USD, for example `{"USD":"1","EUR":"0.9","PLN":"4"}`. Include USD at exactly 1; rates must be finite and positive. Administration settings override this document. |
 
 For production channel pictures, set `VISUAL_RENDER_CDP_URL=http://visual-render:9222` and `BROWSER_CDP_ALLOWED_HOSTS=["visual-render"]` in `backend/.env`. `scripts/deploy.sh` then enables the `visuals` profile in `docker-compose-prod.yml`; for a manual start, add `--profile visuals`.
 
-Interactive public browsing needs a separate browser: set `BROWSER_SIGN_IN_CDP_URL=http://browser:9222`, `BROWSER_EGRESS_PROXY=http://browser-egress:3128` and `BROWSER_CDP_ALLOWED_HOSTS=["browser","visual-render"]`. Deployment enables the `browser` profile. Configure each agent's `browser_use.cdp_url` as `http://browser:9222` and publish its draft. The interactive browser has only proxy egress; Squid refuses private and metadata destinations. Keep `VISUAL_RENDER_CDP_URL=http://visual-render:9222` for isolated drawing. A missing agent domain restriction permits public sites; an explicit domain list still applies.
+Interactive public browsing needs a separate browser: set `BROWSER_SIGN_IN_CDP_URL=http://browser:9222`, `BROWSER_EGRESS_PROXY=http://browser-egress:3128` and `BROWSER_CDP_ALLOWED_HOSTS=["browser","visual-render"]`. Deployment enables the `browser` profile. Agents using **Built in** inherit `BROWSER_SIGN_IN_CDP_URL` when their own `cdp_url` is empty. The interactive browser has only proxy egress; Squid refuses private and metadata destinations. Keep `VISUAL_RENDER_CDP_URL=http://visual-render:9222` for isolated drawing. A missing agent domain restriction permits public sites; an explicit domain list still applies.
+
+The default AgenticOS uses **Built in** browsing with up to 100 steps per call and **Computer use → Docker / Sandbox** on the `desktop` runtime. That runtime includes the workbench coding and document tools. Without a container connection, desktop and personal cloud coding stay disabled. A missing browser endpoint or unavailable browser container affects browser calls only; it does not prevent the agent from being published or answering with its other tools. Configured endpoints still require the operator allowlist.
+
+AgenticOS works directly unless the user explicitly asks for subagents or parallel agent work. Its Delegates settings enable all accessible published agents in the current organization; permissions still apply, explicit pins retain their versions, and unattended routines do not gain this catalog. Dynamic specialist creation is off.
 
 The renderer has no published port or internet route, is shared by the API and worker, and is capped at 1 CPU and 1 GiB RAM. Published backend images include the `browser` extra; a custom image needs `EXTRAS="--extra browser"`. If rendering fails, the channel reply explicitly says the picture could not be attached. Each render permits at most 256 requests and 32 pending responses; map tiles also share `RATE_LIMIT_MAP_TILES_PER_MINUTE` across renderers.
 
@@ -105,11 +130,13 @@ The caller supplies `Content-Length`; chunked requests declare none and remain
 subject to the per-route limits, which measure actual bytes. Set a body limit on
 the reverse proxy to bound those too. With Nginx this is also necessary to allow
 uploads above its default 1 MiB: the shipped template sets
-`client_max_body_size 55m;` on the API host and the console's multipart upload
+`client_max_body_size 105m;` on the API host and the console's multipart upload
 locations. Console pages, authentication and ordinary JSON keep a 1 MiB limit.
 Raise both upload allowances when raising
 the largest upload setting. See [Nginx deployment](deploy.md#option-b-nginx).
 The Compose files run uvicorn without its own body limit.
+
+Portable ZIP uploads have a separate 512 MiB allowance on both hosts. The console streams `/api/portability/{id}/upload` to the API without buffering the archive in Next.js. Transfer control requests allow 4 MiB, and text import requests allow 25 MiB for JSON string framing while the decoded document still has a 4 MiB limit. Keep these scoped locations when replacing the proxy configuration.
 
 ## Authentication
 
@@ -121,6 +148,7 @@ The Compose files run uvicorn without its own body limit.
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_MINUTES` | `10080` | Refresh token lifetime (7 days) |
 | `REFRESH_REUSE_GRACE_SECONDS` | `60` | How long after a rotation the spent refresh token is still answered, with the same successor token each time, so a lost response or a burst of refreshes does not end the session; `0` turns it off |
+| `SESSION_MAX_LIFETIME_DAYS` | `30` | The longest a session lives from its sign-in, however often it refreshes; the device then signs in again |
 | `ALGORITHM` | `HS256` | JWT signing algorithm |
 
 Production validation: `SECRET_KEY` must be at least 32 characters and cannot
@@ -149,6 +177,12 @@ ciphertext is therefore useless outside the tenant it was sealed for.
 Production validation: `API_KEY` cannot use the default value in
 `ENVIRONMENT=production`.
 
+Local account admission is controlled in **Admin → Deployment → Access &
+accounts**, independently of the provider-button filter. See
+[Provider-only sign-in](deployment.md#provider-only-sign-in) for the policy,
+its API enforcement and the `AUTH_PASSWORD_SIGN_IN_FORCE_ENABLED` operator
+recovery override.
+
 ### OAuth2 (Google)
 
 | Variable | Default | Description |
@@ -157,6 +191,8 @@ Production validation: `API_KEY` cannot use the default value in
 | `GOOGLE_CLIENT_SECRET` | (empty) | Google OAuth2 client secret |
 | `GOOGLE_REDIRECT_URI` | `http://localhost:8000/api/v1/oauth/google/callback` | OAuth2 callback URL |
 | `FRONTEND_URL` | `http://localhost:3000` | Frontend URL for OAuth2 redirects |
+| `OAUTH_BRIDGE_URL` | empty | Optional trusted HTTPS OAuth broker for native accounts; see [Continue with AgenticOS](integrations.md#continue-with-agenticos). Empty uses your own provider credentials. |
+| `OAUTH_BRIDGE_ACCESS_KEY` | empty | Server-only deployment key issued after review; request access at dev@vstorm.co. Without it the shared connection option is hidden. |
 | `DESKTOP_DEEP_LINK_SCHEME` | `agenticos` | The scheme the desktop shell registers for a sign-in handed to the system browser ([Desktop](desktop.md#signing-in)). The callback builds a redirect out of it, so it is a setting rather than anything a caller can choose |
 
 Getting the pair: [Google Cloud console](https://console.cloud.google.com/) →
@@ -176,6 +212,23 @@ and the refresh token is good for a week. The frontend swaps the code for the
 token pair server to server at `POST /api/v1/oauth/exchange`, which redeems it
 exactly once.
 
+### GitHub sign-in
+
+After configuring the backend credentials, add `github` to the frontend's
+`OAUTH_PROVIDERS`. Use a dedicated GitHub OAuth App for console sign-in.
+Repository access for agents is configured separately.
+
+| Backend setting | Purpose |
+| --- | --- |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub OAuth App credentials |
+| `GITHUB_REDIRECT_URI` | Default: `http://localhost:8000/api/v1/oauth/github/callback` |
+
+Register the exact callback in the GitHub OAuth App. The flow requests
+`user:email` and reads the verified primary address from `/user/emails`,
+including private addresses. It uses PKCE and the existing invitation,
+registration and session rules. The backend discards the provider token after
+sign-in.
+
 ### Single sign-on (generic OIDC)
 
 Any identity provider that publishes a discovery document: Microsoft Entra ID,
@@ -192,6 +245,12 @@ for its staff - without this, its MFA and its offboarding are solved twice.
 | `OIDC_SCOPES` | `openid email profile` | Space-separated. Add the provider's own scope where it needs one for the claims |
 | `OIDC_VERIFIED_CLAIM` | (empty) | A third claim to accept as "this address is confirmed", for a provider that names it something of its own |
 | `OIDC_GROUPS_CLAIM` | (empty) | The claim listing a person's groups, usually `groups`. Set, each sign-in applies the [directory group mappings](directory.md#directory-group-mappings); empty leaves memberships alone. Refused together with `LDAP_URL` |
+| `MATRIX_OIDC_HOMESERVERS` | `{}` | A JSON object from a Matrix server name to the client URL of its homeserver, `{"example.org": "https://matrix.example.org"}`, for homeservers whose accounts are this provider's sign-in and nothing else. A sender there, writing to a bot on that URL, is linked without `link` to the member whose sign-in carried that username - see [Matrix](channels.md#matrix). Set, each sign-in records `preferred_username`. Only for a provider that never reuses a username or lets people change their own. Needs `OIDC_ISSUER` |
+| `OIDC_REQUIRED_ACR_VALUES` | (empty) | Space-separated authentication contexts that this issuer asserts after MFA. With this set, AgenticOS requests these values and requires a matching `acr` in the verified ID token. |
+
+To require MFA through your identity provider, apply its MFA policy to the AgenticOS client. If the issuer sends an `acr` claim in its ID token, set `OIDC_REQUIRED_ACR_VALUES` to the values it documents for MFA. The values are issuer-specific. Missing and unaccepted values prevent sign-in. The UserInfo response supplies profile fields and has no bearing on this check.
+
+For an OIDC-only deployment, turn off local sign-in and configure only the intended identity provider. Roll out the policy with a test account before disabling local access. Revoke existing sessions if the new policy must take effect immediately.
 
 The issuer is the only URL. Authorization, token, userinfo and JWKS come from
 `<issuer>/.well-known/openid-configuration`, which the provider keeps correct
@@ -208,7 +267,7 @@ Two buttons on the frontend, configured there:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `OAUTH_PROVIDERS` | `google` | Add `oidc` to show the SSO button; set it to `oidc` alone for SSO only. `ldap` adds the directory form and `kerberos` the Windows sign-in button, below |
+| `OAUTH_PROVIDERS` | `google,oidc,ldap,kerberos` | Display order/filter for configured backend providers. Empty hides provider buttons. Local passwords are controlled separately in Admin → Deployment → Access & accounts. |
 | `OIDC_DISPLAY_NAME` | `SSO` | What the button calls the provider: `Acme SSO`, `Okta` |
 | `OIDC_ICON` | (empty) | `google`, `github` or `microsoft` - the marks the sign-in page already ships. Anything else draws a plain key |
 
@@ -372,9 +431,10 @@ the URL itself, rather than leaving both to redis-py's defaults.
     Neither driver consults the container's trust store, and the image runs as a
     non-root user with no entrypoint that could rebuild it. asyncpg and libpq
     both read the CA file `PGSSLROOTCERT` names; redis-py trusts whatever bundle
-    OpenSSL points at, which `SSL_CERT_FILE` overrides. Mount the CA once and set
-    both variables to it - `verify-ca` and `verify-full` fail without the first,
-    since asyncpg then looks for `~/.postgresql/root.crt` and finds nothing.
+    OpenSSL points at, which `SSL_CERT_FILE` overrides. Point `PGSSLROOTCERT` at
+    the CA and `SSL_CERT_FILE` at a bundle that also holds the public roots (see
+    [Custom CA](#custom-ca)) - `verify-ca` and `verify-full` fail without the
+    first, since asyncpg then looks for `~/.postgresql/root.crt` and finds nothing.
 
 !!! note "Every service that opens a store connection needs the change"
 
@@ -393,9 +453,10 @@ x-managed: &managed
     PGSSLROOTCERT: /run/tls/managed-ca.crt
     REDIS_HOST: redis.internal.example.com
     REDIS_SSL: "true"
-    SSL_CERT_FILE: /run/tls/managed-ca.crt
+    SSL_CERT_FILE: /run/tls/ca-bundle.pem
   volumes:
     - ./ca/managed-ca.crt:/run/tls/managed-ca.crt:ro
+    - ./ca/ca-bundle.pem:/run/tls/ca-bundle.pem:ro
 
 services:
   app: *managed
@@ -407,6 +468,17 @@ The bundled `db` and `redis` services keep starting, unused; `agenticos cmd
 doctor` shows which store each connection actually reached and whether it was
 encrypted (`postgres: tls=on/off`, `redis: tls=on/off`, from `pg_stat_ssl` and the
 URL scheme).
+
+## Custom CA
+
+The backend runs in containers that do not see the host's trust store, so
+connections to a model server or another endpoint whose certificate comes from
+your own CA fail with `CERTIFICATE_VERIFY_FAILED`. Mount a PEM bundle into `app`
+and `worker` and set `SSL_CERT_FILE` to its path: model providers, MCP
+connections, Redis and most other clients read their trusted CAs from that file,
+while S3 and Bedrock read `AWS_CA_BUNDLE` and Git sources `GIT_SSL_CAINFO`. The
+file replaces the default list rather than adding to it, so the bundle must hold
+the public roots as well as your CA.
 
 ## Email (SMTP)
 
@@ -716,14 +788,18 @@ compose file here pins.
 
 Nothing here. Every collection names the provider it embeds through, the model,
 and either the organization vault key that pays for it or - for the keyless
-`ollama` provider - a **local service**, a row under Knowledge → Integrations
-that says where the deployment's or the organization's Ollama answers. See
+`ollama` provider - a **service connection**, a row under Knowledge → Integrations
+that says where the deployment's or the organization's Ollama answers. The custom
+`openai_compatible` provider takes a connection too, with a model typed as text and an optional
+organization Vault key; only an organization-owned connection can hold a key, a connection that has
+one cannot lose it, and a deployment-wide connection is keyless. The API is
+`/api/v1/service-connections`. See
 [File processing](file-processing.md#embeddings-the-model-whose-endpoint-answers-and-whose-key-pays).
 
 There used to be two variables. `EMBEDDING_MODEL` preselected a model for new
 collections and is gone: the form offers the models the chosen provider serves.
 `EMBEDDING_OLLAMA_BASE_URL` named one Ollama for the whole deployment and is a
-local service now, per organization or deployment-wide.
+service connection now, per organization or deployment-wide.
 
 ### Document parsing — configured per collection, not here
 
@@ -744,13 +820,15 @@ Two things that used to stay here are rows in the product now. A LlamaParse
 key is a vault entry the collection's ingestion configuration names
 (`llamaparse_secret_id`), and a collection on LlamaParse without one is refused
 at the form - `LLAMAPARSE_API_KEY` is gone. An OCR server LiteParse sends pages
-to is a local service of kind `ocr` under Knowledge → Integrations, chosen per
+to is a service connection of kind `ocr` under Knowledge → Integrations, chosen per
 collection (`ocr_endpoint_id`), registered by an organization operator or, for
 every organization, by the deployment's administrator - `LITEPARSE_OCR_SERVER_URL`
 is gone too. Neither was visible to the tenant whose documents it decided about.
 
-Chat attachments are read with PyMuPDF and are not configurable: an attachment
-belongs to no collection, so there is no stored configuration to read.
+Chat attachments are read by the reader the organization chooses under its
+settings, which an agent's spec may override: the built-in readers, a document
+parser connection, or none. See
+[Who reads an attachment](file-processing.md#who-reads-an-attachment).
 
 ### Google Drive sync
 
@@ -880,6 +958,8 @@ The test cases evals run over. See [Datasets](datasets.md).
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DATASET_MAX_VERSION_ROWS_PER_ORG` | `5000000` | Case revisions one organization's datasets may store together. Every case added and every edit is a revision, kept for the versions that hold it; a version stores only what it changed, so a dataset of 10,000 cases edited 500 times stores 10,500, not 5 million. An add or an edit past the limit is refused, naming how many are stored; removing a case stores nothing and is always allowed, and deleting datasets nobody needs frees their revisions. The name is older than this meaning: it counted every case of every version until versions stopped copying their cases. The limit is approximate: each change is checked on its own, so changes made at the same moment to different datasets can pass it by a little. It protects storage; it is not a bill |
+| `DATASET_IMPORT_MAX_BYTES` | `104857600` | The largest file one dataset import reads (100 MiB). A larger upload is read only one byte past the limit and refused as too large, naming the file; split it into several imports |
+| `DATASET_IMPORT_MAX_ROWS` | `10000` | The rows one dataset import may hold. The file is read row by row and refused at the first row past the limit, so a file of many tiny rows costs no more than one at the limit. The dataset's own ceiling of 10,000 cases still applies to what an import adds |
 
 **With `ARTIFACT_ORIGIN` empty, the frontend's `PUBLIC_API_URL` must equal the
 backend's `PUBLIC_BASE_URL` exactly, path included.** The backend then signs
@@ -907,8 +987,10 @@ are only for a container-backed one.
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `SANDBOX_STATE_MAX_BYTES` | 32 MiB | Per **stored** workspace. Past it a write is refused with a message the model reads |
+| `SANDBOXD_MAX_READ_BYTES` | `104857600` | Native read or write on a sandboxd host in the supplied Compose files, in bytes. Check remote hosts separately |
+| `SANDBOX_STATE_MAX_BYTES` | 160 MiB | Per **stored** workspace. Past it a write is refused with a message the model reads |
 | `SANDBOX_INLINE_IMAGE_MAX_BYTES` | 5 MiB | Above this an attached image is written to the workspace and not also sent inline |
+| `PROJECT_STALE_FILE_NOTICES` | `false` | Before each model request, check the project files the run read and name those another member changed ([projects](projects.md#when-a-shared-file-changes-during-a-run)). Checks stop after two seconds. Off by default: each check adds 20-400 ms to a model request ([measured](projects.md#what-a-check-costs)) |
 
 **The percentage in the chat is two different ceilings, and it says which.** A
 stored workspace fills up against `SANDBOX_STATE_MAX_BYTES` above — bytes, and
@@ -1309,13 +1391,13 @@ whole API should carry a ceiling is a separate decision, not this one.
 | `RATE_LIMIT_HOSTED_PAGE_PER_MINUTE` | `240` | A hosted page's config, **per page** — and its logo, on a counter of its own. A workflow's [form](workflows.md#from-a-form) is read on a counter of this size per form. See below |
 | `RATE_LIMIT_FORM_SUBMISSIONS_PER_MINUTE` | `20` | Answers one workflow [form](workflows.md#from-a-form) takes, **per form**: each one is a run its publisher pays for, and the console's server forwards them all, so an address would count nobody |
 | `RATE_LIMIT_WORKFLOW_WEBHOOK_PER_MINUTE` | `60` | Deliveries one workflow [webhook](workflows.md) or GitHub trigger takes, **per webhook**, counted once the signature has verified and the delivery would start a run, so strangers and skipped deliveries spend nothing of it: each one is a run |
-| `RATE_LIMIT_WORKFLOW_WEBHOOK_IP_PER_MINUTE` | `600` | Requests one address may send the workflow webhook and GitHub trigger addresses in a minute, whatever they carry, counted before anything is read. Wide, because senders such as GitHub deliver for many hooks from a few addresses |
+| `RATE_LIMIT_WORKFLOW_WEBHOOK_IP_PER_MINUTE` | `600` | Requests per minute from one IP address across workflow webhooks, workflow GitHub triggers and reusable event source URLs. The limit applies before the request body is read. The default accommodates providers such as GitHub that deliver many hooks from a few addresses |
 | `WORKFLOW_EMAIL_MAX_PER_PRINCIPAL_PER_HOUR` | `100` | Unique workflow email recipients per issuer, across keys and organizations; [email.send](reference/workflow-nodes.md#email-send) |
 | `WORKFLOW_EMAIL_MAX_PER_ORG_PER_HOUR` | `500` | Unique workflow email recipients per organization; [email.send](reference/workflow-nodes.md#email-send) |
 | `WORKFLOW_EMAIL_MAX_PER_DEPLOYMENT_PER_HOUR` | `1000` | Unique workflow email recipients across the deployment; [email.send](reference/workflow-nodes.md#email-send) |
 | `RATE_LIMIT_MAP_TILES_PER_MINUTE` | `600` | Map tiles one address may fetch through the deployment's [tile path](artifacts.md#visuals), **per address**. A map is a few dozen tiles and panning adds more; the bound keeps the deployment from being anybody's free proxy to its tile server |
 | `RATE_LIMIT_EMBED_UPLOAD_PER_MINUTE` | `5` | Files a visitor may store on a hosted page. Counted **per address and per visitor key**, and both have to allow it — the key is minted by the browser, so counting only that bounds nothing |
-| `RATE_LIMIT_ML_PER_MINUTE` | `30` | The [ML services](ml-services.md), per caller. These endpoints do their work synchronously, so an unbounded caller occupies the parsing pool rather than a budget |
+| `RATE_LIMIT_ML_PER_MINUTE` | `30` | The [ML services](ml-services.md), per caller. These endpoints do their work synchronously, so an unbounded caller occupies the parsing pool rather than a budget. A service connection's **Test** counts against the same allowance, in a bucket of its own |
 | `RATE_LIMIT_DICTATION_PER_MINUTE` | `10` | [Dictation in chat](ml-services.md#dictation-in-chat), per person, on its own counter so dictating and an integration calling the ML services do not spend each other's allowance. Each one is a call to the organization's paid provider |
 | `RATE_LIMIT_VOICE_PREVIEW_PER_MINUTE` | `6` | [Hearing a voice](voice.md#turn-it-on) in the Builder, per person. Each uncached preview is a short paid session on the agent's realtime provider, outside every model budget; a voice heard once is cached for a week |
 | `RATE_LIMIT_EMBED_DICTATION_PER_MINUTE` | `6` | [Dictation on a widget or a hosted page](channels.md#dictation-on-a-widget-or-a-hosted-page), per address, and per visitor on a `jwt` widget. Each one is a call to the organization's paid provider, outside every model budget |
@@ -1324,7 +1406,7 @@ whole API should carry a ceiling is a separate decision, not this one.
 | `RATE_LIMIT_EMBED_VOICE_PER_LINK_PER_MINUTE` | `6` | The same, per page or widget, from every visitor together, spent only once a visitor is admitted. With `VOICE_MAX_CALLS_PER_EMBED` above, the ceiling on what a leaked link costs |
 | `RATE_LIMIT_ARTIFACT_PUBLIC_DATA_PER_MINUTE` | `60` | Times one page's data may be read from its tables for visitors of its public link or embeds, **per page across all visitors**. A load that has to read from the tables counts once, and one served from the 30-second [cache](artifacts.md#the-cache-and-the-cap) does not; past the limit, the page loads with that data unavailable |
 | `RATE_LIMIT_ARTIFACT_ACTIONS_PER_MINUTE` | `10` | Runs one member may start from one page's [actions](artifacts.md#actions) per minute, **per member, organization and page**. Each run is confirmed by the member first; this bounds a page that asks in a loop. Past it the page's call is rejected as `rate_limited` |
-| `RATE_LIMIT_TABLE_WRITES_PER_MINUTE` | `300` | Writes to [Virtual Tables](virtual-tables.md), **per member and organization**: a record create, update, upsert or delete, a table create, rename, archive or schema change, and saving, changing or deleting a saved view. Applies to the console as much as to a script. Reads are not counted |
+| `RATE_LIMIT_TABLE_WRITES_PER_MINUTE` | `300` | Writes to [Virtual Tables](virtual-tables.md), **per member and organization**: a record create, update, upsert or delete, a table create, rename, archive or schema change, saving, changing or deleting a saved view, and starting or stopping a column fill. Applies to the console as much as to a script. Reads are not counted |
 | `RATE_LIMIT_TRUST_FORWARDED_FOR` | `false` | Whether `X-Forwarded-For` names the caller |
 
 **What a refused caller gets** is this API's own error envelope with
@@ -1450,8 +1532,10 @@ with `QUOTA_EXCEEDED` (402) and an audit entry that names the quota, never the c
 | --- | --- | --- |
 | `TABLES_MAX_PER_ORGANIZATION` | `200` | Tables per organization. Archived ones count, because nothing deletes a table |
 | `TABLES_MAX_RECORDS_PER_TABLE` | `100000` | Records in one table |
+| `TABLES_MAX_IMPORT_BYTES` | `5368709120` | Size of one CSV file imported into a table in the background, in bytes |
+| `TABLES_MAX_STAGED_IMPORT_BYTES_PER_ORGANIZATION` | `10737418240` | File storage one organization's background imports may hold at once, in bytes: an unfinished import reserves its whole file, an ended one what it received until its parts are removed |
 | `TABLES_MAX_RECORD_BYTES` | `1000000` | Serialized size of one record's values, in bytes. Minimum `1`. It also bounds what a create's and a delete's history row and a receipt hold; a record already over the limit still deletes, keeping a byte-count marker instead of its values |
-| `TABLES_MAX_STORAGE_BYTES_PER_ORGANIZATION` | `1073741824` | Stored PostgreSQL JSONB payload bytes per organization across records, history, receipts and outbox; physical table/index overhead is separate |
+| `TABLES_MAX_STORAGE_BYTES_PER_ORGANIZATION` | `1073741824` | Stored PostgreSQL payload bytes per organization across records (their values and what an agent fill noted about each cell), history, receipts, outbox and record comments; physical table/index overhead is separate |
 | `TABLES_RECEIPT_TTL_HOURS` | `24` | How long an idempotency receipt answers a retry. Afterwards the same key is a new write |
 | `TABLES_OUTBOX_RETENTION_DAYS` | `3` | How long a dispatched outbox row is kept |
 | `TABLES_OUTBOX_UNDISPATCHED_RETENTION_DAYS` | `30` | How long an undispatched outbox row is kept. The [table-trigger](virtual-tables.md#triggers) heartbeat marks each row it judges, so a row this old means the worker has been down that long. This is a dead-letter cutoff, not a claim the event was delivered - past it, the row is gone and no trigger starts for that record |
@@ -1613,6 +1697,13 @@ scheduling and recovery status. Updates are opt-in: install the host helper once
 on a supported single-host Linux/systemd Compose deployment, then connect API and
 worker with the updater overlay. See the [operator setup and recovery guide](https://github.com/vstorm-co/agenticos/tree/main/deploy/updater).
 
+Set `UPDATE_STATE_DIR=/run/agenticos-updater` in `backend/.env` once the helper
+is installed: `make prod` and `scripts/deploy.sh` then keep the overlay on every
+deploy, so a pipeline deploy does not disconnect the panel. A workspace the
+[desktop app](desktop.md) runs on a computer is updated from the app's menu
+(**Update local workspace…**), and the panel says so instead of offering the
+server helper.
+
 Preparation checks configuration and disk space, downloads and pins published
 images, and takes a preliminary backup without restarting the application.
 Apply immediately or schedule within seven days. The helper pauses admission,
@@ -1627,3 +1718,47 @@ operator removes them and do not replace off-host backups. Test restoration on a
 disposable deployment before enabling production updates. Multiple hosts, custom
 Compose overlays and external storage use your own pipeline instead:
 `UPDATE_PIPELINE_URL` exposes its HTTPS link without triggering a deployment.
+
+## Subscription accounts { #subscription-accounts }
+
+The `subscription-gateway` service runs people's own subscription sign-ins
+([Subscription accounts](models.md#subscription-accounts)). It uses the backend
+image with `python -m app.subscription_gateway`, publishes no port and keeps
+sign-ins in the `subscription_accounts` volume.
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `SUBSCRIPTION_GATEWAY_URL` | API, worker | The gateway's address, `http://subscription-gateway:8400` in compose. Unset turns subscription accounts off. |
+| `SUBSCRIPTION_GATEWAY_TOKEN` | API, worker, gateway | The shared token, at least 32 characters. The gateway refuses every request without it, and the API refuses to start with a URL but no such token. |
+| `SUBSCRIPTION_GATEWAY_IDLE_SECONDS` | gateway | How long a person's process may stay idle before it stops. Default 600. |
+| `SUBSCRIPTION_GATEWAY_MAX_PROCESSES` | gateway | How many people's processes may run at once. Default 64; past it, the least recently used idle one stops. |
+
+The token is generated for you. `make dev` and `scripts/deploy.sh` each write a
+random `SUBSCRIPTION_GATEWAY_TOKEN` into `backend/.env` the first time they run
+and keep it afterwards; `make dev` hands it to `docker-compose.yml`. To choose
+your own, write it there first (`openssl rand -hex 32`).
+
+In `docker-compose-prod.yml` and `docker-compose-dev.yml` the service is in the
+`subscriptions` profile. `scripts/deploy.sh` and the host updater enable that
+profile and set `SUBSCRIPTION_GATEWAY_URL` whenever `backend/.env` holds a
+token, so a server runs the gateway by default. To keep it off, leave the line
+in `backend/.env` empty: `SUBSCRIPTION_GATEWAY_TOKEN=`.
+
+`docker-compose.yml` started on its own, without a clone, falls back to a fixed
+local token. Set your own `SUBSCRIPTION_GATEWAY_TOKEN` in `.env` for any such
+deployment other people reach.
+
+## GitHub Copilot OAuth { #github-copilot-oauth }
+
+Set `GITHUB_COPILOT_OAUTH_CLIENT_ID` (empty by default) to the deployment’s own GitHub OAuth App client ID and enable device flow in that app. Without it, personal Copilot sign-in is refused. This setting is separate from GitHub Models and GitHub connector credentials. GitHub authorization does not establish Copilot entitlement; the account-specific chat-model check must also pass. Expiring GitHub App grants and custom Enterprise gateways are not supported. See [Copilot accounts](models.md#github-copilot-accounts).
+
+## Private chat environments { #conversation-environment-limits }
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `CONVERSATION_ENVIRONMENT_MAX_IDLE_SECONDS` | `900` | Deployment ceiling for Browser use and Computer use idle retention, 60–86400 seconds. The panel shows the smaller of this ceiling and the capability's `session_idle_seconds`. |
+| `CONVERSATION_ENVIRONMENTS_PER_USER` | `4` | Outstanding environments per organization member, 1–100. Known remote resources still awaiting disposal count until cleanup succeeds. |
+
+Capability bindings choose `session_lifetime` (`run` or `conversation`). Existing bindings without these fields keep run lifetime; new console bindings explicitly choose conversation retention with 900 seconds. A manually opened run-lifetime environment ends after a run that actually uses it. Do not increase idle retention without considering the remote provider's resource cost. No model call is needed to open or view an environment.
+
+Keep the worker running for provisioning, expiry sweeps and durable cleanup. A browser's continuously attached API/worker owner enforces outbound-request policy; loss of that owner deliberately disposes its isolated context. A restart can therefore expire a browser even before its idle deadline, rather than restore an unguarded or copied session. See [browser and desktop lifetimes](sandbox.md#conversation-environments).

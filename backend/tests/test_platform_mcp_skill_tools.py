@@ -20,6 +20,8 @@ ONLINE = "00000000-0000-4000-8000-0000000005b1"
 COUNTER = "00000000-0000-4000-8000-0000000005b2"
 WHOLESALE = "00000000-0000-4000-8000-0000000005b3"
 VERSION = "00000000-0000-4000-8000-0000000005c1"
+CHECK = uuid.UUID("00000000-0000-4000-8000-0000000005e1")
+RESULT = "e" * 64
 BASE = f"/skills/{SKILL}"
 SESSIONS = f"{BASE}/improvements"
 SESSION_PATH = f"{SESSIONS}/{SESSION}"
@@ -429,6 +431,26 @@ class TestReadingSessions:
             "label": "Next step: propose changes"
         }
 
+    async def test_a_search_session_waiting_after_understand_offers_its_search(
+        self, server: FastMCP, api: MagicMock
+    ) -> None:
+        api.request = _responder(
+            {
+                ("GET", SESSIONS): [_session("waiting", next_step="search")],
+                ("POST", f"{SESSION_PATH}/continue/estimate"): QUOTE,
+            }
+        )
+
+        listed = await _call(server, "list_skill_improvements", skill_id=SKILL)
+
+        [newest] = listed["items"]
+        assert newest["waiting_for"] == {
+            "after": "Understand",
+            "next_step": "search variants",
+            "price": {k: QUOTE[k] for k in QUOTE},
+        }
+        assert newest["next_actions"] == ["Next step: search variants", "End the session"]
+
     async def test_history_lists_every_session_and_an_unwaiting_one_is_not_priced(
         self, server: FastMCP, api: MagicMock
     ) -> None:
@@ -524,9 +546,9 @@ class TestReadingSessions:
             "at_most_usd": "0.02",
         }
         assert session["found"] == {
-            "problems": ["Order numbers are not taken as receipts"],
             "not_the_skill": 2,
             "not_a_problem": 1,
+            "untrusted": {"problems": ["Order numbers are not taken as receipts"]},
         }
         assert session["waiting_for"] is None
 
@@ -809,7 +831,7 @@ class TestReadingSessions:
 
         read = await _call(server, "get_skill_improvement", skill_id=SKILL, session_id=SESSION)
 
-        assert read["found"]["problems"] == ["Order numbers are not taken as receipts"]
+        assert read["found"]["untrusted"]["problems"] == ["Order numbers are not taken as receipts"]
 
     async def test_a_waiting_session_whose_step_cannot_be_priced_says_why(
         self, server: FastMCP, api: MagicMock
@@ -848,7 +870,7 @@ class TestReadingSessions:
             (
                 "failed",
                 {"error": "The helper stopped unexpectedly."},
-                "A step failed: The helper stopped unexpectedly.",
+                "A step failed; its error is in `untrusted.error`.",
                 ["Retry this step", "End the session"],
             ),
         ],
@@ -872,6 +894,7 @@ class TestReadingSessions:
         session = await _call(server, "get_skill_improvement", skill_id=SKILL, session_id=SESSION)
 
         assert sentence in session["summary"]
+        assert session.get("untrusted", {}).get("error") == fields.get("error")
         assert session["next_actions"] == actions
         assert session["closed"] is (status == "accepted")
 
@@ -1097,11 +1120,19 @@ class TestDeciding:
         )
 
         applied = await _call(
-            server, "accept_skill_improvement", skill_id=SKILL, session_id=SESSION, outcome=outcome
+            server,
+            "accept_skill_improvement",
+            skill_id=SKILL,
+            session_id=SESSION,
+            outcome=outcome,
+            check_id=CHECK,
+            result_hash=RESULT,
         )
 
         assert _sent(api, "POST", f"{SESSION_PATH}/apply") == {
             "confirmed": True,
+            "check_id": str(CHECK),
+            "result_hash": RESULT,
             "acknowledge_unknown": False,
             "pin_worse": pin,
         }
@@ -1120,6 +1151,8 @@ class TestDeciding:
                 skill_id=SKILL,
                 session_id=SESSION,
                 outcome="fork_for_helped",
+                check_id=CHECK,
+                result_hash=RESULT,
             )
 
         api.request.assert_not_awaited()
@@ -1144,12 +1177,16 @@ class TestDeciding:
             skill_id=SKILL,
             session_id=SESSION,
             outcome="fork_for_helped",
+            check_id=CHECK,
+            result_hash=RESULT,
             fork_name="Online",
             acknowledge_unknown=True,
         )
 
         assert _sent(api, "POST", f"{SESSION_PATH}/fork") == {
             "confirmed": True,
+            "check_id": str(CHECK),
+            "result_hash": RESULT,
             "name": "Online",
             "acknowledge_unknown": True,
         }
@@ -1177,12 +1214,16 @@ class TestDeciding:
             skill_id=SKILL,
             session_id=SESSION,
             outcome="fork_for_helped",
+            check_id=CHECK,
+            result_hash=RESULT,
             fork_name="Online",
             fork_agent_ids=[WHOLESALE],
         )
 
         assert _sent(api, "POST", f"{SESSION_PATH}/fork") == {
             "confirmed": True,
+            "check_id": str(CHECK),
+            "result_hash": RESULT,
             "name": "Online",
             "acknowledge_unknown": False,
             "agent_ids": [WHOLESALE],
@@ -1435,6 +1476,7 @@ class TestCatchingUp:
                     "expected_usd": "0.01",
                     "at_most_usd": "0.03",
                     "affordable": True,
+                    "base_version": {"id": VERSION, "number": 4, "fork_id": None},
                     "agents": [row],
                 },
                 ("POST", path): {**BLOCKED, "id": VERSION, "status": "running", "agents": [row]},
@@ -1449,10 +1491,20 @@ class TestCatchingUp:
             thorough=thorough,
         )
         check = await _call(
-            server, "start_skill_update_check", skill_id=SKILL, agent_id=COUNTER, thorough=thorough
+            server,
+            "start_skill_update_check",
+            skill_id=SKILL,
+            agent_id=COUNTER,
+            quoted_usd=quote["at_most_usd"],
+            base_version_id=quote["base_version_id"],
+            thorough=thorough,
         )
 
-        assert _sent(api, "POST", path) == {"mode": mode}
+        assert _sent(api, "POST", path) == {
+            "mode": mode,
+            "quoted_usd": "0.03",
+            "base_version_id": str(VERSION),
+        }
         assert quote["at_most_usd"] == "0.03"
         assert check["check_id"] == VERSION
 
@@ -1662,6 +1714,8 @@ class TestCatchingUp:
             skill_id=SKILL,
             session_id=SESSION,
             outcome="catch_up",
+            check_id=CHECK,
+            result_hash=RESULT,
         )
 
         assert _sent(api, "POST", f"{SESSION_PATH}/apply")["pin_worse"] is False
@@ -1686,10 +1740,14 @@ class TestCatchingUp:
             skill_id=SKILL,
             session_id=SESSION,
             outcome="return_to_main",
+            check_id=CHECK,
+            result_hash=RESULT,
         )
 
         assert _sent(api, "POST", f"{SESSION_PATH}/return-to-main") == {
             "confirmed": True,
+            "check_id": str(CHECK),
+            "result_hash": RESULT,
             "acknowledge_unknown": False,
         }
         assert dropped["moved"] == [{"name": "Wholesale desk", "published": True}]
@@ -1742,6 +1800,8 @@ class TestCatchingUp:
                 skill_id=SKILL,
                 session_id=SESSION,
                 outcome="return_to_main",
+                check_id=CHECK,
+                result_hash=RESULT,
             )
         assert ("POST", f"{SESSION_PATH}/return-to-main") not in [
             call.args for call in api.request.await_args_list
@@ -1753,11 +1813,15 @@ class TestCatchingUp:
             skill_id=SKILL,
             session_id=SESSION,
             outcome="return_to_main",
+            check_id=CHECK,
+            result_hash=RESULT,
             acknowledge_unknown=True,
         )
         # The server asks the same of the return, so the person's acceptance goes with it.
         assert _sent(api, "POST", f"{SESSION_PATH}/return-to-main") == {
             "confirmed": True,
+            "check_id": str(CHECK),
+            "result_hash": RESULT,
             "acknowledge_unknown": True,
         }
 

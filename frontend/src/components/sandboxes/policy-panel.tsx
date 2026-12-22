@@ -14,6 +14,7 @@ import {
 import { useSandboxPolicy } from "@/hooks";
 import type { SandboxConnectionRecord, SandboxRuntime } from "@/lib/sandbox-connections-api";
 import { useTranslations } from "next-intl";
+import { formatBytes } from "@/lib/utils";
 import { DIALOG_FORM } from "@/lib/dialog-sizes";
 
 interface PolicyPanelProps {
@@ -70,6 +71,7 @@ function Fact({ label, value, source }: { label: string; value: string; source?:
  */
 export function PolicyPanel({ connection, onOpenChange }: PolicyPanelProps) {
   const t = useTranslations("sandboxes.policy");
+  const environment = useTranslations("environmentConnection");
   const { policy, isLoading, error } = useSandboxPolicy(connection?.id ?? null);
   const defaultRuntime = policy?.default_runtime ?? null;
 
@@ -155,10 +157,38 @@ export function PolicyPanel({ connection, onOpenChange }: PolicyPanelProps) {
                   between a dead end and a one-line edit in a compose file. */}
               <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-3">
                 <Fact
+                  label={environment("managedEnvironments")}
+                  value={environment(
+                    policy.interactive_environments ? "enabledValue" : "disabledValue",
+                  )}
+                  source="SANDBOXD_INTERACTIVE_ENVIRONMENTS"
+                />
+                <Fact
+                  label={environment("browserProfiles")}
+                  value={environment(
+                    policy.persist_browser_profiles ? "enabledValue" : "disabledValue",
+                  )}
+                  source="SANDBOXD_PERSIST_BROWSER_PROFILES"
+                />
+                <Fact
+                  label={environment("desktopHome")}
+                  value={environment(
+                    policy.persist_desktop_home ? "enabledValue" : "disabledValue",
+                  )}
+                  source="SANDBOXD_PERSIST_DESKTOP_HOME"
+                />
+                <Fact
                   label={t("perOrganization")}
                   value={policy.max_sessions_per_tenant?.toString() ?? "—"}
                   source={t("sandboxdMaxSessionsPer")}
                 />
+                {policy.max_read_bytes != null && policy.max_read_bytes > 0 && (
+                  <Fact
+                    label={t("fileTransfer")}
+                    value={formatBytes(policy.max_read_bytes)}
+                    source={t("sandboxdMaxReadBytes")}
+                  />
+                )}
                 <Fact
                   label={t("idleTimeout")}
                   value={timeout(policy.idle_timeout)}

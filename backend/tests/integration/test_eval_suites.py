@@ -39,7 +39,7 @@ from app.core.exceptions import (
     NotFoundError,
     SystemAgentRestrictedError,
 )
-from app.core.permissions import AuthContext, OrgRoleName, Perm
+from app.core.permissions import CUSTOM_ROLE, AuthContext, OrgRoleName, Perm, Scope
 from app.db.models.agent import Agent, AgentVersion
 from app.db.models.agent_environment import AgentEnvironment
 from app.db.models.agent_run import AgentRun
@@ -768,23 +768,62 @@ async def test_an_edit_grant_lets_an_operator_set_one_up_and_nothing_else_does(d
     operator = await _member(db, ctx, OrgRoleName.OPERATOR)
     service = EvalSuiteService(db)
 
+    with pytest.raises(NotFoundError):
+        await service.create(operator, agent.id, _suite_data(dataset))
+    grant = ResourceGrant(
+        organization_id=ctx.organization_id,
+        subject_user_id=operator.user_id,
+        resource_type="agent",
+        resource_id=agent.id,
+        level=GrantLevel.READ.value,
+    )
+    db.add(grant)
+    await db.flush()
     with pytest.raises(AuthorizationError):
         await service.create(operator, agent.id, _suite_data(dataset))
-    db.add(
-        ResourceGrant(
-            organization_id=ctx.organization_id,
-            subject_user_id=operator.user_id,
-            resource_type="agent",
-            resource_id=agent.id,
-            level=GrantLevel.EDIT.value,
-        )
-    )
+    grant.level = GrantLevel.EDIT.value
     await db.flush()
 
     created = await service.create(operator, agent.id, _suite_data(dataset))
     assert created.owner_user_id == operator.user_id
-    with pytest.raises(AuthorizationError):
+    with pytest.raises(NotFoundError):
         await service.create(operator, other.id, _suite_data(dataset))
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("with_key", [False, True])
+async def test_suite_owner_email_requires_directory_access(
+    db: AsyncSession, with_key: bool
+) -> None:
+    owner = await _owner(db)
+    agent, _ = await _agent(db, owner)
+    service = EvalSuiteService(db)
+    created = await service.create(owner, agent.id, _suite_data(await _dataset(db, owner)))
+    assert created.owner_email is not None
+    member = await _member(db, owner, OrgRoleName.BUILDER)
+    scopes = frozenset({Perm.RUNS_VIEW, Perm.AGENTS_VIEW})
+    if with_key:
+        reader = replace(member, api_key_id=uuid.uuid4(), key_scopes=scopes)
+        agent_reader = replace(reader, key_scopes=scopes | {Perm.AGENTS_CONFIGURATION})
+        allowed = replace(
+            agent_reader, key_scopes=scopes | {Perm.AGENTS_CONFIGURATION, Perm.MEMBERS_VIEW}
+        )
+    else:
+        grants = ((Perm.RUNS_VIEW, Scope.ALL), (Perm.AGENTS_VIEW, Scope.SHARED))
+        reader = replace(member, role=CUSTOM_ROLE, custom_role_id=uuid.uuid4(), role_perms=grants)
+        agent_grants = (*grants, (Perm.AGENTS_CONFIGURATION, Scope.SHARED))
+        agent_reader = replace(reader, role_perms=agent_grants)
+        allowed = replace(agent_reader, role_perms=(*agent_grants, (Perm.MEMBERS_VIEW, Scope.ALL)))
+
+    with patch("app.repositories.member.get_emails_for_users", new_callable=AsyncMock) as emails:
+        [dashboard] = (await service.list_visible(reader)).items
+        [listed] = (await service.list_for_agent(agent_reader, agent.id)).items
+        detail = await service.get(agent_reader, agent.id, created.id)
+        emails.assert_not_awaited()
+    for row in (dashboard, listed, detail):
+        assert row.id == created.id
+        assert row.owner_email is None
+    assert (await service.get(allowed, agent.id, created.id)).owner_email == created.owner_email
 
 
 @pytest.mark.security
@@ -1382,7 +1421,7 @@ async def test_a_reader_who_cannot_open_the_dataset_reads_no_case_of_it(db) -> N
     narrow = replace(
         ctx,
         api_key_id=uuid.uuid4(),
-        key_scopes=frozenset({Perm.RUNS_VIEW, Perm.AGENTS_VIEW}),
+        key_scopes=frozenset({Perm.RUNS_VIEW, Perm.AGENTS_VIEW, Perm.AGENTS_CONFIGURATION}),
     )
     service = EvalSuiteService(db)
 
@@ -1757,6 +1796,8 @@ async def test_after_an_incomparable_result_a_pair_runs_only_within_the_suites_c
     *_, third = await _results(db, suite.id)
     assert third.status == "passed" and third.eval_run_id is not None
     run = await service.evals.get(ctx, third.eval_run_id)
+    stored = await db.get(EvalRun, third.eval_run_id)
+    assert stored is not None and stored.quoted_usd == Decimal(ceiling)
     told = [n for n in await _notifications(db, ctx.user_id) if "Not compared" in n.summary]
     if paired:
         assert (run.paired, third.reason, told) == (True, None, [])
@@ -1900,12 +1941,14 @@ async def test_an_integrity_failure_other_than_a_taken_name_is_not_called_a_conf
     service = EvalSuiteService(db)
     suite = await service.create(ctx, agent.id, _suite_data(dataset))
     # Past the schema's own bound, so the table's CHECK is what refuses it.
-    negative = {"max_run_usd": Decimal("-1")}
+    outside_schema = {"max_run_usd": Decimal("0")}
 
     with pytest.raises(IntegrityError, match="ck_eval_suite_max_run_usd"):
-        await service.create(ctx, agent.id, _suite_data(dataset).model_copy(update=negative))
+        await service.create(ctx, agent.id, _suite_data(dataset).model_copy(update=outside_schema))
     with pytest.raises(IntegrityError, match="ck_eval_suite_max_run_usd"):
-        await service.update(ctx, agent.id, suite.id, EvalSuiteUpdate().model_copy(update=negative))
+        await service.update(
+            ctx, agent.id, suite.id, EvalSuiteUpdate().model_copy(update=outside_schema)
+        )
 
     assert [read.id for read in (await service.list_for_agent(ctx, agent.id)).items] == [suite.id]
     assert (await service.get(ctx, agent.id, suite.id)).max_run_usd is None
@@ -1946,6 +1989,28 @@ async def test_suite_cap_includes_confirming_reruns(db) -> None:
         await service.run_now(ctx, agent.id, suite.id)
     assert refused.value.details["reason"] == "over_cost_cap"
     assert not await _results(db, suite.id)
+
+
+@pytest.mark.security
+async def test_a_suite_run_by_hand_is_held_to_the_suites_ceiling_while_it_runs(db) -> None:
+    ctx = await _owner(db)
+    agent, _ = await _agent(db, ctx)
+    capped = await _dataset(db, ctx)
+    uncapped = await _dataset(db, ctx)
+    service = EvalSuiteService(db)
+    with_ceiling = await service.create(
+        ctx, agent.id, _suite_data(capped, max_run_usd=Decimal("5"))
+    )
+    without = await service.create(ctx, agent.id, _suite_data(uncapped))
+
+    held = await service.run_now(ctx, agent.id, with_ceiling.id)
+    free = await service.run_now(ctx, agent.id, without.id)
+
+    assert held.eval_run_id is not None and free.eval_run_id is not None
+    run = await db.get(EvalRun, held.eval_run_id)
+    assert run is not None and run.quoted_usd == Decimal("5")
+    run = await db.get(EvalRun, free.eval_run_id)
+    assert run is not None and run.quoted_usd is None
 
 
 async def test_first_suite_estimate_includes_the_only_published_version(db) -> None:

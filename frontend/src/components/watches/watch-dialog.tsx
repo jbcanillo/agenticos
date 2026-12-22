@@ -6,7 +6,8 @@ import { FailurePolicyField } from "@/components/triggers/failure-policy-field";
 import { NotificationChannelsField } from "@/components/triggers/notification-channels-field";
 import type { RoutineNotificationChannel, WatchReportMode } from "@/types/routines";
 import { useState } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
@@ -25,9 +26,12 @@ import {
   WizardNav,
 } from "@/components/ui";
 import { FormField } from "@/components/ui/form-field";
+import { ProviderRow } from "@/components/vault/provider-row";
+import { PROVIDER_PRODUCTS } from "@/components/vault/provider-products";
+import { INTEGRATION_PROVIDERS } from "@/hooks/use-connected-accounts";
 import { endInput, endInstant, EndsAtField } from "@/components/triggers/ends-at-field";
-import { useAgentEnvironments, useMcpConnections, useOrganizations } from "@/hooks";
-import { useWatchPresets, useWatches } from "@/hooks/use-watches";
+import { useAgents, useAgentEnvironments, useOrganizations } from "@/hooks";
+import { useWatchPresets, useWatches, useWatchConnections } from "@/hooks/use-watches";
 import { submitFailure } from "@/lib/api-error";
 import { ROUTES } from "@/lib/constants";
 import { RoutineDialogFrame } from "@/components/triggers/routine-dialog-frame";
@@ -51,6 +55,7 @@ const FIELDS = [
 ];
 
 interface Draft {
+  productId: string;
   agentId: string;
   environmentId: string | null;
   pinnedVersionId: string | null;
@@ -69,6 +74,7 @@ function startFrom(
   agentId: string | undefined,
 ): Draft {
   return {
+    productId: watch?.integration_product_id ?? "",
     agentId: watch?.agent_id ?? agentId ?? "",
     environmentId: watch?.environment_id ?? null,
     pinnedVersionId: watch?.pinned_version_id ?? null,
@@ -104,11 +110,13 @@ export function WatchDialog({
   initialTask?: { title: string; instructions: string };
 }) {
   const t = useTranslations("watches");
+  const tIntegrations = useTranslations("pages.vault.connectedAccounts.setup");
+  const tCapabilities = useTranslations("capabilityGuide");
   const tt = useTranslations("triggers");
   const [step, setStep] = useState<"configure" | "message" | "schedule">("configure");
   const tCadence = useTranslations("watches.cadence");
   const tErrors = useTranslations("errors");
-  const { connections } = useMcpConnections();
+  const { connections } = useWatchConnections();
   const presets = useWatchPresets();
   const { activeOrg } = useOrganizations();
   const { create, update } = useWatches();
@@ -134,9 +142,16 @@ export function WatchDialog({
   const [reviewSources, setReviewSources] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
-  const { error: environmentsError } = useAgentEnvironments(draft.agentId || null);
+  const { agents } = useAgents();
+  const canViewConfiguration = agents.some(
+    (agent) => agent.id === draft.agentId && agent.can_view_configuration === true,
+  );
+  const { error: environmentsError } = useAgentEnvironments(
+    canViewConfiguration ? draft.agentId || null : null,
+  );
 
   const connection = connections.find((each) => each.id === draft.connectionId);
+  const nativeProvider = INTEGRATION_PROVIDERS.find((id) => id === connection?.catalog_key);
   const offered = presets.filter((preset) => preset.server === connection?.catalog_key);
   const floor = activeOrg?.proactive_watch_min_minutes ?? 15;
   const intervals = [...new Set([...allowedIntervals(floor), draft.interval])]
@@ -211,6 +226,9 @@ export function WatchDialog({
             pinned_version_id: draft.pinnedVersionId,
             ends_at: end,
             connection_id: draft.connectionId,
+            ...(draft.productId || connection?.products?.[0]
+              ? { integration_product_id: draft.productId || connection?.products?.[0] }
+              : {}),
             preset_key: draft.presetKey === CUSTOM ? null : draft.presetKey,
             title: draft.title.trim(),
             instructions: draft.instructions.trim(),
@@ -331,7 +349,13 @@ export function WatchDialog({
           >
             <Select
               value={draft.connectionId}
-              onValueChange={(next) => edit({ connectionId: next, presetKey: CUSTOM })}
+              onValueChange={(next) =>
+                edit({
+                  connectionId: next,
+                  productId: connections.find((entry) => entry.id === next)?.products?.[0] ?? "",
+                  presetKey: CUSTOM,
+                })
+              }
               disabled={saving || watch !== undefined}
             >
               <SelectTrigger id="watch-connection">
@@ -347,12 +371,47 @@ export function WatchDialog({
                     <WatchAccount
                       server={each.catalog_key}
                       connectionName={each.label ?? each.name}
+                      nativeProvider={each.products?.length ? each.catalog_key : undefined}
                     />
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           </FormField>
+          {!watch && (connection?.products?.length ?? 0) > 0 && (
+            <FormField label={tIntegrations("product")} htmlFor="watch-product">
+              <Select
+                value={draft.productId || connection?.products?.[0]}
+                onValueChange={(productId) => edit({ productId })}
+              >
+                <SelectTrigger id="watch-product">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {connection?.products?.map((id) => {
+                    const name = tCapabilities(`${id}.name`);
+                    return (
+                      <SelectItem key={id} value={id} textValue={name}>
+                        {nativeProvider ? (
+                          <ProviderRow
+                            name={name}
+                            provider={nativeProvider}
+                            brand={
+                              PROVIDER_PRODUCTS[nativeProvider]?.find(
+                                (product) => product.id === id,
+                              )?.brand ?? nativeProvider
+                            }
+                          />
+                        ) : (
+                          name
+                        )}
+                      </SelectItem>
+                    );
+                  })}
+                </SelectContent>
+              </Select>
+            </FormField>
+          )}
           {!watch && (
             <FormField label={t("preset")} htmlFor="watch-preset" error={errors.preset_key ?? null}>
               <Select value={draft.presetKey} onValueChange={pick} disabled={saving}>
@@ -427,7 +486,7 @@ export function WatchDialog({
               !versionValid ||
               Boolean(errors.environment_id) ||
               Boolean(errors.pinned_version_id) ||
-              Boolean(environmentsError)
+              (canViewConfiguration && Boolean(environmentsError))
             }
           >
             <WatchExecutionFields

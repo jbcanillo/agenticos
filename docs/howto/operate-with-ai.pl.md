@@ -1,5 +1,5 @@
 ---
-source_sha: "d2ccce975127"
+source_sha: "ed3e45cb33d7"
 ---
 
 # Zarządzaj AgenticOS przez klienta AI { #operate-agenticos-with-an-ai-client }
@@ -21,6 +21,12 @@ Dokończ OAuth w przeglądarce i wybierz organizację oraz scopes. Ustawienia �
 Klienci MCP pokazują polecenia dla poszczególnych klientów. Plugin nie ma stałego
 adresu serwera. Zasady dostępu i zatwierdzania opisuje [MCP](../mcp.md).
 
+Poza budowaniem narzędzia obsługują resztę konsoli: widoki tabel, import i
+archiwizację, komentarze do rekordów, zadania, pliki i powiązania projektu, udostępnianie osobom i grupom,
+aplikacje, budżety agentów, grupy i role, kolejkę zatwierdzeń, link do logowania w
+usłudze i agendę osoby. [Tabela narzędzi](../mcp.md#agenticos-as-an-mcp-server)
+podaje dla każdego potrzebne uprawnienie.
+
 Wersję bazową sprawdzono na 1.82.2. Nowe narzędzia zależności, jakości i pakietów
 korzystają z kontraktu MCP 1, ogłaszanego przez `get_platform_context`. Starszy
 serwer nadal udostępnia swoje dotychczasowe narzędzia. Klient musi odkryć funkcje
@@ -37,7 +43,7 @@ są przykładami, a nie zamkniętym katalogiem zastosowań.
 Profile modeli mogą wskazywać istniejące identyfikatory vaultu.
 `list_secret_references` zwraca tylko dostępne nazwy, ID, rodzaje i przeznaczenia,
 bez wartości ani końcówek kluczy. Odkrywanie endpointów embeddingów identyfikuje
-lokalne usługi. `get_setup_link` przekazuje wprowadzanie sekretów i zgodę OAuth
+połączenia usług. `get_setup_link` przekazuje wprowadzanie sekretów i zgodę OAuth
 do własnej sesji użytkownika w konsoli. Nie wklejaj sekretów ani adresu callback
 OAuth do rozmowy lub pakietu.
 

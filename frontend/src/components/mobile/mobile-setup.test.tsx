@@ -52,8 +52,11 @@ beforeEach(() => {
 });
 it("reviews an existing account, remembers postponement and isolates accounts", async () => {
   const first = show();
-  expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  expect(await screen.findByRole("dialog")).toHaveAttribute("data-mobile-presentation", "sheet");
   expect(screen.getByText("An agent you can use")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Agents" })).toHaveAttribute("href", "/agents");
+  expect(screen.getByText("3 / 4 Ready")).toBeVisible();
+  expect(env.settings).toHaveBeenCalledTimes(1);
   await userEvent.click(screen.getByRole("button", { name: "Continue" }));
   first.unmount();
   const next = show();

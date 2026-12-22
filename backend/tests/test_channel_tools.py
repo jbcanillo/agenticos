@@ -40,6 +40,7 @@ from app.services.channels.matrix import MatrixAdapter
 from app.services.channels.mattermost import MattermostAdapter
 from app.services.channels.slack import SlackAdapter
 from app.services.channels.telegram import TelegramAdapter
+from app.services.channels.whatsapp import WhatsAppAdapter
 
 pytestmark = pytest.mark.anyio
 
@@ -408,6 +409,11 @@ class TestWhatEachPlatformCanActuallyAnswer:
             "send_channel_file",
         }
 
+    def test_whatsapp_offers_only_the_file_tool(self):
+        """It sends files but has no directory a bot may read: no history, no members."""
+        assert PLATFORM_TOOLS["whatsapp"] == ("send_channel_file",)
+        assert supported_tools(WhatsAppAdapter) == {"send_channel_file"}
+
     def test_every_registered_tool_has_a_method_that_would_answer_it(self):
         """A fifth tool cannot be added without saying what implements it."""
         assert set(TOOL_METHODS) == set(get("channel_tools").tool_ids)
@@ -606,6 +612,26 @@ class TestWhatAnAdapterActuallyBuilds:
             "Customer questions",
             "On call: Ada",
         )
+
+
+class TestMembersInAPrivateTelegramChat:
+    async def test_listing_members_in_a_private_telegram_chat_answers_with_the_reason(self):
+        from app.services.channels.directory import BoundChannelDirectory
+
+        bot = MagicMock()
+        bot.get_chat_administrators = AsyncMock()
+        bot.session.close = AsyncMock()
+        directory = BoundChannelDirectory(
+            adapter=TelegramAdapter(), bot_token="t", channel_id="42", private_chat=True
+        )
+
+        with patch("app.services.channels.telegram.Bot", return_value=bot):
+            answer = await call(directory, "list_channel_members")
+
+        assert answer == (
+            "Telegram has no member list for a private chat: it is this person and the bot."
+        )
+        bot.get_chat_administrators.assert_not_awaited()
 
 
 class TestIsChannelMember:

@@ -4,8 +4,8 @@ from uuid import uuid4
 
 import pytest
 
-from app.agents.spec import AgentSpec, BudgetSpec
-from app.services.agent_defaults import STARTER, baseline, legacy_defaults, merge_defaults
+from app.agents.spec import AgentSpec, BudgetSpec, CapabilityBindingSpec
+from app.services.agent_defaults import STARTER, baseline, digest, legacy_defaults, merge_defaults
 
 
 @pytest.mark.security
@@ -28,6 +28,18 @@ def test_model_and_budget_changes_keep_receiving_prompt_and_tool_updates() -> No
     assert [cap.id for cap in updated.capabilities] == ["clock", "memory_files"]
     assert updated.model_profile_id == model
     assert updated.budget.monthly_usd == 7
+
+
+def test_old_projects_fingerprint_does_not_pin_the_remaining_defaults() -> None:
+    agent = AgentSpec(name="AgenticOS", capabilities=[{"id": "clock"}])
+    previous = agent.model_copy(
+        update={"capabilities": [CapabilityBindingSpec(id="projects"), *agent.capabilities]}
+    )
+    saved = baseline(STARTER, previous)
+    target = AgentSpec(name="AgenticOS", capabilities=[{"id": "drafts"}])
+    assert merge_defaults(agent, target, saved).capabilities == target.capabilities
+    customized = AgentSpec(name="AgenticOS", capabilities=[])
+    assert not merge_defaults(customized, target, saved).capabilities
 
 
 def test_personal_prompt_and_tool_restrictions_survive_a_refresh() -> None:
@@ -101,3 +113,40 @@ def test_refresh_removes_shipped_planning_without_changing_a_personal_model() ->
         updated = merge_defaults(current, target, baseline(key, shipped))
         assert [binding.id for binding in updated.capabilities] == ["memory_files"]
         assert updated.model_profile_id == model
+
+
+def test_refresh_recognizes_a_legacy_capabilities_hash_including_thinking() -> None:
+    shipped = AgentSpec(name="Assistant", capabilities=[{"id": "thinking"}, {"id": "planning"}])
+    previous = baseline(STARTER, shipped)
+    previous["capabilities"] = digest(shipped.model_dump(mode="json")["capabilities"])
+    target = AgentSpec(name="Assistant", capabilities=[{"id": "clock"}])
+
+    updated = merge_defaults(shipped, target, previous)
+    assert [binding.id for binding in updated.capabilities] == ["clock", "thinking"]
+
+    customized = AgentSpec(
+        name="Assistant", capabilities=[{"id": "thinking"}, {"id": "memory_files"}]
+    )
+    assert merge_defaults(customized, target, previous).capabilities == customized.capabilities
+
+
+@pytest.mark.security
+def test_proactive_starter_update_preserves_customized_instructions_and_model() -> None:
+    from app.services import agent_templates
+
+    template = agent_templates.get(STARTER)
+    assert template is not None
+    old = AgentSpec(name="AgenticOS", instructions="Old managed instructions")
+    target = old.model_copy(update={"instructions": template.instructions})
+    previous = baseline(STARTER, old)
+    assert merge_defaults(old, target, previous).instructions == template.instructions
+    personal_model = uuid4()
+    custom = old.model_copy(
+        update={
+            "instructions": "Only act when asked; no greeting lookup.",
+            "model_profile_id": personal_model,
+        }
+    )
+    merged = merge_defaults(custom, target, previous)
+    assert merged.instructions == custom.instructions
+    assert merged.model_profile_id == personal_model

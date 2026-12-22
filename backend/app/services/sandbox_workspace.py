@@ -18,14 +18,15 @@ module exists rather than a helper on the capability:
   found gone, and removes this run's spills, but leaves the session itself to
   `sandboxd`: correctness must not depend on this process getting to its
   `finally`.
-* `daytona` and `e2b` are cloud resources on the organization's own account, and
-  the same applies with somebody else's invoice attached.
+* `daytona`, `e2b` and `boxd` are cloud resources on the organization's own
+  account, and the same applies with somebody else's invoice attached.
 """
 
 import asyncio
 import base64
 import contextlib
 import contextvars
+import hashlib
 import json
 import logging
 from binascii import Error as BinasciiError
@@ -39,30 +40,33 @@ from collections.abc import (
 )
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from io import BytesIO
 from pathlib import PurePosixPath
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
 import anyio
 import httpx
 from PIL import Image, ImageOps
 from pydantic import SecretStr
-from pydantic_ai.workspaces import Workspace, WorkspaceRef
+from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_backends import FileData, FileInfo, StateBackend
 from pydantic_ai_backends.remote.archive import DEFAULT_TIMEOUT_SECONDS, WorkspaceArchiveError
-from pydantic_ai_backends.remote.wire import MAX_TREES
+from pydantic_ai_backends.remote.wire import MAX_TREES, NOT_NATIVE_STATUS
 from pydantic_ai_backends.workspaces import (
     DaytonaWorkspace,
+    FilesystemBinding,
     SandboxdWorkspace,
     StateWorkspaceBackend,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.capabilities.sandbox import SandboxConfig
+from app.agents.capabilities.sandbox._boxd import BoxdWorkspace, OrgBoxdBackend
 from app.agents.capabilities.sandbox._capped import CappedStateBackend, document_size
 from app.agents.capabilities.sandbox._e2b import E2BWorkspace
 from app.agents.capabilities.sandbox._identity import (
@@ -70,6 +74,7 @@ from app.agents.capabilities.sandbox._identity import (
     SessionScope,
     WorkspaceIdentity,
     WorkspaceScopeUnavailable,
+    retained_scope_key,
     scope_key,
 )
 from app.agents.capabilities.sandbox._opensandbox import OpenSandboxWorkspace, OrgOpenSandboxBackend
@@ -80,6 +85,7 @@ from app.core.background import spawn_after_commit
 from app.core.blocking import run_blocking
 from app.core.config import settings
 from app.core.exceptions import (
+    AuthorizationError,
     BadRequestError,
     ExportTooLargeError,
     ExternalServiceError,
@@ -92,21 +98,37 @@ from app.db.models.project import Project
 from app.db.session import get_db_context, get_worker_db_context
 from app.repositories import agent as agent_repo
 from app.repositories import agent_workspace as workspace_repo
+from app.repositories import chat_file_repo, deployment_settings_repo, project_repo
 from app.repositories import conversation as conversation_repo
-from app.repositories import member as member_repo
 from app.repositories import pending_sandbox_destroy as pending_destroy_repo
-from app.repositories import project_repo
+from app.repositories import project_filesystem_bindings as filesystem_binding_repo
+from app.schemas.project_context import ProjectExecutionTarget
+from app.schemas.project_filesystem_authority import ProjectFilesystemCredential
+from app.schemas.workspace import (
+    ConversationWorkspaceOrigins,
+    WorkspaceOriginRead,
+    WorkspaceUploadProgress,
+)
 from app.services import device_hub
 from app.services.access import PROJECT, accessible_ids, resolve_access
+from app.services.authz import PrincipalService
 from app.services.device_hub import DeviceWorkspace, LocalTarget
+from app.services.file_limits import check_capacity
+from app.services.member_directory import visible_member_emails
 from app.services.sandbox_connection import ResolvedConnection, SandboxConnectionService
 from app.services.sandbox_runtimes import CATALOG, runtime_briefing, runtime_parses_documents
 from app.services.sandboxd_compat import explain_unavailable
 from app.services.skill_workspace import LEGACY_SKILLS_ROOT, RESERVED_SKILL_PREFIXES
 from app.services.workspace_archive import stream_zip, zip_folder, zip_members
+from app.services.workspace_upload import WorkspacePart, write_workspace_part
 
-ServiceSandbox = SandboxdWorkspace | DaytonaWorkspace | E2BWorkspace | OpenSandboxWorkspace
+ServiceSandbox = (
+    SandboxdWorkspace | DaytonaWorkspace | E2BWorkspace | OpenSandboxWorkspace | BoxdWorkspace
+)
 """What supplies a connection's sandboxes, on its explicitly resolved account."""
+
+if TYPE_CHECKING:
+    from app.worker.jobs import ConversationEnvironmentPayload
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +178,68 @@ async def _on_host_thread[T](call: Callable[..., T], *args: object) -> T:
     )
 
 
+@dataclass
+class ProjectProbe:
+    """What one stale-file read may still fetch, and what it has fetched so far.
+
+    Attributes:
+        remaining: Bytes the read may take before it is refused.
+        fetched: Bytes the read has taken from the service, refused or not.
+    """
+
+    remaining: int
+    fetched: int = 0
+
+
+# Only a stale-file probe sets this. The process-wide client also serves
+# unrelated tasks, which must keep their ordinary file transfer limits.
+project_probe: ContextVar[ProjectProbe | None] = ContextVar("project_probe", default=None)
+
+
+class _ProbeStream(httpx.AsyncByteStream):
+    def __init__(self, source: httpx.AsyncByteStream, probe: ProjectProbe) -> None:
+        self.source = source
+        self.probe = probe
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self.source:
+            self.probe.fetched += len(chunk)
+            if self.probe.fetched > self.probe.remaining:
+                raise OSError("Project file grew beyond the notice budget")
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self.source.aclose()
+
+
+async def _limit_project_probe(response: httpx.Response) -> None:
+    """Hold a stale-file read to the service's native read and to what is left of its budget.
+
+    Any other answer during the read means the client is about to read the file
+    through shell commands, which no byte count bounds, so the read is refused
+    there instead.
+    """
+    probe = project_probe.get()
+    if probe is None:
+        return
+    if not response.request.url.path.endswith("/files/read"):
+        raise OSError("Project file can only be checked through the service's native read")
+    if response.status_code == NOT_NATIVE_STATUS:
+        raise OSError("Project file can only be checked through the service's native read")
+    if response.headers.get("content-encoding", "identity") != "identity":
+        raise OSError("Compressed file cannot be checked within the notice budget")
+    length = response.headers.get("content-length", "")
+    # A chunked response can cross the budget before the iterator gets
+    # control. Defer the notice unless the body has a known size.
+    if "transfer-encoding" in response.headers or not length.isascii() or not length.isdecimal():
+        raise OSError("Project file size is unknown")
+    length = length.lstrip("0") or "0"
+    if len(length) > len(str(probe.remaining)) or int(length) > probe.remaining:
+        raise OSError("Project file grew beyond the notice budget")
+    assert isinstance(response.stream, httpx.AsyncByteStream)
+    response.stream = _ProbeStream(response.stream, probe)
+
+
 _sandboxd_client: httpx.AsyncClient | None = None
 _sandboxd_loop: asyncio.AbstractEventLoop | None = None
 
@@ -178,7 +262,10 @@ def _sandboxd_http() -> httpx.AsyncClient:
     global _sandboxd_client, _sandboxd_loop
     loop = asyncio.get_running_loop()
     if _sandboxd_client is None or _sandboxd_client.is_closed or _sandboxd_loop is not loop:
-        _sandboxd_client = httpx.AsyncClient(limits=httpx.Limits(max_connections=None))
+        _sandboxd_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=None),
+            event_hooks={"response": [_limit_project_probe]},
+        )
         _sandboxd_loop = loop
     return _sandboxd_client
 
@@ -273,6 +360,8 @@ class WorkspaceContents:
     thumbnails: dict[str, str] = field(default_factory=dict)
     """Each small image scaled to a `data:` URI, by path, within the fetch budget."""
 
+    unreadable_code: Literal["workspace_not_retained"] | None = None
+
 
 @dataclass(frozen=True)
 class WorkspaceOverview:
@@ -362,14 +451,15 @@ def browsable(entries: list[FileInfo]) -> list[FileInfo]:
     itself beside its files, and with the files dropped it read as an empty
     folder the agent had made for nothing.
     """
+    return [entry for entry in entries if not hidden_from_browser(str(entry.get("path", "")))]
 
-    def hidden(path: str) -> bool:
-        relative = path.lstrip("/").rstrip("/")
-        if f"{relative}/".startswith(NOT_BROWSABLE):
-            return True
-        return any(segment in TOOLING_DIRS for segment in relative.split("/"))
 
-    return [entry for entry in entries if not hidden(str(entry.get("path", "")))]
+def hidden_from_browser(path: str) -> bool:
+    """Whether a workspace path is one `browsable` leaves out of every listing."""
+    relative = path.lstrip("/").rstrip("/")
+    if f"{relative}/".startswith(NOT_BROWSABLE):
+        return True
+    return any(segment in TOOLING_DIRS for segment in relative.split("/"))
 
 
 @dataclass(frozen=True)
@@ -458,6 +548,22 @@ class WorkspaceFlushFailure:
     error: WorkspaceCapacityError | ExternalServiceError
 
 
+@dataclass(frozen=True)
+class LiveExecutorScope:
+    """Current authorized identity for observing or fencing a retained executor."""
+
+    config: SandboxConfig
+    identity: WorkspaceIdentity
+    scope: SessionScope
+    resolved: ResolvedConnection
+    key: str
+
+
+@dataclass(frozen=True)
+class LiveWorkspaceMetadata(LiveExecutorScope):
+    row: AgentWorkspace
+
+
 @dataclass
 class OpenWorkspace:
     """A workspace a run is using, and what it takes to put it away."""
@@ -474,7 +580,11 @@ class OpenWorkspace:
     """The `agent_workspaces` row, absent only where there is no database to
     write to - a run-scoped workspace, or a spec being exercised by a test."""
 
+    filesystem_binding_id: UUID | None = None
+    """Sandbox identity; each run receives separate, short-lived Project authority."""
+
     connection_id: UUID | None = None
+    connection_fingerprint: str | None = None
     """Which registered connection it runs on, for a workspace that is not `state`."""
 
     briefing: str | None = None
@@ -548,10 +658,15 @@ def _keyed_runtime(config: SandboxConfig, resolved: ResolvedConnection) -> str |
     allowlist this repository generates the two are one image, and every
     workspace opened before the runtime was keyed was keyed as this. And for
     Daytona, which is given no runtime and so cannot be on a different one.
+
+    A boxd runtime names a snapshot, not an alias from that catalog, so it is
+    keyed exactly: a snapshot called `workbench` is not boxd's default image.
     """
     if resolved.kind == "daytona":
         return None
     runtime = config.runtime or resolved.row.default_runtime
+    if resolved.kind == "boxd":
+        return runtime
     return None if runtime == CATALOG[0].alias else runtime
 
 
@@ -586,6 +701,18 @@ def _provider(sandbox: ServiceSandbox) -> str:
     if isinstance(sandbox, DaytonaWorkspace):
         return "daytona"
     return sandbox.provider
+
+
+def _owned_transport(backend: WorkspaceBackend) -> Callable[[], Awaitable[None]] | None:
+    """How to release the API client a provider's backend opened for one workspace.
+
+    `None` for a backend holding no client of its own. The remote workspace
+    survives the call; only this process's connection to it is closed, which a
+    backend that keeps one open per workspace otherwise leaks every turn.
+    """
+    if isinstance(backend, OrgOpenSandboxBackend | OrgBoxdBackend):
+        return backend.aclose
+    return None
 
 
 def _is_spill(path: str) -> bool:
@@ -681,8 +808,9 @@ def _overflow_parents(handle: str) -> list[str]:
 class SandboxWorkspaceService:
     """Resolves the backend a run writes to, and persists what it wrote."""
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: AsyncSession, *, operation_db: AsyncSession | None = None) -> None:
         self.db = db
+        self.operation_db = db if operation_db is None else operation_db
         self.connections = SandboxConnectionService(db)
         self._connections_by_id: dict[UUID, ResolvedConnection] = {}
         # The listings read hosts concurrently, and resolving a connection is a
@@ -733,6 +861,49 @@ class SandboxWorkspaceService:
             raise NotFoundError(message="The task's original workspace is unavailable", details={})
         return allowed
 
+    async def add_chat_part(
+        self, ctx: AuthContext, conversation_id: UUID, part: WorkspacePart
+    ) -> WorkspaceUploadProgress:
+        """Only write into the chat's own recorded, writable sandboxd session."""
+        from app.services.attachments import safe_name
+
+        row = await self._conversation_workspace(ctx, conversation_id)
+        if (
+            row is None
+            or row.backend != "service"
+            or row.scope != "conversation"
+            or row.project_id is not None
+            or not row.session_id
+            or not row.connection_id
+        ):
+            raise BadRequestError(
+                message="Large files require this chat's own sandboxd container", details={}
+            )
+        ref = WorkspaceRef(provider=f"sandboxd:{row.connection_id}", id=row.session_id)
+        target = f"uploads/{part.upload_id.hex}_{safe_name(part.path)}"
+        async with self.open_recorded(ctx, conversation_id=conversation_id, ref=ref) as workspace:
+            chat = None
+            if part.check_quota:
+                chat = await chat_file_repo.lock_upload(
+                    self.db, conversation_id=conversation_id, organization_id=ctx.organization_id
+                )
+                limit = await deployment_settings_repo.file_limit_mb(self.db, "chat")
+                if limit is not None:
+                    used = await chat_file_repo.attachment_bytes(
+                        self.db, message_id=None, conversation_id=conversation_id
+                    )
+                    check_capacity("chat", limit, used, part.size)
+            progress = await write_workspace_part(
+                workspace,
+                ctx,
+                binding=f"{conversation_id}:{row.id}:{row.session_id}",
+                target=target,
+                part=part,
+            )
+            if chat is not None and part.final:
+                chat.container_upload_bytes += part.size
+            return progress
+
     @asynccontextmanager
     async def open_recorded(
         self, ctx: AuthContext, *, conversation_id: UUID, ref: WorkspaceRef
@@ -751,8 +922,8 @@ class SandboxWorkspaceService:
             try:
                 yield Workspace(backend)
             finally:
-                if isinstance(backend, OrgOpenSandboxBackend):
-                    await backend.aclose()
+                if (close := _owned_transport(backend)) is not None:
+                    await close()
             return
         raise NotFoundError(message="The task's original workspace is unavailable", details={})
 
@@ -918,6 +1089,72 @@ class SandboxWorkspaceService:
             ),
         )
 
+    async def open_for_environment(
+        self,
+        payload: ConversationEnvironmentPayload,
+        attempt: int,
+    ) -> OpenWorkspace:
+        """Prepare a real owned manual desktop without inventing run authority."""
+        from app.services.conversation_environment_policy import DesktopEnvironmentSettings
+        from app.services.conversation_environments import ConversationEnvironmentService
+
+        admitted = await ConversationEnvironmentService(self.db).claim(payload, attempt)
+        if (
+            not isinstance(admitted, DesktopEnvironmentSettings)
+            or admitted.authority.producer_run_id is not None
+            or admitted.authority.execution_target != "agent"
+            or admitted.authority.ctx.user_id is None
+        ):
+            raise BadRequestError(message="The manual desktop admission is no longer available")
+        if admitted.config.desktop not in ("sandbox", "auto") or (
+            admitted.config.desktop == "auto" and admitted.credential
+        ):
+            raise BadRequestError(message="The manual desktop does not use this retained executor")
+        config = sandbox_config(admitted.authority.spec)
+        if (
+            config is None
+            or config.backend != "service"
+            or config.session_scope not in ("conversation", "user", "agent")
+        ):
+            raise BadRequestError(
+                message="A manual desktop needs a retained container-backed workspace"
+            )
+        owner = admitted.authority
+        identity = WorkspaceIdentity(
+            organization_id=owner.ctx.organization_id,
+            agent_id=owner.agent.id,
+            run_id=None,
+            conversation_id=owner.conversation.id,
+            user_id=str(owner.ctx.user_id),
+            project_id=owner.conversation.project_id,
+        )
+        resolved = await self.connections.resolve(
+            owner.ctx, config.connection_id, ensure_default=False
+        )
+        key = self._retained_key(
+            identity,
+            config.session_scope,
+            "service",
+            resolved.row.id,
+            _keyed_runtime(config, resolved),
+        )
+        return await self._open_service(config, identity, key, config.session_scope, resolved)
+
+    @staticmethod
+    def _retained_key(
+        identity: WorkspaceIdentity,
+        scope: SessionScope,
+        backend: BackendKind,
+        connection_id: UUID | None = None,
+        runtime: str | None = None,
+    ) -> str:
+        if scope not in ("conversation", "user", "agent"):
+            raise BadRequestError(message="A manual desktop needs a persistent workspace scope")
+        try:
+            return retained_scope_key(identity, scope, backend, connection_id, runtime)
+        except WorkspaceScopeUnavailable as exc:
+            raise BadRequestError(message=str(exc), details={"session_scope": scope}) from exc
+
     async def _open_config(
         self,
         config: SandboxConfig,
@@ -1036,9 +1273,24 @@ class SandboxWorkspaceService:
         briefing: str | None = None
         parses_documents = False
         notice = _OpeningNotice(on_wait) if on_wait is not None else None
+        expected_kind = resolved.kind
+        row = None
+        if scope != "run":
+            # Terminal run cleanup may commit after an open failure. Keep the
+            # bookkeeping insert local so a refused race leaves no empty row.
+            async with self.db.begin_nested():
+                row = await self._row(config, identity, key, scope, connection_id=resolved.row.id)
+                assert row is not None
+                await self.connections.assert_workspace_kind(
+                    organization_id=identity.organization_id,
+                    connection_id=resolved.row.id,
+                    expected_kind=expected_kind,
+                )
+        filesystem = await self._filesystem_for(config, identity, key, scope, resolved, row)
         sandbox = self._service_capability(
             resolved,
             key,
+            filesystem_binding=filesystem,
             runtime=config.runtime,
             tenant=str(identity.organization_id),
             on_wait=notice.waiting if notice is not None else None,
@@ -1048,7 +1300,6 @@ class SandboxWorkspaceService:
             briefing = runtime_briefing(alias)
             parses_documents = runtime_parses_documents(alias)
 
-        row = await self._row(config, identity, key, scope, connection_id=resolved.row.id)
         opened = (
             None
             if row is None or row.session_id is None
@@ -1062,7 +1313,7 @@ class SandboxWorkspaceService:
         backend = sandbox.backend(opened)
         recorder = RecordingWorkspace(
             Workspace(backend),
-            db=self.db,
+            db=self.operation_db,
             organization_id=identity.organization_id,
             session_key=key,
             agent_id=identity.agent_id,
@@ -1078,15 +1329,56 @@ class SandboxWorkspaceService:
         return OpenWorkspace(
             workspace=recorder,
             sandbox=sandbox,
-            close_transport=backend.aclose if isinstance(backend, OrgOpenSandboxBackend) else None,
+            close_transport=_owned_transport(backend),
             kind="service",
             scope=scope,
             scope_key=key,
             row_id=row.id if row is not None else None,
             connection_id=resolved.row.id,
+            connection_fingerprint=self.environment_connection_fingerprint(resolved),
+            filesystem_binding_id=None if filesystem is None else filesystem.binding_id,
             briefing=briefing,
             parses_documents=parses_documents,
         )
+
+    async def _filesystem_for(
+        self,
+        config: SandboxConfig,
+        identity: WorkspaceIdentity,
+        key: str,
+        scope: SessionScope,
+        resolved: ResolvedConnection,
+        row: AgentWorkspace | None,
+    ) -> ProjectFilesystemCredential | None:
+        filesystem = None
+        if scope in ("conversation", "run") and await self.connections.supports_project_filesystem(
+            resolved
+        ):
+            from app.services.project_filesystem_bindings import ProjectFilesystemBindingService
+
+            # Enabling optional mounts cannot retrofit a retained ordinary session.
+            # A recorded binding must still be forwarded, including any refusal.
+            if (
+                row is None
+                or row.session_id is None
+                or (
+                    await filesystem_binding_repo.binding_for_session(
+                        self.db,
+                        organization_id=identity.organization_id,
+                        connection_id=resolved.row.id,
+                        session_name=key,
+                    )
+                )
+                is not None
+            ):
+                filesystem = await ProjectFilesystemBindingService(self.db).credential(
+                    organization_id=identity.organization_id,
+                    connection_id=resolved.row.id,
+                    session_name=key,
+                    workspace_id=None if row is None else row.id,
+                    conversation_id=identity.conversation_id,
+                )
+        return filesystem
 
     @staticmethod
     def _service_capability(
@@ -1096,6 +1388,7 @@ class SandboxWorkspaceService:
         runtime: str | None = None,
         tenant: str | None = None,
         on_wait: Callable[[], Awaitable[None]] | None = None,
+        filesystem_binding: ProjectFilesystemCredential | None = None,
     ) -> ServiceSandbox:
         """What supplies the sandbox named `key` on one of the organization's connections.
 
@@ -1123,6 +1416,12 @@ class SandboxWorkspaceService:
             return E2BWorkspace(
                 api_key=resolved.token, template=runtime or resolved.row.default_runtime
             )
+        if resolved.kind == "boxd":
+            # The snapshot is the runtime: a machine starts from it, or from
+            # boxd's default image when neither the agent nor the connection names one.
+            return BoxdWorkspace(
+                api_key=SecretStr(resolved.token), snapshot=runtime or resolved.row.default_runtime
+            )
         if resolved.kind == "daytona":
             from daytona import DaytonaConfig
 
@@ -1138,6 +1437,11 @@ class SandboxWorkspaceService:
                 details={"connection_id": str(resolved.row.id)},
             )
         return SandboxdWorkspace(
+            filesystem_binding=None
+            if filesystem_binding is None
+            else FilesystemBinding(
+                id=filesystem_binding.binding_id, token=filesystem_binding.token
+            ),
             service_url=resolved.row.base_url,
             token=resolved.token,
             # One provider name per connection, so a ref from one host is never
@@ -1196,6 +1500,241 @@ class SandboxWorkspaceService:
             scope_key=key,
             backend=config.backend,
             connection_id=connection_id,
+        )
+
+    @staticmethod
+    def environment_connection_fingerprint(resolved: ResolvedConnection) -> str:
+        """Bind a live desktop to the exact provider endpoint, runtime and credential."""
+        return hashlib.sha256(
+            json.dumps(
+                {
+                    "connection": str(resolved.row.id),
+                    "kind": resolved.kind,
+                    "base_url": resolved.row.base_url,
+                    "runtime": resolved.row.default_runtime,
+                    "secure_access": resolved.row.secure_access,
+                    "credential": resolved.token,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+
+    async def retained_project_mount_available(
+        self, identity: WorkspaceIdentity, config: SandboxConfig, resolved: ResolvedConnection
+    ) -> bool:
+        """Observe a retained mount identity without creating or retrofitting a sandbox."""
+        if config.session_scope != "conversation" or identity.conversation_id is None:
+            return True
+        key = self._retained_key(
+            identity,
+            config.session_scope,
+            "service",
+            resolved.row.id,
+            _keyed_runtime(config, resolved),
+        )
+        row = await workspace_repo.get_by_key(
+            self.db, organization_id=identity.organization_id, scope_key=key
+        )
+        return (
+            row is None
+            or row.session_id is None
+            or await filesystem_binding_repo.binding_for_session(
+                self.db,
+                organization_id=identity.organization_id,
+                connection_id=resolved.row.id,
+                session_name=key,
+            )
+            is not None
+        )
+
+    async def resolve_live_execution(
+        self,
+        ctx: AuthContext,
+        *,
+        spec: AgentSpec,
+        identity: WorkspaceIdentity,
+        execution_target: ProjectExecutionTarget,
+        selected_project_id: UUID | None = None,
+        selected_generation: UUID | None = None,
+    ) -> LiveExecutorScope:
+        """Resolve the authorized physical key without creating rows, sessions or providers."""
+        return await self._resolve_live_execution(
+            ctx,
+            spec=spec,
+            identity=identity,
+            execution_target=execution_target,
+            selected_project_id=selected_project_id,
+            selected_generation=selected_generation,
+            key_for=self._key,
+        )
+
+    async def _resolve_live_execution(
+        self,
+        ctx: AuthContext,
+        *,
+        spec: AgentSpec,
+        identity: WorkspaceIdentity,
+        execution_target: ProjectExecutionTarget,
+        selected_project_id: UUID | None = None,
+        selected_generation: UUID | None = None,
+        key_for: Callable[
+            [WorkspaceIdentity, SessionScope, BackendKind, UUID | None, str | None], str
+        ],
+    ) -> LiveExecutorScope:
+        """Resolve the authorized physical key without creating rows, sessions or providers."""
+        from app.services.conversation import ConversationService
+        from app.services.project_workspace_guard import project_for_workspace
+
+        if identity.conversation_id is None or ctx.user_id is None:
+            raise NotFoundError(message="The live workspace is unavailable", details={})
+        conversation = await ConversationService(self.db).get_conversation(
+            identity.conversation_id,
+            organization_id=ctx.organization_id,
+            user_id=ctx.user_id,
+            for_write=True,
+            turn=True,
+            include_favourite=False,
+            ctx=ctx,
+        )
+        if execution_target == "project":
+            project = await project_for_workspace(
+                self.db, ctx, selected_project_id or conversation.project_id
+            )
+            config = project_sandbox(project)
+            if (
+                selected_project_id is not None or selected_generation is not None
+            ) and project.workspace_generation != selected_generation:
+                raise NotFoundError(message="The selected project executor changed", details={})
+            identity = replace(
+                identity, project_id=project.id, project_workspace_id=project.workspace_generation
+            )
+            scope: SessionScope = "project"
+        else:
+            config = sandbox_config(spec)
+            if config is None or config.backend != "service":
+                raise NotFoundError(message="The live workspace is unavailable", details={})
+            scope = config.session_scope
+        if config.backend != "service":
+            raise NotFoundError(message="The live workspace is unavailable", details={})
+        resolved = await self.connections.resolve(ctx, config.connection_id, ensure_default=False)
+        key = key_for(identity, scope, "service", resolved.row.id, _keyed_runtime(config, resolved))
+        return LiveExecutorScope(config, identity, scope, resolved, key)
+
+    async def resolve_live_workspace(
+        self,
+        ctx: AuthContext,
+        *,
+        spec: AgentSpec,
+        identity: WorkspaceIdentity,
+        execution_target: ProjectExecutionTarget,
+        workspace_id: UUID,
+        connection_fingerprint: str,
+        environment_id: UUID | None = None,
+    ) -> LiveWorkspaceMetadata:
+        """Resolve existing executor authority without admission, recovery or provider I/O."""
+        key_for = self._key
+        if identity.run_id is None and execution_target != "project" and environment_id is not None:
+            from app.services.conversation_environment_policy import DesktopEnvironmentSettings
+            from app.services.conversation_environment_resources import DesktopEnvironmentResource
+            from app.services.conversation_environments import ConversationEnvironmentService
+
+            if identity.conversation_id is None:
+                raise NotFoundError(
+                    message="The manual desktop identity is unavailable", details={}
+                )
+            _, configured, resource = await ConversationEnvironmentService(self.db).live(
+                ctx,
+                identity.conversation_id,
+                environment_id,
+                execution_target,
+            )
+            if (
+                not isinstance(configured, DesktopEnvironmentSettings)
+                or not isinstance(resource, DesktopEnvironmentResource)
+                or resource.backend != "sandbox"
+                or resource.workspace_id != workspace_id
+                or identity.organization_id != ctx.organization_id
+                or identity.agent_id != configured.authority.agent.id
+                or identity.user_id != str(ctx.user_id)
+            ):
+                raise NotFoundError(message="The manual desktop identity changed", details={})
+            spec = configured.authority.spec
+            key_for = self._retained_key
+        execution = await self._resolve_live_execution(
+            ctx,
+            spec=spec,
+            identity=identity,
+            execution_target=execution_target,
+            key_for=key_for,
+        )
+        config, identity, scope = execution.config, execution.identity, execution.scope
+        resolved, key = execution.resolved, execution.key
+        if self.environment_connection_fingerprint(resolved) != connection_fingerprint:
+            raise NotFoundError(message="The live workspace connection changed", details={})
+        row = await workspace_repo.get(self.db, workspace_id, organization_id=ctx.organization_id)
+        if (
+            row is None
+            or row.scope_key != key
+            or row.backend != "service"
+            or row.connection_id != resolved.row.id
+        ):
+            raise NotFoundError(message="The original live workspace is unavailable", details={})
+        return LiveWorkspaceMetadata(config, identity, scope, resolved, key, row)
+
+    async def attach_live_environment(
+        self,
+        ctx: AuthContext,
+        *,
+        spec: AgentSpec,
+        identity: WorkspaceIdentity,
+        execution_target: ProjectExecutionTarget,
+        workspace_id: UUID,
+        ref: WorkspaceRef,
+        connection_fingerprint: str,
+        environment_id: UUID | None = None,
+    ) -> OpenWorkspace:
+        """Attach an admitted environment's exact workspace, without opening a turn.
+
+        Watching a GUI is not a new workspace writer and must remain possible
+        while a real agent run owns the conversation. This path never creates a
+        workspace row, substitutes a lost ref or inherits a run-only Project lease.
+        The caller serializes actual GUI input separately from observation.
+        """
+        current = await self.resolve_live_workspace(
+            ctx,
+            spec=spec,
+            identity=identity,
+            execution_target=execution_target,
+            workspace_id=workspace_id,
+            connection_fingerprint=connection_fingerprint,
+            environment_id=environment_id,
+        )
+        config, identity, scope = current.config, current.identity, current.scope
+        resolved, key, row = current.resolved, current.key, current.row
+        if row.session_id != ref.id:
+            raise NotFoundError(message="The original live workspace is unavailable", details={})
+        filesystem = await self._filesystem_for(config, identity, key, scope, resolved, row)
+        sandbox = self._service_capability(
+            resolved,
+            key,
+            runtime=config.runtime,
+            tenant=str(ctx.organization_id),
+            filesystem_binding=filesystem,
+        )
+        if ref.provider != _provider(sandbox):
+            raise NotFoundError(message="The original live workspace provider changed", details={})
+        backend = sandbox.backend(ref)
+        return OpenWorkspace(
+            workspace=Workspace(backend),
+            kind="service",
+            scope=scope,
+            scope_key=key,
+            row_id=row.id,
+            connection_id=resolved.row.id,
+            sandbox=sandbox,
+            close_transport=_owned_transport(backend),
+            filesystem_binding_id=None if filesystem is None else filesystem.binding_id,
         )
 
     async def open_project(self, ctx: AuthContext, project: Project) -> OpenWorkspace:
@@ -1485,8 +2024,10 @@ class SandboxWorkspaceService:
         the tool or the staging that hit it, and the turn after it should not hit
         it again.
 
-        OpenSandbox is the exception: a known ref is retained even after a loss,
-        so only an explicit reset can replace its files with an empty workspace.
+        OpenSandbox and boxd are the exception: a known ref is retained even after
+        a loss, so only an explicit reset can replace its files with an empty
+        workspace. A boxd machine keeps its disk until it is deleted, and one
+        found stopped is started again by the next attach.
         A session on a sandboxd service of another version is forgotten the same
         way, though it is alive (see the branch below).
 
@@ -1513,7 +2054,7 @@ class SandboxWorkspaceService:
                 await self._discard_lost_sandbox(
                     workspace.sandbox, row.session_id or workspace.scope_key
                 )
-            if isinstance(workspace.sandbox, OpenSandboxWorkspace):
+            if isinstance(workspace.sandbox, OpenSandboxWorkspace | BoxdWorkspace):
                 # A missing or unreachable remote workspace must not become a
                 # fresh empty directory on the next turn. Also retain a ref the
                 # harness recovered after an ambiguous create response.
@@ -1649,13 +2190,53 @@ class SandboxWorkspaceService:
         user deleted. Only this platform knows the conversation is gone.
         """
         rows = await workspace_repo.list_for_conversation(
-            self.db, organization_id=ctx.organization_id, conversation_id=conversation_id
+            self.db,
+            organization_id=ctx.organization_id,
+            conversation_id=conversation_id,
+            include_personal_coding=True,
         )
         for row in rows:
-            if row.backend != "state" and row.session_id:
+            if row.backend != "state" and (row.session_id or row.coding_account_id is not None):
                 await self._purge_remote(ctx, row)
             await workspace_repo.delete(self.db, workspace=row)
         return len(rows)
+
+    async def purge_personal_coding(
+        self,
+        *,
+        organization_id: UUID | None = None,
+        user_id: UUID | None = None,
+        account_id: UUID | None = None,
+        agent_id: UUID | None = None,
+    ) -> int:
+        """Queue owned session teardown in the caller's deletion/consent transaction.
+
+        Internal lifecycle operation: callers have already authorized the account,
+        member, agent or organization change. It grants no read access to session files.
+        """
+        rows = await workspace_repo.list_personal_coding(
+            self.db,
+            organization_id=organization_id,
+            user_id=user_id,
+            account_id=account_id,
+            agent_id=agent_id,
+        )
+        for row in rows:
+            ctx = AuthContext.anonymous(row.organization_id)
+            await self._purge_remote(ctx, row)
+            await workspace_repo.delete(self.db, workspace=row)
+        return len(rows)
+
+    async def discard_personal_coding(self, ctx: AuthContext, row: AgentWorkspace) -> None:
+        """Queue teardown of an admitted personal task whose cleanup cannot be trusted.
+
+        The personal runner supplies its own admitted row, never a model-selected
+        workspace. Commit this with the failed task's terminal bookkeeping.
+        """
+        if row.organization_id != ctx.organization_id or row.coding_account_id is None:
+            raise AuthorizationError(message="This is not an admitted personal coding workspace")
+        await self._purge_remote(ctx, row)
+        await workspace_repo.delete(self.db, workspace=row)
 
     async def _purge_remote(self, ctx: AuthContext, row: AgentWorkspace) -> None:
         """Delete the sandbox behind a workspace whose conversation or project is going.
@@ -1768,7 +2349,7 @@ class SandboxWorkspaceService:
         # Only for the scopes where more than one chat reaches one workspace. A
         # conversation-scoped workspace has exactly one by construction, and
         # counting it would be a query answering a question nobody asked.
-        owners = await self._owner_names(rows, organization_id=ctx.organization_id)
+        owners = await self._owner_names(ctx, rows)
         shared = {
             row.agent_id
             for row in rows
@@ -1819,9 +2400,7 @@ class SandboxWorkspaceService:
             )
         return overviews
 
-    async def _owner_names(
-        self, rows: list[AgentWorkspace], *, organization_id: UUID
-    ) -> dict[UUID, str]:
+    async def _owner_names(self, ctx: AuthContext, rows: list[AgentWorkspace]) -> dict[UUID, str]:
         """Whose each of these workspaces is, by workspace id.
 
         One grouped query, like the agent names beside it. Only the refs that are
@@ -1838,9 +2417,7 @@ class SandboxWorkspaceService:
         for workspace_id, ref in refs.items():
             with contextlib.suppress(ValueError):
                 accounts[workspace_id] = UUID(ref)
-        emails = await member_repo.get_emails_for_users(
-            self.db, organization_id=organization_id, user_ids=list(set(accounts.values()))
-        )
+        emails = await visible_member_emails(self.db, ctx, user_ids=list(set(accounts.values())))
         named: dict[UUID, str] = {}
         for workspace_id, ref in refs.items():
             account = accounts.get(workspace_id)
@@ -1861,7 +2438,7 @@ class SandboxWorkspaceService:
         listing files from chats belonging to people who are not the caller - so
         the bar is the operator's, not a member's.
         """
-        return ctx.has(Perm.CONNECTIONS_MANAGE)
+        return PrincipalService.holds(ctx, Perm.CONNECTIONS_MANAGE)
 
     async def measured(
         self, ctx: AuthContext, overviews: list[WorkspaceOverview], *, hosts: bool, limit: int = 25
@@ -2046,10 +2623,10 @@ class SandboxWorkspaceService:
             reason = _reason(exc)
             return [WorkspaceContents(entries=[], unreadable_reason=reason) for _ in rows]
         contents: list[WorkspaceContents] = []
-        for session in sessions:
+        for row, session in zip(rows, sessions, strict=True):
             tree = trees[session]
             if isinstance(tree, Exception):
-                contents.append(WorkspaceContents(entries=[], unreadable_reason=_reason(tree)))
+                contents.append(_unreadable_contents(row, tree))
                 continue
             if tree.truncated:
                 logger.warning(
@@ -2088,6 +2665,98 @@ class SandboxWorkspaceService:
         if raw is None:
             return None
         return await run_blocking(thumbnail_of, path, raw)
+
+    async def origins(
+        self, ctx: AuthContext, *, conversation_id: UUID
+    ) -> ConversationWorkspaceOrigins:
+        """Actual, still-authorized file origins; resolve by identity, never by fallback path."""
+        from app.services.conversation import ConversationService
+
+        conversation = await ConversationService(self.db).get_conversation(
+            conversation_id,
+            organization_id=ctx.organization_id,
+            user_id=ctx.user_id,
+            include_messages=False,
+            include_favourite=False,
+            ctx=ctx,
+        )
+        refs = await workspace_repo.recorded_origins(
+            self.db, organization_id=ctx.organization_id, conversation_id=conversation_id
+        )
+        limited = refs[:100]
+        agent_ids = [ref.workspace_id for ref in limited if ref.kind == "agent"]
+        agent_rows = await workspace_repo.list_for_reader(
+            self.db,
+            organization_id=ctx.organization_id,
+            user_id=ctx.user_id,
+            see_all=self._sees_every_workspace(ctx),
+            workspace_ids=agent_ids,
+            readable_conversation_id=conversation_id,
+        )
+        project_ids = list(
+            dict.fromkeys(
+                [
+                    *(
+                        ref.project_id
+                        for ref in limited
+                        if ref.kind == "project" and ref.project_id is not None
+                    ),
+                    *([conversation.project_id] if conversation.project_id is not None else []),
+                ]
+            )
+        )
+        project_rows_read = await project_repo.get_many(
+            self.db, project_ids, organization_id=ctx.organization_id
+        )
+        projects = {project.id: project for project in project_rows_read}
+        visible = await accessible_ids(
+            self.db, ctx, list(projects.values()), Perm.PROJECTS_VIEW, resource_type=PROJECT
+        )
+        usable = await accessible_ids(
+            self.db, ctx, list(projects.values()), Perm.PROJECTS_USE, resource_type=PROJECT
+        )
+        project_rows = await workspace_repo.active_for_projects(
+            self.db, organization_id=ctx.organization_id, project_ids=list(visible & usable)
+        )
+        items = [
+            WorkspaceOriginRead(
+                kind="agent",
+                workspace_id=row.id,
+                scope=row.scope,
+                backend=row.backend,
+                owner_label=owner_label(row),
+            )
+            for row in agent_rows
+        ]
+        items.extend(
+            WorkspaceOriginRead(
+                kind="project",
+                workspace_id=row.id,
+                project_id=project_id,
+                scope=row.scope,
+                backend=row.backend,
+                owner_label=projects[project_id].name,
+            )
+            for project_id, row in project_rows.items()
+        )
+        preferred = next(
+            (
+                item
+                for item in items
+                if item.kind == "project" and item.project_id == conversation.project_id
+            ),
+            None,
+        )
+        if preferred is None:
+            preferred = next(
+                (item for item in items if item.kind == "agent"), items[0] if items else None
+            )
+        return ConversationWorkspaceOrigins(
+            default_origin=None if preferred is None else preferred.kind,
+            default_workspace_id=None if preferred is None else preferred.workspace_id,
+            items=items,
+            truncated=len(refs) > 100,
+        )
 
     async def files_of(
         self, ctx: AuthContext, workspace_id: UUID
@@ -2142,6 +2811,7 @@ class SandboxWorkspaceService:
         return WorkspaceContents(
             entries=browsable(contents.entries),
             unreadable_reason=contents.unreadable_reason,
+            unreadable_code=contents.unreadable_code,
             truncated=contents.truncated,
         )
 
@@ -2202,6 +2872,19 @@ class SandboxWorkspaceService:
         also discoverable here, but require both project view and use access;
         managing sandbox connections alone never grants access to a project.
         """
+        if row.coding_account_id is not None:
+            from app.repositories import coding_account as coding_account_repo
+
+            return (
+                ctx.user_id is not None
+                and await coding_account_repo.get(
+                    self.db,
+                    organization_id=ctx.organization_id,
+                    user_id=ctx.user_id,
+                    account_id=row.coding_account_id,
+                )
+                is not None
+            )
         if row.project_id is not None:
             if row.recovery_of_id is None:
                 return False
@@ -2217,6 +2900,21 @@ class SandboxWorkspaceService:
                     self.db, ctx, project, Perm.PROJECTS_USE, resource_type=PROJECT
                 )
             )
+        if row.scope == "conversation" and row.conversation_id is not None:
+            from app.services.conversation import ConversationService
+
+            try:
+                await ConversationService(self.db).get_conversation(
+                    row.conversation_id,
+                    organization_id=ctx.organization_id,
+                    user_id=ctx.user_id,
+                    include_messages=False,
+                    include_favourite=False,
+                    ctx=ctx,
+                )
+            except NotFoundError, AuthorizationError:
+                return False
+            return True
         if self._sees_every_workspace(ctx):
             return True
         visible = await workspace_repo.list_for_reader(
@@ -2295,7 +2993,8 @@ class SandboxWorkspaceService:
         # container-backed host raises the same way for "no such file" as for "this
         # host cannot be read", so without this a missing file is reported as a
         # configuration problem - and 400 is the wrong answer to a typo in a path.
-        if _absent(row, contents, path):
+        located = _locate(row, contents, path)
+        if located is None:
             raise NotFoundError(message="No such file", details=details)
         if row.backend == "state":
             state = self._state_bytes(row, path)
@@ -2303,13 +3002,13 @@ class SandboxWorkspaceService:
                 raise NotFoundError(message="No such file", details=details)
             return state
 
-        raw = await self._read_bytes_from(ctx, row, path)
+        raw = await self._read_bytes_from(ctx, row, located.path, unlisted=located.unlisted)
         if raw is None:
             raise NotFoundError(message="No such file", details=details)
         return raw
 
     async def _read_bytes_from(
-        self, ctx: AuthContext, row: AgentWorkspace, path: str
+        self, ctx: AuthContext, row: AgentWorkspace, path: str, *, unlisted: bool = False
     ) -> bytes | None:
         """One file's bytes off a container-backed host's volume.
 
@@ -2319,6 +3018,11 @@ class SandboxWorkspaceService:
         arrived later, because a PNG decoded to text and re-encoded is a corrupt PNG.
         Then `read` turned out to be the *model's* read, numbering every line, so the
         text path moved onto this too.
+
+        Args:
+            unlisted: The listing was cut short before it reached this path, so
+                the host's own 404 is the only word on whether it exists, and
+                answers `None` like a stored workspace without the file.
         """
         async with self._archive(ctx, row) as archive:
             if archive is None:
@@ -2328,6 +3032,8 @@ class SandboxWorkspaceService:
                     archive.read_bytes, row.session_id or row.scope_key, path
                 )
             except Exception as exc:
+                if unlisted and isinstance(exc, WorkspaceArchiveError) and exc.status_code == 404:
+                    return None
                 # A 400 naming the reason rather than a 404: the file is listed, so
                 # "missing" is the one thing this is not.
                 raise BadRequestError(
@@ -2475,10 +3181,10 @@ class SandboxWorkspaceService:
     async def read_file_of(self, ctx: AuthContext, workspace_id: UUID, *, path: str) -> str | None:
         """One file's text from a workspace addressed by its own id."""
         row = await self._workspace_of(ctx, workspace_id)
-        contents = await self._browsable(ctx, row)
-        if _absent(row, contents, path):
+        located = _locate(row, await self._browsable(ctx, row), path)
+        if located is None:
             return None
-        return await self._read_from(ctx, row, path)
+        return await self._read_from(ctx, row, located.path, unlisted=located.unlisted)
 
     async def listing(
         self, ctx: AuthContext, *, conversation_id: UUID
@@ -2579,7 +3285,7 @@ class SandboxWorkspaceService:
             logger.warning(
                 "workspace_listing_failed", extra={"scope_key": row.scope_key}, exc_info=True
             )
-            return WorkspaceContents(entries=[], unreadable_reason=_reason(exc))
+            return _unreadable_contents(row, exc)
 
     async def read_text(self, ctx: AuthContext, *, conversation_id: UUID, path: str) -> str | None:
         """One file's text, or `None` when there is no such workspace or file."""
@@ -2588,7 +3294,9 @@ class SandboxWorkspaceService:
             return None
         return await self._read_from(ctx, row, path)
 
-    async def _read_from(self, ctx: AuthContext, row: AgentWorkspace, path: str) -> str | None:
+    async def _read_from(
+        self, ctx: AuthContext, row: AgentWorkspace, path: str, *, unlisted: bool = False
+    ) -> str | None:
         """One file out of one workspace, as its own text.
 
         Shared by the two ways a workspace is addressed - through its conversation
@@ -2610,7 +3318,7 @@ class SandboxWorkspaceService:
         raw = (
             self._state_bytes(row, path)
             if row.backend == "state"
-            else await self._read_bytes_from(ctx, row, path)
+            else await self._read_bytes_from(ctx, row, path, unlisted=unlisted)
         )
         if raw is None:
             return None
@@ -2755,7 +3463,7 @@ async def retry_pending_destroys() -> int:
     async with get_db_context() as db:
         service = SandboxWorkspaceService(db)
         for pending in await pending_destroy_repo.claim_due(db, now=now, limit=RETRY_BATCH):
-            ctx = AuthContext(user_id=None, organization_id=pending.organization_id, role="")
+            ctx = AuthContext.anonymous(pending.organization_id)
             try:
                 resolved = await service.connections.resolve_for_teardown(
                     ctx, pending.connection_id
@@ -2828,19 +3536,95 @@ def _refused_this_file(refused: BadRequestError) -> bool:
     return isinstance(cause, WorkspaceArchiveError) and cause.status_code in (400, 404)
 
 
-def _absent(row: AgentWorkspace, contents: WorkspaceContents, path: str) -> bool:
-    """Whether a listing that could be read says this path is not in it.
+@dataclass(frozen=True)
+class _Located:
+    """Where a host is asked for a file, as `_locate` found it."""
+
+    path: str
+    """The path in the listing's own spelling, or as asked where it has none."""
+
+    unlisted: bool
+    """A listing cut short did not reach it, so only the host can say it is absent."""
+
+
+def _locate(row: AgentWorkspace, contents: WorkspaceContents, path: str) -> _Located | None:
+    """The listing's spelling of `path`, or `None` where a readable listing lacks it.
+
+    A reference to a file does not always spell it the way the host lists it.
+    `present_file` names the path the agent's workspace resolved -
+    `/workspace/report.pdf` - where the host lists `report.pdf`, so a card that
+    named its file exactly was refused "No such file" until the console happened
+    to hold a fresh listing and sent the listing's spelling instead. The match is
+    the console's own (`listedEntry` in `frontend/src/lib/presented-file.ts`):
+    exact first, then without a leading `./` or `/`, then, in an agent's
+    workspace, without its `workspace/` mount.
 
     Only asked of a workspace kept on a host. A stored one answers from its own
-    document, so a listing is never its oracle. An unreadable listing answers
-    `False`: it knows nothing, and a "no such file" built on it would be a
-    confident wrong answer.
+    document, so a listing is never its oracle. An unreadable listing knows
+    nothing, and a "no such file" built on it would be a confident wrong answer;
+    nor does a truncated one, which stops at a depth or a count the file may lie
+    past, so a path it lacks is left for the host to answer.
+
+    A path the listing would hide is refused before either. The listing is what
+    keeps `skills/`, `.agenticos/` and the tooling folders out of reach of these
+    reads, so a listing that knows nothing must not hand them to the host - in
+    whichever spelling the host would resolve to them.
+
+    An agent's `/workspace/q3.xlsx` is the host's `q3.xlsx`, so that file is
+    matched before a `workspace/q3.xlsx` the agent made in a folder of that name.
     """
     if row.backend == "state":
-        return False
+        return _Located(path=path, unlisted=False)
+    if any(hidden_from_browser(spelling) for spelling in _host_spellings(row, path)):
+        return None
     if contents.unreadable_reason is not None or not contents.entries:
-        return False
-    return all(str(entry.get("path")) != path for entry in contents.entries)
+        return _Located(path=path, unlisted=False)
+    listed = [str(entry.get("path")) for entry in contents.entries]
+    if path in listed:
+        return _Located(path=path, unlisted=False)
+    spellings: tuple[Callable[[str], str], ...] = (
+        (_bare_path,) if row.project_id is not None else (_as_host_reads, _bare_path, _below_mount)
+    )
+    for spelling in spellings:
+        wanted = spelling(path)
+        match = next((entry for entry in listed if spelling(entry) == wanted), None)
+        if match is not None:
+            return _Located(path=match, unlisted=False)
+    return _Located(path=path, unlisted=True) if contents.truncated else None
+
+
+def _bare_path(path: str) -> str:
+    """A path without a leading `./` or `/`, as the console compares them."""
+    return path.removeprefix("./").lstrip("/")
+
+
+def _below_mount(path: str) -> str:
+    """A bare path without the `workspace/` an agent's container mounts it under."""
+    return _bare_path(path).removeprefix("workspace/")
+
+
+def _as_host_reads(path: str) -> str:
+    """An agent's path as its host resolves it: `/workspace/x` is `x`.
+
+    Only an absolute path is taken below the mount. A relative `workspace/x` is a
+    folder the agent named `workspace`, and stays one.
+    """
+    bare = _bare_path(path)
+    return bare.removeprefix("workspace/") if path.startswith("/workspace/") else bare
+
+
+def _host_spellings(row: AgentWorkspace, path: str) -> set[str]:
+    """The workspace-relative paths a host could resolve `path` to.
+
+    `.` segments and repeated slashes are dropped as the host drops them; a climb
+    with `..` stays in, for the host to refuse. An absolute path under an agent's
+    `/workspace` mount resolves below it, and is also checked as spelled.
+    """
+    parts = [part for part in PurePosixPath(path).parts if part not in (".", "/")]
+    spellings = {"/".join(parts)}
+    if row.project_id is None and path.startswith("/") and parts[:1] == ["workspace"]:
+        spellings.add("/".join(parts[1:]))
+    return spellings
 
 
 def stored_entries(files: dict[str, FileData], directories: Sequence[str] = ()) -> list[FileInfo]:
@@ -3026,6 +3810,22 @@ def thumbnail_of(path: str, raw: bytes) -> str | None:
         )
         return None
     return f"data:image/webp;base64,{base64.b64encode(scaled.getvalue()).decode()}"
+
+
+def _unreadable_contents(row: AgentWorkspace, exc: Exception) -> WorkspaceContents:
+    # A missing archive says nothing about whether it once held files. Keep that
+    # uncertainty distinct from both an empty archive and a broken connection.
+    not_retained = (
+        row.session_id is None
+        and isinstance(exc, WorkspaceArchiveError)
+        and exc.status_code == 404
+        and _detail(exc) == f"No workspace for session: {row.scope_key}"
+    )
+    return WorkspaceContents(
+        entries=[],
+        unreadable_reason=_reason(exc),
+        unreadable_code="workspace_not_retained" if not_retained else None,
+    )
 
 
 def _reason(exc: Exception) -> str:

@@ -32,6 +32,7 @@ from app.api.exception_handlers import register_exception_handlers
 from app.api.router import api_router
 from app.agents.capabilities import load_builtins
 from app.agents.capabilities.knowledge import reset_retrieval_service
+from app.agents.model_resolver import preload_model_modules
 from app.core.config import settings
 from app.core.exceptions import BadRequestError, ConfigurationError
 from app.db.session import claim_pooled_engines, close_db, get_db_context
@@ -178,6 +179,7 @@ async def _start_channel_polling(*platforms: str, bot_ids: Sequence[str] | None 
         )
 
 
+# Teams and WhatsApp are push-only: Meta and the Bot Connector post to the bot's endpoint.
 _POLLING_PLATFORMS = ("telegram", "mattermost", "slack", "discord", "matrix")
 
 _DISCOVER_BOTS_EVERY_SECONDS = 60.0
@@ -252,9 +254,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[LifespanState]:
     # `create_app` ran the first call.
     setup_logging()
     setup_logfire()
+    from app.services.currency import CurrencyService
+
+    async with get_db_context() as currency_db:
+        await CurrencyService(currency_db).inherited_quotes()
     # Capability modules register themselves on import; nothing the Builder can
     # offer exists until this has run.
     load_builtins()
+    preload_model_modules()
     instrument_asyncpg()
     instrument_redis()
     instrument_httpx()
@@ -321,11 +328,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[LifespanState]:
     from app.services.channels.mattermost import MattermostAdapter
     from app.services.channels.slack import SlackAdapter
     from app.services.channels.email import EmailAdapter
+    from app.services.channels.google_chat import GoogleChatAdapter
     from app.services.channels.imessage import ImessageAdapter
     from app.services.channels.sms import SmsAdapter
     from app.services.channels import teams as channel_teams
     from app.services.channels.teams import TeamsAdapter
     from app.services.channels.telegram import TelegramAdapter
+    from app.services.channels.whatsapp import WhatsAppAdapter
 
     # A previous lifespan in this process (a test, a reload) may have declined
     # intake on its way down; this one is serving, so permit it again (#1119).
@@ -351,6 +360,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[LifespanState]:
     _teams_adapter = TeamsAdapter()
     register_adapter(_teams_adapter)
 
+    # Google Chat posts every event to the app's endpoint; nothing to open.
+    _google_chat_adapter = GoogleChatAdapter()
+    register_adapter(_google_chat_adapter)
+
     # SMS arrives only by webhook and holds no connection to open (#2082).
     sms_prompts.configure(redis_client)
     email_state.configure(redis_client)
@@ -363,6 +376,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[LifespanState]:
 
     _imessage_adapter = ImessageAdapter()
     register_adapter(_imessage_adapter)
+    # WhatsApp likewise: Meta posts to the bot's endpoint and nothing is polled (#2076).
+    _whatsapp_adapter = WhatsAppAdapter()
+    register_adapter(_whatsapp_adapter)
 
     _slack_adapter = SlackAdapter()
     register_adapter(_slack_adapter)
@@ -442,11 +458,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[LifespanState]:
         _mattermost_adapter,
         _slack_adapter,
         _teams_adapter,
+        _google_chat_adapter,
         _sms_adapter,
         _email_adapter,
         _imessage_adapter,
         _discord_adapter,
         _matrix_adapter,
+        _whatsapp_adapter,
     ):
         await _adapter.aclose()
     # The shared outbound clients web search and the model-catalog listings reuse,

@@ -1,5 +1,7 @@
 "use client";
 
+import { useMoney } from "@/components/providers/currency-provider";
+
 import {
   WorkflowRunLoading,
   WORKFLOW_RUN_LAYOUT,
@@ -8,7 +10,7 @@ import {
 
 import { use, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 import {
   AlertTriangle,
   Bug,
@@ -38,13 +40,22 @@ import {
   summarizeNodeRuns,
   WorkflowCanvas,
 } from "@/components/workflows/canvas";
+import { ApprovalVerdict } from "@/components/workflows/node-editor/approval-verdict";
 import { NodeEditorDialog } from "@/components/workflows/node-editor";
+import { WorkflowRunApprovals } from "@/components/workflows/runs/run-approvals";
 import { WorkflowRunQuestions } from "@/components/workflows/runs/run-questions";
 import { RunAnswer } from "@/components/workflows/runs/run-answer";
 import { outcomeLabels } from "@/components/workflows/logs/outcome-labels";
 import { StepLogs } from "@/components/workflows/logs/step-logs";
 import { SetAsideSteps } from "@/components/workflows/runs/set-aside-steps";
 import { RunFiles } from "@/components/workflows/runs/run-files";
+import {
+  RunIdentity,
+  RunRetryReference,
+  RunReusedReference,
+  RunSource,
+  shortRunId,
+} from "@/components/workflows/runs/run-reference";
 import { ReplyExpectationControl } from "@/components/workflows/runs/reply-expectation-control";
 import { StepAttentionDialog } from "@/components/workflows/runs/step-attention-dialog";
 import { NodeRunStatusLabel, WorkflowRunStatusBadge } from "@/components/workflows/runs/run-status";
@@ -53,19 +64,31 @@ import {
   useNodeCatalog,
   usePermissions,
   useWorkflow,
+  useReusedOrigins,
   useWorkflowRun,
 } from "@/hooks";
+import { ErrorState } from "@/components/states";
+import { getErrorMessage } from "@/lib/api-error";
 import { ROUTES } from "@/lib/constants";
-import { formatRunCostUsd, formatDateTime, formatRunDuration } from "@/lib/utils";
+import { formatDateTime, formatElapsed, formatRunDuration } from "@/lib/utils";
 import { routesErrors } from "@/lib/workflows/ports";
-import { iterationDataOf, iterationOf, stepDataOf, stepsTaken } from "@/lib/workflows/step-data";
+import { NativeDisclosure } from "@/components/ui/native-disclosure";
+import { JsonView } from "@/components/ui/json-view";
+import { isRecord } from "@/components/workflows/property-panel/schema-model";
+import {
+  pythonCallOf,
+  statusWithPythonCall,
+  iterationDataOf,
+  iterationOf,
+  stepDataOf,
+  stepsTaken,
+} from "@/lib/workflows/step-data";
 import {
   isRunRetryable,
   isRunTerminal,
   type NodeInstance,
   nodeDisplayName,
   type WorkflowNodeRunRead,
-  shortNodeId,
 } from "@/lib/workflows/types";
 import { Perm } from "@/types/permissions";
 import { useWorkflowEditorStore } from "@/stores";
@@ -87,11 +110,34 @@ export default function WorkflowRunPage({ params }: PageProps) {
   const { id, runId } = use(params);
   const t = useTranslations("pages.workflows");
   const locale = useLocale();
-  const { workflow } = useWorkflow(id);
-  const { nodes: catalog, isLoading: catalogLoading } = useNodeCatalog();
+  const money = useMoney();
+  const common = useTranslations("common");
+  const errors = useTranslations("errors");
+  const { workflow, error: workflowError, refetch: refetchWorkflow } = useWorkflow(id);
+  const {
+    nodes: catalog,
+    isLoading: catalogLoading,
+    error: catalogError,
+    refetch: refetchCatalog,
+  } = useNodeCatalog();
   const router = useRouter();
-  const { run, isLoading, nodes, files, logs, logsError, graph, cancel, retry, resolveStep } =
-    useWorkflowRun(runId);
+  const {
+    run,
+    isLoading,
+    error: readError,
+    refetch,
+    nodes,
+    files,
+    logs,
+    logsError,
+    graph,
+    cancel,
+    retry,
+    resolveStep,
+  } = useWorkflowRun(runId);
+  const { causing: legacyCause } = useCausingRun(
+    run?.causing_run === undefined ? (run?.causation_run_id ?? null) : null,
+  );
   const [resolving, setResolving] = useState<string | null>(null);
   const { can } = usePermissions();
   const inspectNode = useWorkflowEditorStore((state) => state.editNode);
@@ -124,7 +170,29 @@ export default function WorkflowRunPage({ params }: PageProps) {
     setIterationData(iterationDataOf(runId, nodes));
   }, [graph, runId, nodes, mergeStepData, setIterationData]);
 
-  const summaries = useMemo(() => summarizeNodeRuns(nodes), [nodes]);
+  const retryOf = run?.retry_of_run_id ?? null;
+  const ownSummaries = useMemo(() => summarizeNodeRuns(nodes), [nodes]);
+  const reusedIds = useMemo(
+    () =>
+      [...ownSummaries].filter(([, step]) => step.standIn === "reused").map(([nodeId]) => nodeId),
+    [ownSummaries],
+  );
+  // On a retry, a reused step shows the time of the run that really ran it.
+  const origins = useReusedOrigins(retryOf, reusedIds);
+  const summaries = useMemo(
+    () => (retryOf === null ? ownSummaries : summarizeNodeRuns(nodes, origins)),
+    [retryOf, ownSummaries, nodes, origins],
+  );
+  // A retry opens on the first step that really runs, past the ones it reused.
+  const focusNode = useWorkflowEditorStore((state) => state.focusNode);
+  const focused = useRef<string | null>(null);
+  useEffect(() => {
+    if (retryOf === null || graph === null || focused.current === runId) return;
+    const first = stepsTaken(nodes).find((row) => pythonCallOf(row) === null && !row.stand_in);
+    if (first === undefined) return;
+    focused.current = runId;
+    focusNode(first.node_instance_id);
+  }, [retryOf, graph, nodes, runId, focusNode]);
   const live = run !== null && !isRunTerminal(run.status);
   // Watched while it went: its failure shakes and its wires move. A run opened
   // once it had ended is drawn still.
@@ -158,6 +226,23 @@ export default function WorkflowRunPage({ params }: PageProps) {
         );
   };
 
+  const loadError = workflowError ?? catalogError ?? readError;
+  if (loadError) {
+    return (
+      <ErrorState
+        description={getErrorMessage(loadError, errors)}
+        cta={{
+          label: common("retry"),
+          onClick: () => {
+            if (workflowError) void refetchWorkflow();
+            if (catalogError) void refetchCatalog();
+            if (readError) void refetch();
+          },
+        }}
+      />
+    );
+  }
+
   // As the editor does, the canvas waits for the catalog its cards are drawn from.
   if (isLoading || catalogLoading || run === null || !workflow) {
     return <WorkflowRunLoading />;
@@ -165,14 +250,75 @@ export default function WorkflowRunPage({ params }: PageProps) {
 
   // The typed `WorkflowError` the run recorded - its own words, never an exception's.
   const problem = run.error;
-  const title = t("runTitle", { id: shortNodeId(run.id) });
-  const stepsRun = nodes.filter((node) => node.status === "succeeded").length;
-  // The canvas shows every step, a skipped one faded; the list holds the steps the run took.
-  const listed = stepsTaken(nodes);
+  const title = t("runTitle", { id: shortRunId(run.id) });
+  const source =
+    run.causing_run === undefined && legacyCause !== null
+      ? { run_id: legacyCause.id, workflow_id: legacyCause.workflow_id }
+      : run.causing_run;
+  // An action call is inspected under its script in that loop iteration. It is not a canvas step.
+  const stepKey = (row: WorkflowNodeRunRead) =>
+    [row.node_instance_id, ...iterationOf(row)].join("/");
+  const callsByStep = new Map<
+    string,
+    { row: WorkflowNodeRunRead; call: NonNullable<ReturnType<typeof pythonCallOf>> }[]
+  >();
+  const listed: WorkflowNodeRunRead[] = [];
+  for (const row of stepsTaken(nodes)) {
+    const call = pythonCallOf(row);
+    if (call === null) listed.push(row);
+    else {
+      const key = stepKey(row);
+      const calls = callsByStep.get(key) ?? [];
+      calls.push({ row, call });
+      callsByStep.set(key, calls);
+    }
+  }
+  const reusedCount = [...summaries.values()].filter((step) => step.standIn === "reused").length;
+  const stepsRun = listed.filter((node) => node.status === "succeeded").length;
+  const stepsOnCancelledRun = run.status === "cancelled" ? nodes : [];
+  const uncertain = stepsOnCancelledRun.some((node) => node.last_attempt_status === "uncertain");
+  const unresolvedSteps = new Set(
+    stepsOnCancelledRun
+      .filter(
+        (node) =>
+          node.last_attempt_status === "in_flight" || node.last_attempt_status === "uncertain",
+      )
+      .map((node) => node.node_instance_id),
+  );
+  const cancelledSandbox = stepsOnCancelledRun.some((step) => {
+    if (step.status !== "cancelled" || step.started_at === null) return false;
+    // A child action row shares its parent's node instance, so resolve the bound action.
+    const definition = runStepInstance(
+      graph?.nodes.find((node) => node.id === step.node_instance_id),
+      step,
+    )?.definition_id;
+    return definition === "code.python.sandbox" || definition === "code.javascript.sandbox";
+  });
+
   const resolvingNode = nodes.find((node) => node.id === resolving) ?? null;
   const resolvingInstance = graph?.nodes.find(
     (entry) => entry.id === resolvingNode?.node_instance_id,
   );
+  const resolvingCall = resolvingNode && pythonCallOf(resolvingNode);
+  const resolvedStep = resolvingNode
+    ? runStepInstance(resolvingInstance, resolvingNode)
+    : undefined;
+  const resolvingDefinition = catalog.find(
+    (entry) =>
+      entry.id === resolvedStep?.definition_id &&
+      entry.version === resolvedStep?.definition_version,
+  );
+  const replyControl = (row: WorkflowNodeRunRead) =>
+    row.reply_expectation && (
+      <ReplyExpectationControl
+        runId={run.id}
+        nodeRunId={row.id}
+        value={row.reply_expectation}
+        editable={
+          live && run.can_cancel && (row.status === "waiting" || row.status === "needs_attention")
+        }
+      />
+    );
   // A step that finished after the run had already stopped: its work happened.
   const finishedLate = (node: WorkflowNodeRunRead) =>
     node.status === "succeeded" &&
@@ -194,6 +340,9 @@ export default function WorkflowRunPage({ params }: PageProps) {
         badges={
           <>
             <WorkflowRunStatusBadge status={run.status} />
+            <span data-tour="workflow-run-id" className="inline-flex">
+              <RunIdentity runId={run.id} />
+            </span>
             {run.started_at && (
               <span className="text-muted-foreground text-xs">
                 {formatDateTime(run.started_at, locale)}
@@ -247,11 +396,19 @@ export default function WorkflowRunPage({ params }: PageProps) {
         }
       />
 
+      <div className="text-muted-foreground flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
+        <p>
+          <RunSource run={run} reference={source} describeTrigger />
+        </p>
+        {run.retry_of_run_id !== null && run.causation_run_id !== null && (
+          <p>
+            <RunRetryReference workflowId={id} runId={run.retry_of_run_id} />
+          </p>
+        )}
+      </div>
+
       {run.mode === "test" && (
-        <p
-          className="bg-muted/40 text-muted-foreground shrink-0 rounded-lg border px-4 py-3 text-sm"
-          role="note"
-        >
+        <p className="text-muted-foreground shrink-0 text-sm" role="note">
           {t(
             run.status === "succeeded" &&
               graph !== null &&
@@ -281,14 +438,18 @@ export default function WorkflowRunPage({ params }: PageProps) {
           {
             icon: CircleDollarSign,
             label: t("runCost"),
-            value: formatRunCostUsd(run.spent_cost, run.cost_is_partial),
+            value: money.runCost(run.spent_cost, run.cost_is_partial, locale),
             caption:
               run.budget_limit !== null ? t("runBudget", { limit: run.budget_limit }) : undefined,
           },
           {
             icon: ListChecks,
             label: t("runSteps"),
-            value: t("runStepsOf", { done: stepsRun, count: listed.length }),
+            value: t("runStepsOf", {
+              done: stepsRun,
+              count: listed.length,
+            }),
+            caption: reusedCount > 0 ? t("runStepsReused", { count: reusedCount }) : undefined,
           },
         ].map(({ icon: Icon, label, value, caption }) => (
           <div key={label} className="flex min-w-0 items-center gap-3 px-3 py-3 sm:px-5 sm:py-4">
@@ -306,22 +467,6 @@ export default function WorkflowRunPage({ params }: PageProps) {
         ))}
       </dl>
 
-      {run.retry_of_run_id !== null && (
-        <p className="text-muted-foreground text-sm">
-          {t("runRetryOf")}{" "}
-          <Link
-            className="text-foreground underline underline-offset-4"
-            href={ROUTES.WORKFLOW_RUN_DETAIL(id, run.retry_of_run_id)}
-          >
-            {t("runTitle", { id: shortNodeId(run.retry_of_run_id) })}
-          </Link>
-        </p>
-      )}
-
-      {run.causation_run_id !== null && (
-        <CausedBy runId={run.causation_run_id} triggeredBy={run.triggered_by} />
-      )}
-
       {problem && (
         <Alert variant="destructive">
           <AlertTriangle className="h-4 w-4" />
@@ -330,12 +475,33 @@ export default function WorkflowRunPage({ params }: PageProps) {
         </Alert>
       )}
 
+      {(unresolvedSteps.size > 0 || cancelledSandbox) && (
+        <Alert role="status">
+          {unresolvedSteps.size > 0 && !uncertain && (
+            <AlertTitle>{t("runAttemptsDraining")}</AlertTitle>
+          )}
+          {(uncertain || cancelledSandbox) && (
+            <AlertDescription>{t("runExternalWorkMayContinue")}</AlertDescription>
+          )}
+          {unresolvedSteps.size > 0 && (
+            <ul className="list-inside list-disc text-sm">
+              {[...unresolvedSteps].map((id) => (
+                <li key={id}>{nameOf(id)}</li>
+              ))}
+            </ul>
+          )}
+        </Alert>
+      )}
+
       {live && nodes.some((node) => node.status === "waiting") && (
-        <WorkflowRunQuestions runId={run.id} />
+        <>
+          <WorkflowRunApprovals runId={run.id} nodes={nodes} />
+          <WorkflowRunQuestions runId={run.id} linkable />
+        </>
       )}
 
       <div className={WORKFLOW_RUN_PANELS}>
-        <div className="border-border bg-card min-h-[28rem] overflow-hidden rounded-xl border lg:min-h-0">
+        <div className="border-border bg-card min-h-72 overflow-hidden rounded-xl border sm:min-h-[28rem] lg:min-h-0">
           {graph === null ? (
             <Skeleton className="h-full w-full" />
           ) : (
@@ -349,9 +515,11 @@ export default function WorkflowRunPage({ params }: PageProps) {
         </div>
         {/* Size containment: a long step list scrolls in its tab rather than
             growing the row, and the canvas beside it with it. */}
+        {/* On a phone the whole flow fits the canvas as small chips, so the steps,
+            their times and states come first and the graph is the overview below. */}
         <Tabs
           defaultValue="steps"
-          className="bg-card flex min-h-0 flex-col overflow-hidden rounded-xl border lg:[contain:size]"
+          className="bg-card flex min-h-0 flex-col overflow-hidden rounded-xl border max-sm:order-first lg:[contain:size]"
         >
           <div className="shrink-0 border-b px-3 pt-3">
             <TabsList>
@@ -393,11 +561,40 @@ export default function WorkflowRunPage({ params }: PageProps) {
                         {nameOf(node.node_instance_id)}
                       </span>
                       <span className="text-muted-foreground mt-1 block text-xs tabular-nums">
-                        {formatRunDuration(node.started_at, node.ended_at, locale)}
+                        {node.stand_in === "reused"
+                          ? (origins.get(node.node_instance_id)?.durationMs ?? null) === null
+                            ? null
+                            : formatElapsed(origins.get(node.node_instance_id)?.durationMs ?? 0)
+                          : formatRunDuration(node.started_at, node.ended_at, locale)}
                       </span>
+                      {node.stand_in === "reused" && origins.has(node.node_instance_id) && (
+                        <span className="text-muted-foreground mt-1 block text-xs">
+                          <RunReusedReference
+                            workflowId={id}
+                            runId={origins.get(node.node_instance_id)?.runId ?? ""}
+                          />
+                        </span>
+                      )}
+                      {node.status === "waiting" &&
+                        (node.waiting_reason === "approval" ||
+                          node.waiting_reason === "question") && (
+                          <span className="text-warning mt-1 block text-xs">
+                            {node.waiting_reason === "approval"
+                              ? t("runStepWaitingApproval")
+                              : t("runStepWaitingQuestion")}
+                          </span>
+                        )}
                     </span>
                     <NodeRunStatusLabel
-                      status={node.status}
+                      standIn={node.stand_in ?? null}
+                      status={
+                        callsByStep
+                          .get(stepKey(node))
+                          ?.reduce(
+                            (current, { row }) => statusWithPythonCall(current, row.status),
+                            node.status,
+                          ) ?? node.status
+                      }
                       switchedOff={
                         graph?.nodes.find((step) => step.id === node.node_instance_id)?.disabled ===
                         true
@@ -427,18 +624,37 @@ export default function WorkflowRunPage({ params }: PageProps) {
                       {node.attempts > 1 ? ` · ${t("runAttempts", { count: node.attempts })}` : ""}
                     </p>
                   )}
-                  {node.reply_expectation != null && (
-                    <ReplyExpectationControl
-                      runId={run.id}
-                      nodeRunId={node.id}
-                      value={node.reply_expectation}
-                      editable={
-                        live &&
-                        run.can_cancel &&
-                        (node.status === "waiting" || node.status === "needs_attention")
-                      }
-                    />
-                  )}
+                  {callsByStep.get(stepKey(node))?.map(({ row, call }) => (
+                    <div key={row.id} className="space-y-2 border-l pl-3">
+                      <NativeDisclosure>
+                        <summary className="cursor-pointer space-x-2 text-sm">
+                          <span>
+                            {t("runPythonCall", { name: call.action, index: call.index + 1 })}
+                          </span>
+                          <NodeRunStatusLabel status={row.status} />
+                        </summary>
+                        {row.approval && (
+                          <ApprovalVerdict approval={row.approval} output={row.output} />
+                        )}
+                        {row.output !== null && <JsonView value={row.output} />}
+                        <CalledRun
+                          config={runStepInstance(
+                            graph?.nodes.find((entry) => entry.id === row.node_instance_id),
+                            row,
+                          )}
+                          output={row.output}
+                        />
+                        {replyControl(row)}
+                        {row.error && <StepProblem problem={row.error} />}
+                      </NativeDisclosure>
+                      {live && row.status === "needs_attention" && run.can_cancel && (
+                        <Button size="sm" variant="outline" onClick={() => setResolving(row.id)}>
+                          {t("runStepResolve")}
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                  {replyControl(node)}
                   {node.error && <StepProblem problem={node.error} />}
                   <CalledRun
                     config={graph?.nodes.find((entry) => entry.id === node.node_instance_id)}
@@ -470,14 +686,10 @@ export default function WorkflowRunPage({ params }: PageProps) {
       {resolvingNode?.status === "needs_attention" && resolvingInstance !== undefined && (
         <StepAttentionDialog
           node={resolvingNode}
-          stepName={nameOf(resolvingNode.node_instance_id)}
-          definition={catalog.find(
-            (entry) =>
-              entry.id === resolvingInstance.definition_id &&
-              entry.version === resolvingInstance.definition_version,
-          )}
+          stepName={resolvingCall?.action ?? nameOf(resolvingNode.node_instance_id)}
+          definition={resolvingDefinition}
           routesErrors={routesErrors(resolvingInstance)}
-          inLoop={resolvingNode.scope_path.length > 0}
+          inLoop={iterationOf(resolvingNode).length > 0}
           open
           busy={resolveStep.isPending}
           onOpenChange={(open) => {
@@ -495,27 +707,22 @@ export default function WorkflowRunPage({ params }: PageProps) {
   );
 }
 
-/** What started this run, linked where the viewer may open it. */
-function CausedBy({ runId, triggeredBy }: { runId: string; triggeredBy: string }) {
-  const t = useTranslations("pages.workflows");
-  const { causing, refused } = useCausingRun(runId);
-  const cause =
-    triggeredBy === "workflow_call" || triggeredBy === "workflow_failed" ? triggeredBy : "other";
-  return (
-    <p className="text-muted-foreground text-sm">
-      {t(`runCausedBy.${cause}`)}{" "}
-      {causing !== null ? (
-        <Link
-          className="text-foreground underline underline-offset-4"
-          href={ROUTES.WORKFLOW_RUN_DETAIL(causing.workflow_id, causing.id)}
-        >
-          {t("runTitle", { id: shortNodeId(causing.id) })}
-        </Link>
-      ) : (
-        refused && t("runCausedByHidden")
-      )}
-    </p>
-  );
+/** For a child call, use the action and resource pins from this run's graph, not today's draft. */
+function runStepInstance(
+  parent: NodeInstance | undefined,
+  row: WorkflowNodeRunRead,
+): NodeInstance | undefined {
+  const call = pythonCallOf(row);
+  if (!parent || !call) return parent;
+  const actions = parent.config.actions;
+  const binding = isRecord(actions) ? actions[call.action] : undefined;
+  if (!isRecord(binding) || typeof binding.type !== "string") return undefined;
+  return {
+    ...parent,
+    definition_id: binding.type,
+    definition_version: typeof binding.version === "number" ? binding.version : 1,
+    config: isRecord(binding.config) ? binding.config : {},
+  };
 }
 
 /** A Run a workflow step's link to the run it started, once it has one. */
@@ -541,7 +748,7 @@ function CalledRun({
       className="text-xs underline underline-offset-4"
       href={ROUTES.WORKFLOW_RUN_DETAIL(workflowId, called)}
     >
-      {t("runOpenCalled", { id: shortNodeId(called) })}
+      {t("runOpenCalled", { id: shortRunId(called) })}
     </Link>
   );
 }

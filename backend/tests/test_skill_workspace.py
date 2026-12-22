@@ -28,6 +28,7 @@ from pydantic_ai_backends import StateBackend
 
 from app.agents.capabilities.sandbox._capped import CappedStateBackend
 from app.agents.capabilities.skills import SkillBody, SkillBodyFile
+from app.core.skill_files import ResourceEncoding, encode_skill_file
 from app.services.skill_workspace import (
     SKILLS_ROOT,
     collect_changes,
@@ -40,10 +41,11 @@ pytestmark = pytest.mark.anyio
 
 
 class _Resource:
-    def __init__(self, name: str, content: str) -> None:
+    def __init__(self, name: str, content: str, encoding: ResourceEncoding = "utf8") -> None:
         self.name = name
         self.description: str | None = None
         self.content = content
+        self.encoding = encoding
 
 
 class _Skill:
@@ -55,6 +57,7 @@ class _Skill:
         resources: list[_Resource] | None = None,
         version: int = 1,
     ) -> None:
+        self.manifest_metadata = {}
         self.id = uuid4()
         self.version = version
         self.latest_version_id = uuid4()
@@ -93,7 +96,57 @@ class _ListingFails(WrapperWorkspace):
         raise RuntimeError("the service is down")
 
 
+class _Unreadable(WrapperWorkspace):
+    """Lists every file, and refuses to read or measure the ones under `refused`."""
+
+    def __init__(self, wrapped: Workspace, refused: str) -> None:
+        super().__init__(wrapped)
+        self.refused = refused
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        return [
+            FileEntry(name=e.name, path=e.path, is_dir=e.is_dir, size=None)
+            for e in await super().list_dir(path)
+        ]
+
+    async def stat(self, path: str) -> FileEntry:
+        if path.startswith(self.refused):
+            raise PermissionError(path)
+        return await super().stat(path)
+
+    async def read_bytes(self, path: str) -> bytes:
+        if path.startswith(self.refused):
+            raise FileNotFoundError(path)
+        return await super().read_bytes(path)
+
+
+class _UnreadableMeasured(_Unreadable):
+    """The same refusal, from a listing that already carries sizes."""
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        return list(await self.wrapped.list_dir(path))
+
+
 class TestWritingSkillsIntoTheWorkspace:
+    async def test_binary_assets_are_written_as_bytes_and_never_text_proposals(self):
+        document, workspace = _document()
+        raw = b"PK\x03\x04template\x00\xff"
+        body = encode_skill_file(raw)
+        skill = _Skill(resources=[_Resource("assets/template.xlsx", body.content, body.encoding)])
+        state = await materialise(workspace, [skill])
+        path = f"{SKILLS_ROOT}/refunds/assets/template.xlsx"
+        assert await workspace.read_bytes(path) == raw
+        assert await collect_changes(workspace, state) == []
+        _write(
+            document,
+            f"{SKILLS_ROOT}/refunds/SKILL.md",
+            "---\nname: refunds\ndescription: How refunds work.\n---\nChanged instructions",
+        )
+        [change] = await collect_changes(workspace, state)
+        assert change.content == "Changed instructions"
+        assert "assets/template.xlsx" not in change.resources
+        assert await workspace.read_bytes(path) == raw
+
     async def test_the_body_and_every_resource_land_beside_each_other(self):
         """Beside each other because that is the whole feature: a script the model
         could previously only quote is now a path its shell can run."""
@@ -260,22 +313,13 @@ class TestCollectingWhatTheAgentChanged:
 
         assert await collect_changes(_Unmeasured(workspace), state) == []
 
-    async def test_frontmatter_the_model_mangled_is_refused_rather_than_guessed_at(self):
-        """The description is what other agents read first; a guess at it is a
-        guess at what this skill claims to be."""
+    @pytest.mark.parametrize(
+        "header", [": : :\nnot: [yaml", "- refunds"], ids=["invalid-yaml", "not-a-mapping"]
+    )
+    async def test_invalid_frontmatter_is_refused_instead_of_guessed(self, header: str) -> None:
         document, workspace = _document()
         state = await materialise(workspace, [_Skill()])
-
-        _write(document, f"{SKILLS_ROOT}/refunds/SKILL.md", "---\n: : :\nnot: [yaml\n---\n\nbody")
-
-        assert await collect_changes(workspace, state) == []
-
-    async def test_frontmatter_that_is_not_a_mapping_is_refused_the_same_way(self):
-        """Valid YAML, wrong shape - a list or a sentence where keys were expected."""
-        document, workspace = _document()
-        state = await materialise(workspace, [_Skill()])
-
-        _write(document, f"{SKILLS_ROOT}/refunds/SKILL.md", "---\n- refunds\n---\n\nbody")
+        _write(document, f"{SKILLS_ROOT}/refunds/SKILL.md", f"---\n{header}\n---\n\nbody")
 
         assert await collect_changes(workspace, state) == []
 
@@ -291,15 +335,14 @@ class TestCollectingWhatTheAgentChanged:
         assert change.description == ""
         assert change.content == "Ask for the receipt."
 
-    async def test_a_file_nested_deeper_than_a_skill_belongs_to_no_skill(self):
-        """A skill is a directory of files. Treating `/workspace/skills/a/b/c` as `a`'s
-        would flatten two paths onto one resource name."""
+    async def test_nested_resource_paths_are_preserved_without_flattening(self):
         document, workspace = _document()
         state = await materialise(workspace, [_Skill()])
 
-        _write(document, f"{SKILLS_ROOT}/refunds/deep/nested.md", "hidden")
-
-        assert await collect_changes(workspace, state) == []
+        _write(document, f"{SKILLS_ROOT}/refunds/deep/nested.md", "deep text")
+        _write(document, f"{SKILLS_ROOT}/refunds/nested.md", "top text")
+        [change] = await collect_changes(workspace, state)
+        assert change.resources == {"deep/nested.md": "deep text", "nested.md": "top text"}
 
     async def test_a_loose_file_beside_the_skills_belongs_to_no_skill(self):
         """A skill is a directory; a file the agent left directly under the skills
@@ -359,6 +402,55 @@ class TestCollectingWhatTheAgentChanged:
 
         assert await collect_changes(_ListingFails(document_workspace()), state) == []
 
+    @pytest.mark.parametrize("measured", [True, False])
+    async def test_an_unreadable_file_costs_only_itself(self, measured, caplog):
+        """A file listed and then refused - permission denied, or gone since the
+        listing - is left out, and every other skill's edit still comes back."""
+        document, workspace = _document()
+        state = await materialise(
+            workspace, [_Skill(), _Skill(name="returns", description="How returns work.")]
+        )
+        _write(document, f"{SKILLS_ROOT}/refunds/notes.md", "locked")
+        _write(
+            document,
+            f"{SKILLS_ROOT}/returns/SKILL.md",
+            "---\nname: returns\ndescription: How returns work.\n---\n\nCheck the label.",
+        )
+        reader: Workspace = _Unreadable(workspace, f"{SKILLS_ROOT}/refunds/notes.md")
+        if measured:
+            reader = _UnreadableMeasured(workspace, f"{SKILLS_ROOT}/refunds/notes.md")
+
+        [change] = await collect_changes(reader, state)
+
+        assert change.name == "returns"
+        assert change.content == "Check the label."
+        assert "skill_proposal_unreadable" in caplog.text
+
+    @pytest.mark.parametrize("edited", [False, True])
+    async def test_a_file_this_run_wrote_and_cannot_read_back_is_unchanged(self, edited):
+        """Unreadable is not deleted: an untouched skill proposes nothing, and an
+        edited one keeps the resource as it was written."""
+        document, workspace = _document()
+        state = await materialise(
+            workspace, [_Skill(resources=[_Resource("template.md", "old template")])]
+        )
+        if edited:
+            _write(
+                document,
+                f"{SKILLS_ROOT}/refunds/SKILL.md",
+                "---\nname: refunds\ndescription: How refunds work.\n---\n\nCheck the receipt.",
+            )
+        reader = _Unreadable(workspace, f"{SKILLS_ROOT}/refunds/template.md")
+
+        changes = await collect_changes(reader, state)
+
+        if not edited:
+            assert changes == []
+            return
+        [change] = changes
+        assert change.content == "Check the receipt."
+        assert change.resources == {"template.md": "old template"}
+
 
 @pytest.mark.parametrize(
     ("path", "expected"),
@@ -403,3 +495,13 @@ async def test_proposal_metadata_accepts_exact_column_limits():
     )
     changes = await collect_changes(workspace, MaterialisedSkills())
     assert changes[0].name == name and changes[0].description == description
+
+
+async def test_required_binary_asset_write_refusal_fails_instead_of_claiming_a_file() -> None:
+    from app.core.exceptions import ExternalServiceError
+
+    body = encode_skill_file(b"\0\xff")
+    workspace = document_workspace(CappedStateBackend(max_bytes=1))
+    skill = _Skill(resources=[_Resource("assets/template.xlsx", body.content, body.encoding)])
+    with pytest.raises(ExternalServiceError, match="required binary skill asset"):
+        await materialise(workspace, [skill])

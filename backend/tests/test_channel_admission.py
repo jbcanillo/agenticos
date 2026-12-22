@@ -37,7 +37,9 @@ def access(monkeypatch):
         access_policy={"mode": "open"},
     )
     session = SimpleNamespace(is_active=True, conversation_id=conversation, chat_type="group")
-    identity = SimpleNamespace(platform="slack", platform_user_id="U1", user_id=user)
+    identity = SimpleNamespace(
+        platform="slack", platform_user_id="U1", user_id=user, vouched_username=None
+    )
     exposure = SimpleNamespace(is_active=True)
     incoming = IncomingMessage(
         platform="slack",
@@ -53,7 +55,7 @@ def access(monkeypatch):
         (module.channel_session_repo, "get_by_bot_and_chat", session),
         (module.channel_identity_repo, "get_by_id", identity),
         (module.agent_exposure_repo, "get_for_bot", exposure),
-        (module.member_repo, "get_active", SimpleNamespace(role="member")),
+        (module.member_repo, "get_active", SimpleNamespace(role="member", role_perms=None)),
         (module.membership, "is_still_member", True),
         (module.membership, "platform_says_member", True),
         (module.membership, "platform_server", "111"),
@@ -183,12 +185,6 @@ async def test_a_platform_that_answers_nothing_is_unconfirmed_not_refused(access
     admission = await ChannelMessageRouter().admission(access.db, access.run, access.incoming)
 
     assert admission == Admission("unconfirmed", "membership_unconfirmed")
-
-
-async def test_may_continue_still_fails_closed_for_follow_ups(access):
-    access.mocks["is_still_member"].return_value = False
-
-    assert not await ChannelMessageRouter().may_continue(access.db, access.run, access.incoming)
 
 
 def _discord(s, *, raw: dict[str, str]) -> IncomingMessage:
@@ -380,3 +376,25 @@ async def test_matrix_resumptions_retain_the_identitys_original_homeserver(acces
     else:
         assert admission == Admission("refused", "identity")
         access.mocks["platform_says_member"].assert_not_awaited()
+
+
+async def test_a_routine_turn_is_judged_on_the_same_checks_as_a_run(access) -> None:
+    from app.services.channels.router import ChatTurn
+
+    turn = ChatTurn(
+        organization_id=access.run.organization_id,
+        surface="slack",
+        conversation_id=access.run.conversation_id,
+        channel_identity_id=access.run.channel_identity_id,
+        agent_id=access.run.agent_id,
+        initiated_by_publisher_fallback=False,
+        user_id=access.run.user_id,
+    )
+    assert (await ChannelMessageRouter().admission(access.db, turn, access.incoming)).verdict == (
+        "admitted"
+    )
+
+    access.mocks["get_for_bot"].return_value = None
+    refused = await ChannelMessageRouter().admission(access.db, turn, access.incoming)
+
+    assert (refused.verdict, refused.reason) == ("refused", "binding")

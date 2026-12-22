@@ -8,6 +8,7 @@ import { useAuthStore } from "@/stores";
 import { TriggersPanel } from "./triggers-panel";
 import { apiClient } from "@/lib/api-client";
 import type { Trigger } from "@/types/triggers";
+import { routineAccessFixture } from "@/test-utils/routine-access";
 
 vi.mock("@/lib/api-client", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api-client")>("@/lib/api-client");
@@ -81,17 +82,7 @@ function trigger(overrides: Partial<Trigger> = {}): Trigger {
 
 function serve(triggers: Trigger[]) {
   vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
-    if (path.endsWith("/sources"))
-      return {
-        current: true,
-        review_token: "sources",
-        version_id: "v1",
-        resources: [],
-        accounts: [],
-        unavailable_sources: [],
-      };
-    if (path.endsWith("/action-consents"))
-      return { can_waive: true, review_token: "actions", items: [] };
+    if (path.endsWith("/access")) return routineAccessFixture();
     if (path === `/agents/${AGENT_ID}/triggers`) {
       return { items: triggers, total: triggers.length };
     }
@@ -105,6 +96,15 @@ function serve(triggers: Trigger[]) {
     }
     throw new Error(`unexpected GET ${path}`);
   });
+}
+
+function allowPersonalConsent() {
+  const normal = vi.mocked(apiClient.get).getMockImplementation()!;
+  vi.mocked(apiClient.get).mockImplementation(async (path, options) =>
+    path === "/me/permissions"
+      ? { permissions: [{ permission: "personal:consent", scope: "all" }] }
+      : normal(path, options),
+  );
 }
 
 async function mount({ canCreate = true } = {}) {
@@ -124,6 +124,19 @@ describe("TriggersPanel", () => {
     serve([trigger({ last_delivery_status: "unavailable" })]);
     await mount();
     expect(await screen.findByText("Last answer unavailable in chat")).toBeInTheDocument();
+  });
+  it("says the last answer is still being sent to the chat, not delivered or failed", async () => {
+    serve([trigger({ last_delivery_status: "pending" })]);
+    await mount();
+    expect(await screen.findByText("Sending last answer to chat")).toBeInTheDocument();
+    expect(screen.queryByText("Last answer unavailable in chat")).not.toBeInTheDocument();
+  });
+  it("shows no delivery badge once the last answer reached the chat", async () => {
+    serve([trigger({ name: "Morning digest", last_delivery_status: "delivered" })]);
+    await mount();
+    expect(await screen.findByText("Morning digest")).toBeInTheDocument();
+    expect(screen.queryByText("Sending last answer to chat")).not.toBeInTheDocument();
+    expect(screen.queryByText("Last answer unavailable in chat")).not.toBeInTheDocument();
   });
   it("starts a watch with this agent only where the person may create it", async () => {
     watchState.allowed = true;
@@ -250,9 +263,7 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Do the thing");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     // The schedule step opens on "Daily"; any other interval is built under Custom.
     await user.click(within(dialog).getByRole("radio", { name: "Custom" }));
     await user.click(within(dialog).getByRole("tab", { name: "Every so often" }));
@@ -264,8 +275,8 @@ describe("TriggersPanel", () => {
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith(`/agents/${AGENT_ID}/triggers`, {
-      review_before_activation: true,
-      is_active: false,
+      chat_mode: "shared",
+      runs_as_creator: true,
       prompt: "Do the thing",
       name: null,
       trigger_type: "schedule",
@@ -284,9 +295,7 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Do the thing");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.click(within(dialog).getByRole("radio", { name: "Custom" }));
     await user.click(within(dialog).getByRole("tab", { name: "Every so often" }));
     const count = within(dialog).getByLabelText<HTMLInputElement>("Run every");
@@ -308,6 +317,22 @@ describe("TriggersPanel", () => {
     await user.type(count, "30");
     expect(within(dialog).queryByRole("alert")).toBeNull();
     expect(within(dialog).getByRole("button", { name: "Create" })).toBeEnabled();
+  });
+
+  it("lets an existing routine switch to a shared read-only history", async () => {
+    const user = userEvent.setup();
+    const row = trigger({ chat_mode: "per_run" });
+    serve([row]);
+    vi.mocked(apiClient.patch).mockResolvedValue({ ...row, chat_mode: "shared" });
+    await mount();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("combobox", { name: "Conversations" }));
+    await user.click(screen.getByRole("option", { name: "Shared history — read-only" }));
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(apiClient.patch).toHaveBeenCalledWith(`/agents/${AGENT_ID}/triggers/t1`, {
+      chat_mode: "shared",
+    });
   });
 
   it("edits an email trigger's filter in place, and only when it changed", async () => {
@@ -417,15 +442,16 @@ describe("TriggersPanel", () => {
     useAuthStore.setState({ user: { id: "me" } as never });
     serve([]);
     vi.mocked(apiClient.post).mockResolvedValue(trigger());
+    allowPersonalConsent();
     await mount();
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("checkbox", { name: /Run as me/ }));
+    await waitFor(() =>
+      expect(within(dialog).getByRole("checkbox", { name: /Run as me/ })).toBeChecked(),
+    );
     expect(within(dialog).getByText(/It can save notes for you/)).toBeInTheDocument();
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Read my inbox");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith(
@@ -501,7 +527,8 @@ describe("TriggersPanel", () => {
     await user.type(budget, "2");
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
     expect(apiClient.patch).toHaveBeenCalledWith(`/agents/${AGENT_ID}/triggers/t1`, {
-      monthly_budget_usd: 2,
+      monthly_budget_usd: "2",
+      monetary_inputs: { monthly_budget_usd: { amount: "2", currency: "USD" } },
     });
   });
 
@@ -571,6 +598,7 @@ describe("TriggersPanel", () => {
         next_fire_at: null,
       }),
     ]);
+    allowPersonalConsent();
     await mount();
 
     await user.click(await screen.findByRole("button", { name: "Edit" }));
@@ -595,7 +623,6 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     // The message field is the same MarkdownEditor the agent's instructions use,
     // so it carries that field's source/preview toggle rather than a bare box.
     expect(within(dialog).queryByRole("button", { name: "Source" })).toBeNull();
@@ -658,9 +685,7 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Every couple of days");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.click(within(dialog).getByRole("radio", { name: "Custom" }));
     await user.click(within(dialog).getByRole("tab", { name: "At a set time" }));
     await user.click(within(dialog).getByRole("combobox", { name: "Repeat" }));
@@ -670,8 +695,8 @@ describe("TriggersPanel", () => {
     // `*/2` on day-of-month resets at each month boundary; an interval repeats
     // continuously, which is what "every 2 days" promises. Two days, in seconds.
     expect(apiClient.post).toHaveBeenCalledWith(`/agents/${AGENT_ID}/triggers`, {
-      review_before_activation: true,
-      is_active: false,
+      chat_mode: "shared",
+      runs_as_creator: true,
       prompt: "Every couple of days",
       name: null,
       trigger_type: "schedule",
@@ -724,8 +749,8 @@ describe("TriggersPanel", () => {
     await user.type(screen.getByRole("combobox", { name: "Search city or time zone…" }), "Warsaw");
     await user.click(screen.getByRole("option", { name: "Europe/Warsaw" }));
     expect(
-      within(dialog).getByText("Runs every day at 09:00 (Europe/Warsaw)."),
-    ).toBeInTheDocument();
+      within(dialog).queryByText("Runs every day at 09:00 (Europe/Warsaw)."),
+    ).not.toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
 
     expect(apiClient.patch).toHaveBeenCalledWith(`/agents/${AGENT_ID}/triggers/t1`, {
@@ -742,9 +767,7 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Daily digest");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     const zone = within(dialog).getByLabelText("Time zone");
     expect(zone).toHaveTextContent("Europe/Warsaw");
     await user.click(zone);
@@ -768,9 +791,7 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Nightly sync");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     expect(within(dialog).getByText(/waits for its next time/)).toBeInTheDocument();
     await user.click(within(dialog).getByLabelText("If the previous run is still going"));
     await user.click(await screen.findByRole("option", { name: "Run when it finishes" }));
@@ -808,22 +829,20 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Daily digest");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     // The step opens on Daily at 09:00, which composes to 0 9 * * * - and says so.
     expect(within(dialog).getByRole("radio", { name: "Daily" })).toHaveAttribute(
       "aria-checked",
       "true",
     );
     expect(
-      within(dialog).getByText("Runs every day at 09:00 (Europe/Warsaw)."),
-    ).toBeInTheDocument();
+      within(dialog).queryByText("Runs every day at 09:00 (Europe/Warsaw)."),
+    ).not.toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith(`/agents/${AGENT_ID}/triggers`, {
-      review_before_activation: true,
-      is_active: false,
+      chat_mode: "shared",
+      runs_as_creator: true,
       prompt: "Daily digest",
       name: null,
       trigger_type: "schedule",
@@ -843,9 +862,7 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Morning digest");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     const choice = within(dialog).getByRole("radio", { name: "Weekdays" });
     await user.click(choice);
     expect(choice).toHaveAttribute("aria-checked", "true");
@@ -855,8 +872,8 @@ describe("TriggersPanel", () => {
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith(`/agents/${AGENT_ID}/triggers`, {
-      review_before_activation: true,
-      is_active: false,
+      chat_mode: "shared",
+      runs_as_creator: true,
       prompt: "Morning digest",
       name: null,
       trigger_type: "schedule",
@@ -876,9 +893,7 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Weekly review");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.click(within(dialog).getByRole("radio", { name: "Every 15 min" }));
     await user.click(within(dialog).getByRole("radio", { name: "Hourly" }));
     await user.click(within(dialog).getByRole("radio", { name: "Weekdays" }));
@@ -908,9 +923,7 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Sweep the queue");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.click(within(dialog).getByRole("radio", { name: "Every 6 hours" }));
     expect(within(dialog).queryByLabelText("Run every")).toBeNull();
     // Custom opens the builder on what the choice set, and stays picked while
@@ -925,13 +938,13 @@ describe("TriggersPanel", () => {
       "true",
     );
     expect(
-      within(dialog).getByText("Runs every 8 hours, from when it is saved."),
-    ).toBeInTheDocument();
+      within(dialog).queryByText("Runs every 8 hours, from when it is saved."),
+    ).not.toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith(`/agents/${AGENT_ID}/triggers`, {
-      review_before_activation: true,
-      is_active: false,
+      chat_mode: "shared",
+      runs_as_creator: true,
       prompt: "Sweep the queue",
       name: null,
       trigger_type: "schedule",
@@ -977,6 +990,19 @@ describe("TriggersPanel", () => {
   it("offers a named environment and sends the one chosen", async () => {
     const user = userEvent.setup();
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === "/agents")
+        return {
+          items: [
+            {
+              id: AGENT_ID,
+              name: "Support",
+              status: "published",
+              can_run: true,
+              can_view_configuration: true,
+            },
+          ],
+          total: 1,
+        };
       if (path === `/agents/${AGENT_ID}/triggers`) return { items: [], total: 0 };
       if (path === `/agents/${AGENT_ID}/environments`) {
         return {
@@ -1006,9 +1032,7 @@ describe("TriggersPanel", () => {
     // The environment lives on the configure step, before the message.
     await user.click(within(dialog).getByRole("combobox", { name: "Environment" }));
     await user.click(await screen.findByRole("option", { name: /staging/ }));
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "x");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
     expect(apiClient.post).toHaveBeenCalledWith(
@@ -1025,14 +1049,11 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.type(within(dialog).getByLabelText("Message"), "Do it");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
     await waitFor(() => expect(apiClient.post).toHaveBeenCalled());
     // Stepping back shows the message untouched - the refusal cost nothing typed.
-    await user.click(within(dialog).getByRole("button", { name: "Back" }));
     expect(within(dialog).getByLabelText<HTMLInputElement>("Message").value).toBe("Do it");
   });
 
@@ -1043,10 +1064,9 @@ describe("TriggersPanel", () => {
 
     await user.click(await screen.findByRole("button", { name: "New schedule" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Continue" }));
     // The message step will not even advance without a message, so nothing
     // downstream can create one.
-    expect(within(dialog).getByRole("button", { name: "Continue" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Create" })).toBeDisabled();
   });
 
   it("closes on cancel without creating anything", async () => {
@@ -1061,4 +1081,72 @@ describe("TriggersPanel", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(apiClient.post).not.toHaveBeenCalled();
   });
+});
+
+it("marks a routine that trusts its agent", async () => {
+  serve([trigger({ access_mode: "trust_agent" }), trigger({ id: "t2", access_mode: "reviewed" })]);
+  await mount();
+  expect(await screen.findAllByText("Trusts agent")).toHaveLength(1);
+});
+
+it("opens the routine's access from the shield, for its creator only", async () => {
+  serve([
+    trigger({ created_by_user_id: "me" }),
+    trigger({ id: "t2", created_by_user_id: "other" }),
+  ]);
+  await mount();
+  const shields = await screen.findAllByRole("button", { name: "Routine access" });
+  expect(shields).toHaveLength(1);
+  await userEvent.click(shields[0]!);
+  expect(await screen.findByRole("dialog", { name: "Routine access" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Tools" })).toHaveAttribute("aria-selected", "true");
+});
+
+it("offers the access review after an edit that made it stale", async () => {
+  serve([trigger({ created_by_user_id: "me" })]);
+  const normal = vi.mocked(apiClient.get).getMockImplementation()!;
+  vi.mocked(apiClient.get).mockImplementation(async (path, options) =>
+    path.endsWith("/access")
+      ? routineAccessFixture({ current: false, review_reason: "routine_changed" })
+      : normal(path, options),
+  );
+  vi.mocked(apiClient.patch).mockResolvedValue(trigger({ created_by_user_id: "me" }));
+  await mount();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("Message"), " and the week");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("dialog", { name: "Routine access" })).toBeVisible();
+  expect(apiClient.patch).toHaveBeenCalledWith(`/agents/${AGENT_ID}/triggers/t1`, {
+    prompt: "Summarise the day and the week",
+  });
+  expect(await screen.findByText(/The routine changed since the last review/)).toBeVisible();
+});
+
+it("closes after an edit that leaves the review current", async () => {
+  serve([trigger({ created_by_user_id: "me" })]);
+  vi.mocked(apiClient.patch).mockResolvedValue(trigger({ created_by_user_id: "me" }));
+  await mount();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("Message"), "!");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(vi.mocked(apiClient.get).mock.calls.some(([path]) => path.endsWith("/access"))).toBe(true);
+});
+
+it("closes after an edit whose access check fails, since the edit itself saved", async () => {
+  serve([trigger({ created_by_user_id: "me" })]);
+  const normal = vi.mocked(apiClient.get).getMockImplementation()!;
+  vi.mocked(apiClient.get).mockImplementation(async (path, options) => {
+    if (path.endsWith("/access")) throw new Error("offline");
+    return normal(path, options);
+  });
+  vi.mocked(apiClient.patch).mockResolvedValue(trigger({ created_by_user_id: "me" }));
+  await mount();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("Message"), "!");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });

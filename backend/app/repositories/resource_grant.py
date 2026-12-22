@@ -53,6 +53,7 @@ async def get_level(
     subject_user_id: UUID,
     resource_type: str,
     resource_id: UUID,
+    excluded_levels: frozenset[GrantLevel] = frozenset(),
 ) -> GrantLevel | None:
     """The best level this member holds on one resource, directly or through a group.
 
@@ -69,8 +70,27 @@ async def get_level(
             _reaches_member(organization_id, subject_user_id),
         )
     )
-    levels = [GrantLevel(level) for level in result.scalars().all()]
+    levels = [
+        GrantLevel(level)
+        for level in result.scalars().all()
+        if GrantLevel(level) not in excluded_levels
+    ]
     return max(levels, key=GRANT_ORDER.__getitem__) if levels else None
+
+
+async def discussion_access(
+    db: AsyncSession, organization_id: UUID, user_id: UUID, artifact_id: UUID
+) -> set[str]:
+    """Combine the member's direct and current group permissions, just like access to the page."""
+    rows = await db.scalars(
+        select(ResourceGrant.discussion).where(
+            ResourceGrant.organization_id == organization_id,
+            ResourceGrant.resource_type == "artifact",
+            ResourceGrant.resource_id == artifact_id,
+            _reaches_member(organization_id, user_id),
+        )
+    )
+    return {value for value in rows if value}
 
 
 async def list_shared_ids(
@@ -80,6 +100,7 @@ async def list_shared_ids(
     subject_user_id: UUID,
     resource_type: str,
     minimum_level: GrantLevel = GrantLevel.READ,
+    excluded_levels: frozenset[GrantLevel] = frozenset(),
 ) -> list[UUID]:
     """Ids of one resource type shared with this member at `minimum_level` or above.
 
@@ -88,7 +109,9 @@ async def list_shared_ids(
     row reached twice is listed once.
     """
     allowed = [
-        level.value for level, rank in GRANT_ORDER.items() if rank >= GRANT_ORDER[minimum_level]
+        level.value
+        for level, rank in GRANT_ORDER.items()
+        if rank >= GRANT_ORDER[minimum_level] and level not in excluded_levels
     ]
     result = await db.execute(
         select(ResourceGrant.resource_id)
@@ -132,6 +155,7 @@ async def upsert(
     resource_id: UUID,
     level: GrantLevel,
     created_by_user_id: UUID | None = None,
+    discussion: str | None = None,
 ) -> ResourceGrant:
     """Share a resource with a member, replacing any existing level."""
     result = await db.execute(
@@ -155,6 +179,7 @@ async def upsert(
         db.add(grant)
     else:
         grant.level = level.value
+    grant.discussion = discussion
     await db.flush()
     await db.refresh(grant)
     return grant
@@ -181,6 +206,21 @@ async def revoke(
     return bool(removed)
 
 
+async def revoke_for_member(db: AsyncSession, *, organization_id: UUID, user_id: UUID) -> int:
+    """Remove every grant made to this person in this organization, of any resource type.
+
+    Grants to a group they belong to are not touched: those go with the group
+    membership. Returns how many were removed.
+    """
+    return await _delete_rows(
+        db,
+        delete(ResourceGrant).where(
+            ResourceGrant.organization_id == organization_id,
+            ResourceGrant.subject_user_id == user_id,
+        ),
+    )
+
+
 async def upsert_for_group(
     db: AsyncSession,
     *,
@@ -190,6 +230,7 @@ async def upsert_for_group(
     resource_id: UUID,
     level: GrantLevel,
     created_by_user_id: UUID | None = None,
+    discussion: str | None = None,
 ) -> ResourceGrant:
     """Share a resource with a group, replacing any existing level."""
     result = await db.execute(
@@ -213,6 +254,7 @@ async def upsert_for_group(
         db.add(grant)
     else:
         grant.level = level.value
+    grant.discussion = discussion
     await db.flush()
     await db.refresh(grant)
     return grant

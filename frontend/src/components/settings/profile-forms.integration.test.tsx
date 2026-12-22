@@ -2,8 +2,10 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 
+import { toast } from "sonner";
 import { ProfileIdentitySettings } from "./profile-identity-settings";
 import { apiClient } from "@/lib/api-client";
+import { formatDate } from "@/lib/utils";
 import { useAuthStore } from "@/stores";
 import type { User } from "@/types";
 
@@ -25,6 +27,18 @@ const USER: User = {
 beforeEach(() => {
   vi.clearAllMocks();
   useAuthStore.setState({ user: USER });
+});
+
+it("prefixes the member-since date for a deployment admin only", () => {
+  useAuthStore.setState({ user: { ...USER, is_app_admin: true } });
+  render(<ProfileIdentitySettings unifiedSave />);
+
+  const memberSince = screen.getByText(/Member since/, { selector: "p" });
+  const date = formatDate(USER.created_at, "en");
+  expect(memberSince.textContent).toBe(`Deployment admin · Member since ${date}`);
+
+  act(() => useAuthStore.setState({ user: { ...USER, is_app_admin: false } }));
+  expect(memberSince.textContent).toBe(`Member since ${date}`);
 });
 
 it("freezes both forms for a refused context save and retries the unchanged draft", async () => {
@@ -77,22 +91,13 @@ it("freezes both forms for a refused context save and retries the unchanged draf
   expect(screen.getByLabelText("Display name")).toHaveValue("Alex draft");
 });
 
-it("keeps the name draft during a color change and submits identity with Enter", async () => {
-  const held = Promise.withResolvers<User>();
-  vi.mocked(apiClient.patch)
-    .mockReturnValueOnce(held.promise)
-    .mockResolvedValueOnce({ ...USER, full_name: "Alex draft", avatar_color: 3 });
-  render(<ProfileIdentitySettings />);
-  await userEvent.type(screen.getByLabelText("Display name"), " draft");
-  await userEvent.click(screen.getByRole("button", { name: "Fallback colour" }));
-  await userEvent.click(screen.getByRole("radio", { name: "Colour 3" }));
-  expect(screen.getByLabelText("Display name")).toBeDisabled();
-  expect(screen.getByRole("radio", { name: "Colour 4" })).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
-  held.resolve({ ...USER, avatar_color: 3 });
-  await waitFor(() => expect(screen.getByLabelText("Display name")).toBeEnabled());
-  expect(screen.getByLabelText("Display name")).toHaveValue("Alex draft");
-  await userEvent.type(screen.getByLabelText("Display name"), "{Enter}");
+it("shows a person's initials and asks no colour in settings, submitting identity with Enter", async () => {
+  vi.mocked(apiClient.patch).mockResolvedValueOnce({ ...USER, full_name: "Alex draft" });
+  const { container } = render(<ProfileIdentitySettings />);
+  expect(screen.queryByRole("button", { name: "Fallback colour" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("radio", { name: "Colour 3" })).not.toBeInTheDocument();
+  expect(container.querySelector("g.mo-root")).toBeNull();
+  await userEvent.type(screen.getByLabelText("Display name"), " draft{Enter}");
   await waitFor(() => expect(useAuthStore.getState().user?.full_name).toBe("Alex draft"));
   expect(apiClient.patch).toHaveBeenLastCalledWith("/users/me", { full_name: "Alex draft" });
 });
@@ -150,4 +155,64 @@ it("uses the generated portrait after a failed image and retries a newly uploade
     "src",
     expect.stringContaining("/api/users/avatar/profile-user?v=2"),
   );
+});
+
+it("continues onboarding without a no-change toast or profile write", async () => {
+  const onContinue = vi.fn();
+  render(
+    <ProfileIdentitySettings section="identity" onContinue={onContinue} saveLabel="Continue" />,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+  expect(onContinue).toHaveBeenCalledOnce();
+  expect(apiClient.patch).not.toHaveBeenCalled();
+  expect(toast.info).not.toHaveBeenCalled();
+});
+
+it("saves an onboarding colour choice with the existing account contract and retains unsaved identity", async () => {
+  const held = Promise.withResolvers<User>();
+  vi.mocked(apiClient.patch).mockReturnValueOnce(held.promise);
+  render(<ProfileIdentitySettings section="identity" onContinue={vi.fn()} />);
+  await userEvent.type(screen.getByLabelText("Display name"), " draft");
+  await userEvent.click(screen.getByRole("radio", { name: "Colour 4" }));
+  expect(apiClient.patch).toHaveBeenCalledExactlyOnceWith("/users/me", { avatar_color: 4 });
+  expect(screen.getByRole("radio", { name: "Colour 5" })).toBeDisabled();
+  held.resolve({ ...USER, avatar_color: 4 });
+  await waitFor(() => expect(screen.getByRole("radio", { name: "Colour 4" })).toBeChecked());
+  expect(screen.getByLabelText("Display name")).toHaveValue("Alex draft");
+});
+
+it("asks a person with a photo for no colour during onboarding", () => {
+  useAuthStore.setState({ user: { ...USER, avatar_url: "avatars/photo.png" } });
+  render(<ProfileIdentitySettings section="identity" onContinue={vi.fn()} />);
+  expect(screen.getByRole("button", { name: "Replace avatar" }).querySelector("img")).toBeTruthy();
+  expect(screen.queryByRole("radio", { name: "Colour 3" })).not.toBeInTheDocument();
+});
+
+it("keeps identity fields mounted and editable while a colour saves, serializing writes", async () => {
+  const held = Promise.withResolvers<User>();
+  vi.mocked(apiClient.patch).mockReturnValueOnce(held.promise);
+  const onContinue = vi.fn();
+  render(
+    <ProfileIdentitySettings section="identity" onContinue={onContinue} saveLabel="Continue" />,
+  );
+  const name = screen.getByLabelText("Display name");
+  const email = screen.getByLabelText("Email");
+  await userEvent.click(screen.getByRole("radio", { name: "Colour 3" }));
+  expect(name).toBeEnabled();
+  expect(email).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Upload avatar" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+  await userEvent.type(name, " draft");
+  await userEvent.clear(email);
+  await userEvent.type(email, "draft@example.com");
+  await userEvent.type(name, "{Enter}");
+  expect(apiClient.patch).toHaveBeenCalledExactlyOnceWith("/users/me", { avatar_color: 3 });
+  expect(apiClient.upload).not.toHaveBeenCalled();
+  expect(onContinue).not.toHaveBeenCalled();
+  held.resolve({ ...USER, avatar_color: 3 });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled());
+  expect(screen.getByLabelText("Display name")).toBe(name);
+  expect(screen.getByLabelText("Email")).toBe(email);
+  expect(name).toHaveValue("Alex draft");
+  expect(email).toHaveValue("draft@example.com");
 });

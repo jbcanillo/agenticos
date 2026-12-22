@@ -183,7 +183,8 @@ like when it does is below.
 | `Security Scan` | 10 | 14s |
 | `docs` | 15 | 4m34s |
 | `test-frontend` | 45 | 20m07s |
-| `test` | 90 | 22m25s |
+| `backend-shards` | 45 | — |
+| `test` | 10 | — |
 | `e2e` | 25 | 8m01s |
 
 Most observed times are from run 31116003994, a full matrix on `main`. The backend
@@ -273,8 +274,11 @@ weekly, and a release path nobody can describe.
 ## Dependency updates
 
 The backend runs weekly, with the agent frameworks grouped apart from everything
-else — they move fast and this codebase is meant to track them. The frontend
-runs monthly, after a seven-day cooldown.
+else — they move fast and this codebase is meant to track them. `fastmcp` and
+`fastmcp-slim` are a group of their own: `fastmcp` holds no code and pins
+`fastmcp-slim` to its own release, a pin the backend's uv override replaces, so
+the two are proposed together, and `tests/test_fastmcp_override.py` fails if
+they part. The frontend runs monthly, after a seven-day cooldown.
 
 Dependabot proposes updates for **direct** dependencies. Everything under them
 moves only when a direct one drags it along, which is why
@@ -283,6 +287,27 @@ entire lock — transitive packages included — runs the whole suite against it
 and opens an issue if that breaks. Nothing is committed; the upgrade is thrown
 away with the runner. `make deps-upgrade-all` is the same thing locally, and is
 how a red issue from it reproduces.
+
+The agent frameworks get a narrower check of their own. `pydantic-ai-slim` pins
+`pydantic-graph` exactly and `pydantic-ai-harness` pins slim exactly, so the three
+move as one tuple, with `pydantic-ai-skills` riding on both, and the
+`agent-frameworks` group holds all four. `.github/workflows/agent-frameworks.yml`
+runs `make test-agent-frameworks` (Code Mode and its checkpoints, guardrails and
+reviewers, Skills, nested delegation) on two legs: the tuple the lock pins, and
+the newest one the rest of the lock allows. `pydantic-monty` stays at its pin on
+both, because a Monty move has to account for paused Code Mode checkpoints.
+
+It runs weekly and by hand, as `dependency-freshness.yml` does, and also on a pull request
+or a push to `main` that changes `backend/pyproject.toml` or `backend/uv.lock`, a
+Dependabot framework bump included. Changes to the Code Mode checkpoint adapter,
+input guardrails or loop guard also run both checks.
+
+The job summary names the tested tuple beside
+the newest release, and a failure names it in its annotation. When the newest
+release does not resolve, the `next` leg warns and the summary carries the
+resolver's reason. To reproduce that leg, run `uv lock --upgrade-package` for the
+four grouped packages and `uv sync --dev` in `backend/`, then
+`make test-agent-frameworks`.
 
 Two things about it are not obvious, and both cost time before they were
 understood:
@@ -343,7 +368,36 @@ click rather than an essay.
 - `main` is exempt from cancellation, and the way it is exempt is a concurrency
   group carrying `github.run_id` — unique per run, so no `main` run cancels another.
 
+## Draft pull requests
+
+Drafts run backend/frontend lint and dependency/security checks. Backend and
+frontend test suites, the production build, E2E, the docs build and CodeQL wait
+until **Ready for review**. That transition starts the checks without another
+push. Subsequent pushes on a ready PR run the applicable checks as before.
+Returning to draft cancels its superseded run and leaves the light checks active.
+Use focused local tests while iterating; mark the PR ready when you need full CI.
+A draft cannot merge. Ready PRs keep the existing required checks and code-scanning
+protection; changing draft status does not waive them.
+
 ## Release cuts and release trains
+
+The release cadence is the [maintainer decision in discussion #3208](https://github.com/vstorm-co/agenticos/discussions/3208#discussioncomment-19796269). A release per merged PR is not required.
+
+Keep separate PRs and use one **manual daily release train** when there are
+Unreleased changes. There is no scheduled cut or automatic publication. The team
+workflow is:
+
+1. During development, use drafts, focused local tests and light CI checks.
+2. Mark the PR Ready for review to start the full applicable CI and CodeQL.
+3. Merge each reviewed, green PR independently. Do not wait for the previous PR's release.
+4. Once per day, prepare one cut containing all merged Unreleased changes. Use a minor bump for features or breaking changes and a patch for fixes only.
+5. Before publishing, require successful CI and CodeQL for the cut merge SHA, including permitted checked-source reuse. Publish the release and tag together. Production deployment retains its separate approval.
+6. Ship urgent hotfixes immediately through the same review, checks, cut and approval process, outside the daily cadence.
+
+Stacked PRs merge in dependency order and may share the same release. Combining
+unrelated changes into one large PR is unnecessary. Each ready PR and each source
+merge still runs its applicable CI: batching releases reduces release overhead,
+not the validation owed by an individual change.
 
 Merge the feature PRs first, then prepare one cut for the train. Select the largest
 bump shipped: `make release-cut BUMP=patch` or `BUMP=minor` prints a plan from fresh

@@ -1,10 +1,11 @@
 "use client";
 
 import { useState } from "react";
-import { Volume2 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
+import { ProviderRow } from "@/components/vault/provider-row";
+import { ModelLabel } from "@/components/icons/model-icon";
 import { ServiceCard } from "@/components/settings/service-card";
 import { SpeechKeyField } from "@/components/vault/speech-key-field";
 import {
@@ -22,6 +23,7 @@ import { useOrganizations } from "@/hooks";
 import { useChanged } from "@/hooks/use-changed";
 import { useTextToSpeechProviders } from "@/hooks/use-model-providers";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
+import { useSettingsDraft } from "@/components/settings/settings-drafts";
 import { submitFailure } from "@/lib/api-error";
 import type { Organization, OrganizationTextToSpeech } from "@/types";
 
@@ -107,10 +109,10 @@ export function OrgTextToSpeechSettings({
     }
   };
   useUnsavedChanges(`org-tts:${org.id}`, { dirty, save, discard: reset });
+  const inBar = useSettingsDraft(`org-tts:${org.id}`, { dirty, saving, save, discard: reset });
 
   return (
     <ServiceCard
-      icon={Volume2}
       title={t("tts.title")}
       description={t("tts.description")}
       collapsible
@@ -164,8 +166,8 @@ export function OrgTextToSpeechSettings({
                   </SelectItem>
                 )}
                 {providers.map((entry) => (
-                  <SelectItem key={entry.provider} value={entry.provider}>
-                    {entry.name}
+                  <SelectItem key={entry.provider} value={entry.provider} textValue={entry.name}>
+                    <ProviderRow provider={entry.provider} name={entry.name} />
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -197,8 +199,8 @@ export function OrgTextToSpeechSettings({
                   </SelectItem>
                 )}
                 {provider?.models.map((entry) => (
-                  <SelectItem key={entry.id} value={entry.id}>
-                    {entry.name}
+                  <SelectItem key={entry.id} value={entry.id} textValue={entry.name}>
+                    <ModelLabel model={entry.id} provider={provider?.provider} label={entry.name} />
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -228,8 +230,8 @@ export function OrgTextToSpeechSettings({
                   </SelectItem>
                 )}
                 {model?.voices.map((entry) => (
-                  <SelectItem key={entry.id} value={entry.id}>
-                    {entry.name}
+                  <SelectItem key={entry.id} value={entry.id} textValue={entry.name}>
+                    <ModelLabel model={entry.id} provider={provider?.provider} label={entry.name} />
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -246,14 +248,16 @@ export function OrgTextToSpeechSettings({
             orgVisibleOnly
           />
         )}
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" disabled={!dirty || saving} onClick={reset}>
-            {t("cancel")}
-          </Button>
-          <Button disabled={!dirty || saving} onClick={() => void save()}>
-            {t("save")}
-          </Button>
-        </div>
+        {!inBar && (
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:justify-end max-sm:[&>button]:h-auto max-sm:[&>button]:min-h-9 max-sm:[&>button]:whitespace-normal">
+            <Button variant="ghost" disabled={!dirty || saving} onClick={reset}>
+              {t("cancel")}
+            </Button>
+            <Button disabled={!dirty || saving} onClick={() => void save()}>
+              {t("save")}
+            </Button>
+          </div>
+        )}
       </fieldset>
     </ServiceCard>
   );

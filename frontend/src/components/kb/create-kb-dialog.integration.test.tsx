@@ -1,15 +1,17 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CreateKBDialog } from "./create-kb-dialog";
 import { apiClient } from "@/lib/api-client";
+import type { ServiceConnectionRecord } from "@/lib/service-connections-api";
 import { ApiError } from "@/lib/api-error";
 import { INGESTION_LIMITS } from "@/lib/ingestion-config";
 import { Perm } from "@/types/permissions";
 import type { Permission } from "@/types/permissions";
+import type { ModelProfile } from "@/types/providers";
 import { providerMarkIn } from "@/test-utils/brand-marks";
 
 /**
@@ -59,6 +61,7 @@ const EMBEDDING_MODELS = {
       provider: "openrouter",
       name: "OpenRouter",
       keyless: false,
+      any_model: false,
       models: [
         { model: "text-embedding-3-large", dim: 3072 },
         { model: "text-embedding-3-small", dim: 1536 },
@@ -68,7 +71,16 @@ const EMBEDDING_MODELS = {
       provider: "openai",
       name: "OpenAI",
       keyless: false,
+      any_model: false,
       models: [{ model: "text-embedding-3-small", dim: 1536 }],
+    },
+    {
+      provider: "bedrock",
+      name: "Amazon Bedrock",
+      keyless: false,
+      any_model: false,
+      secret_kind: "aws_credentials",
+      models: [{ model: "amazon.titan-embed-text-v2:0", dim: 1024 }],
     },
     // An Ollama on the deployment's own network: offered only where the
     // deployment named its address, and paid by nobody.
@@ -76,7 +88,17 @@ const EMBEDDING_MODELS = {
       provider: "ollama",
       name: "Ollama",
       keyless: true,
+      any_model: false,
       models: [{ model: "nomic-embed-text", dim: 768 }],
+    },
+    // A gateway that serves any model it is asked for: no list, a typed model,
+    // and a service connection that holds the key.
+    {
+      provider: "openai_compatible",
+      name: "Custom (OpenAI-compatible)",
+      keyless: false,
+      any_model: true,
+      models: [],
     },
   ],
 };
@@ -90,17 +112,30 @@ function wrapper({ children }: { children: ReactNode }) {
 
 /** Wait for the Embeddings section to have its models: it is open, but they load. */
 async function embeddingsShown() {
-  await screen.findByLabelText("Model");
+  // By its id: the model that reads pictures has a "Model" field of its own.
+  await screen.findByLabelText("Model", { selector: "#kb-embedding-model" });
+}
+
+/**
+ * The deployment-wide switch, a deployment admin's rare choice, folded under
+ * More options; unfolded here the first time it is asked for.
+ */
+async function deploymentWide() {
+  const name = "Every organization (deployment-wide)";
+  const shown = screen.queryByRole("switch", { name });
+  if (shown) return shown;
+  await userEvent.click(screen.getByRole("button", { name: "More options" }));
+  return screen.getByRole("switch", { name });
 }
 
 /** Unfold what the parser cards leave folded: chunking, OCR and the images model. */
 async function openParsing() {
-  await userEvent.click(screen.getByRole("button", { name: "Chunking, OCR and images" }));
+  await userEvent.click(screen.getByRole("button", { name: "Chunking and parsing details" }));
 }
 
 /** What the caller may do, and what their vault holds, per test. */
 /** The servers a keyless provider can be pointed at: the organization's own and a deployment-wide one. */
-const LOCAL_SERVICES = [
+const LOCAL_SERVICES: ServiceConnectionRecord[] = [
   {
     id: "ls-1",
     organization_id: "org-1",
@@ -109,6 +144,10 @@ const LOCAL_SERVICES = [
     name: "GPU box",
     base_url: "http://ollama:11434/v1",
     is_active: true,
+    secret_id: null,
+    requires_key: false,
+    model: null,
+    price_per_million_tokens: null,
     created_at: "2026-09-01T00:00:00Z",
     updated_at: null,
   },
@@ -120,6 +159,25 @@ const LOCAL_SERVICES = [
     name: "Shared Ollama",
     base_url: "http://ollama.shared:11434/v1",
     is_active: true,
+    secret_id: null,
+    requires_key: false,
+    model: null,
+    price_per_million_tokens: null,
+    created_at: "2026-09-01T00:00:00Z",
+    updated_at: null,
+  },
+  {
+    id: "conn-1",
+    organization_id: "org-1",
+    kind: "embedding",
+    provider: "openai_compatible",
+    name: "Corp gateway",
+    base_url: "https://gw.example/v1",
+    is_active: true,
+    secret_id: "s-9",
+    requires_key: true,
+    model: null,
+    price_per_million_tokens: null,
     created_at: "2026-09-01T00:00:00Z",
     updated_at: null,
   },
@@ -132,12 +190,19 @@ const LOCAL_SERVICES = [
     name: "OCR box",
     base_url: "http://ocr:8000",
     is_active: true,
+    secret_id: null,
+    requires_key: false,
+    model: null,
+    price_per_million_tokens: null,
     created_at: "2026-09-01T00:00:00Z",
     updated_at: null,
   },
 ];
 
 const state = {
+  appAdmin: false,
+  profiles: [] as ModelProfile[],
+  services: LOCAL_SERVICES,
   permissions: [] as Permission[],
   secrets: SECRETS,
   // What `GET /rag/embedding-models/openrouter?base_url=` answers, per test.
@@ -155,7 +220,8 @@ const state = {
 function serve(embeddingModels: typeof EMBEDDING_MODELS | "refused" = EMBEDDING_MODELS) {
   vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
     if (path === "/secrets") return state.secrets;
-    if (path === "/local-services") return { items: LOCAL_SERVICES, total: LOCAL_SERVICES.length };
+    if (path === "/service-connections")
+      return { items: state.services, total: state.services.length };
     if (path.startsWith("/rag/embedding-models/openrouter?base_url=")) {
       if (state.endpointModels === undefined) throw new Error("not asked in this test");
       return state.endpointModels;
@@ -171,9 +237,11 @@ function serve(embeddingModels: typeof EMBEDDING_MODELS | "refused" = EMBEDDING_
       return {
         organization_id: "org-1",
         role: "builder",
-        is_app_admin: false,
+        is_app_admin: state.appAdmin,
         permissions: state.permissions.map((permission) => ({ permission, scope: "all" })),
       };
+    if (path === "/providers/model-profiles")
+      return { items: state.profiles, total: state.profiles.length };
     if (path === "/providers/catalog")
       return {
         items: [
@@ -183,6 +251,7 @@ function serve(embeddingModels: typeof EMBEDDING_MODELS | "refused" = EMBEDDING_
             secret_kind: "api_key",
             supports_base_url: false,
             keyless: false,
+            any_model: false,
             apis: ["responses", "chat"],
             native_api: "responses",
           },
@@ -208,14 +277,35 @@ function serve(embeddingModels: typeof EMBEDDING_MODELS | "refused" = EMBEDDING_
   });
 }
 
-/** Mount the dialog. Called by each test, so a test can set the caller up first. */
-function show() {
+/**
+ * Turn off what a new base starts with on: pictures and scans read by a model,
+ * which wait for a model to be chosen. Most tests are about something else.
+ */
+async function readWithoutModel() {
+  await userEvent.click(screen.getByRole("switch", { name: "Describe images" }));
+  await userEvent.click(screen.getByRole("switch", { name: "Read scanned pages (OCR)" }));
+}
+
+/**
+ * Mount the dialog. Called by each test, so a test can set the caller up first.
+ * `modelReading` keeps the starting configuration instead of turning it off.
+ */
+async function show({ modelReading = false } = {}) {
   render(<CreateKBDialog open onOpenChange={vi.fn()} />, { wrapper });
+  if (!modelReading) await readWithoutModel();
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
-  state.permissions = [Perm.connectionsManage, Perm.secretsEdit];
+  state.permissions = [
+    Perm.connectionsManage,
+    Perm.modelsManage,
+    Perm.secretsEdit,
+    Perm.secretsCreate,
+  ];
+  state.services = LOCAL_SERVICES;
+  state.appAdmin = false;
+  state.profiles = [];
   state.secrets = SECRETS;
   state.endpointModels = undefined;
   serve();
@@ -224,7 +314,7 @@ beforeEach(() => {
 describe("who can search it", () => {
   it("offers the whole organization by default, and only me as a personal base", async () => {
     // The organization by default (#2072); "only me" is what a personal base was.
-    show();
+    await show();
 
     expect(screen.getByRole("radio", { name: /Everyone/ })).toHaveAttribute("aria-checked", "true");
     await userEvent.click(screen.getByRole("radio", { name: /Only me/ }));
@@ -232,9 +322,148 @@ describe("who can search it", () => {
   });
 });
 
+describe("deployment-wide resource boundaries", () => {
+  it("clears the organization embedding key and offers only deployment connections", async () => {
+    state.appAdmin = true;
+    await show();
+    await embeddingsShown();
+    await userEvent.click(screen.getByLabelText("Key"));
+    await userEvent.click(await screen.findByRole("option", { name: /OpenRouter prod/ }));
+    await userEvent.click(await deploymentWide());
+    expect(screen.queryByLabelText("Key")).toBeNull();
+    expect(screen.queryByRole("radio", { name: /LlamaParse/ })).toBeNull();
+    await userEvent.click(screen.getByLabelText("Embedding provider"));
+    expect(screen.queryByRole("option", { name: "OpenRouter" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "OpenAI" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Amazon Bedrock" })).toBeNull();
+    await userEvent.click(screen.getByRole("option", { name: "Ollama" }));
+    await userEvent.click(screen.getByLabelText("Server"));
+    expect(screen.queryByRole("option", { name: /GPU box/ })).toBeNull();
+    await userEvent.click(await screen.findByRole("option", { name: /Shared Ollama/ }));
+    await userEvent.type(screen.getByLabelText("Name"), "Shared knowledge");
+    vi.mocked(apiClient.post).mockResolvedValue({ id: "created" });
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() =>
+      expect(apiClient.post).toHaveBeenCalledWith(
+        "/kb",
+        expect.objectContaining({
+          scope: "app",
+          embedding_provider: "ollama",
+          embedding_endpoint_id: "ls-2",
+        }),
+      ),
+    );
+    expect(vi.mocked(apiClient.post).mock.calls[0]?.[1]).not.toHaveProperty("embedding_secret_id");
+  });
+
+  it.each(["llamaparse", "liteparse", "docling"] as const)(
+    "clears incompatible %s settings before app creation",
+    async (parser) => {
+      state.appAdmin = true;
+      state.secrets = {
+        items: [
+          ...SECRETS.items,
+          {
+            id: "llama-key",
+            name: "Llama account",
+            hint: "1111",
+            purpose: "llamaparse",
+            kind: "api_key",
+          },
+        ],
+        total: 3,
+      };
+      state.services = [
+        ...LOCAL_SERVICES,
+        ...["org-1", null].map<ServiceConnectionRecord>((organization_id, index) => ({
+          id: `docling-${index}`,
+          organization_id,
+          kind: "document_parser",
+          provider: "docling",
+          name: index === 0 ? "Org Docling" : "Shared Docling",
+          base_url: "http://docling:5001",
+          is_active: true,
+          secret_id: null,
+          requires_key: false,
+          model: null,
+          price_per_million_tokens: null,
+          created_at: "2026-09-01T00:00:00Z",
+          updated_at: null,
+        })),
+      ];
+      await show();
+      await embeddingsShown();
+      const name =
+        parser === "llamaparse" ? /LlamaParse/ : parser === "docling" ? /Docling/ : /LiteParse/;
+      await userEvent.click(screen.getByRole("radio", { name }));
+      await openParsing();
+      if (parser === "llamaparse") {
+        await userEvent.click(screen.getByLabelText("LlamaParse key"));
+        await userEvent.click(await screen.findByRole("option", { name: /Llama account/ }));
+      } else if (parser === "liteparse") {
+        await userEvent.click(screen.getByRole("switch", { name: "Read scanned pages (OCR)" }));
+        await userEvent.click(screen.getByLabelText("OCR server"));
+        await userEvent.click(await screen.findByRole("option", { name: "OCR box" }));
+      } else {
+        await userEvent.click(screen.getByLabelText("Parser server"));
+        await userEvent.click(await screen.findByRole("option", { name: "Org Docling" }));
+      }
+      await userEvent.click(await deploymentWide());
+      if (parser === "docling") {
+        expect(screen.getByLabelText("Parser server")).toHaveTextContent("Choose a server");
+        await userEvent.click(screen.getByLabelText("Parser server"));
+        expect(screen.queryByRole("option", { name: "Org Docling" })).toBeNull();
+        await userEvent.click(await screen.findByRole("option", { name: /Shared Docling/ }));
+      }
+      await userEvent.click(screen.getByLabelText("Server"));
+      await userEvent.click(await screen.findByRole("option", { name: /Shared Ollama/ }));
+      await userEvent.type(screen.getByLabelText("Name"), "App parser");
+      vi.mocked(apiClient.post).mockResolvedValue({ id: "created" });
+      await userEvent.click(screen.getByRole("button", { name: "Create" }));
+      await waitFor(() =>
+        expect(apiClient.post).toHaveBeenCalledWith(
+          "/kb",
+          expect.objectContaining({
+            scope: "app",
+            ...(parser === "llamaparse"
+              ? {}
+              : {
+                  ingestion_config: expect.objectContaining({
+                    pdf_parser: parser,
+                    llamaparse_secret_id: null,
+                    ocr_endpoint_id: null,
+                    parser_connection_id: parser === "docling" ? "docling-1" : null,
+                  }),
+                }),
+          }),
+        ),
+      );
+      if (parser === "llamaparse") {
+        expect(vi.mocked(apiClient.post).mock.calls[0]?.[1]).not.toHaveProperty("ingestion_config");
+      }
+    },
+  );
+
+  it("clears an organization server and does not restore it when returning to organization scope", async () => {
+    state.appAdmin = true;
+    await show();
+    await embeddingsShown();
+    await userEvent.click(screen.getByLabelText("Embedding provider"));
+    await userEvent.click(await screen.findByRole("option", { name: "Ollama" }));
+    await userEvent.click(screen.getByLabelText("Server"));
+    await userEvent.click(await screen.findByRole("option", { name: /GPU box/ }));
+    await userEvent.click(await deploymentWide());
+    expect(screen.getByLabelText("Server")).toHaveTextContent("Choose a server");
+    await userEvent.click(await deploymentWide());
+    expect(screen.getByLabelText("Server")).toHaveTextContent("Choose a server");
+    await userEvent.click(screen.getByLabelText("Server"));
+    expect(await screen.findByRole("option", { name: /GPU box/ })).toBeVisible();
+  });
+});
+
 describe("the embedding key picker", () => {
   it("draws the mark for every key it offers, and its masked tail", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(screen.getByLabelText("Key"));
 
@@ -247,7 +476,7 @@ describe("the embedding key picker", () => {
     // Every collection pays with a vault key of its own. The row that used to
     // read "Deployment key" offered a collection that embedded on a variable
     // the operator set once for everybody, which is what this removed.
-    show();
+    await show();
     await embeddingsShown();
     expect(screen.getByLabelText("Key")).toHaveTextContent("Choose a key");
     await userEvent.click(screen.getByLabelText("Key"));
@@ -256,7 +485,7 @@ describe("the embedding key picker", () => {
   });
 
   it("offers no key that cannot pay for embeddings", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(screen.getByLabelText("Key"));
 
@@ -264,7 +493,7 @@ describe("the embedding key picker", () => {
   });
 
   it("shows the selected key's mark on the closed trigger", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(screen.getByLabelText("Key"));
     await userEvent.click(await screen.findByRole("option", { name: /OpenRouter prod/ }));
@@ -281,25 +510,25 @@ describe("the embedding model picker", () => {
     // Radix select before its options exist writes the value onto a hidden
     // native `<select>` with no matching `<option>`, reads `""` back out of the
     // change event, and hands that to `onValueChange`, which is `setState`.
-    show();
+    await show();
     await embeddingsShown();
 
     expect(await screen.findByLabelText("Model")).toHaveTextContent("text-embedding-3-large");
     expect(screen.queryByText("Loading models…")).toBeNull();
   });
 
-  it("says the list is still loading rather than offering an empty picker", () => {
+  it("says the list is still loading rather than offering an empty picker", async () => {
     // Asserted before the query resolves, which is the state the placeholder is
     // for: no select at all, because one whose value arrives after its options
-    // is the bug above.
-    show();
+    // is the bug above. Nothing else is touched, so the query is still in flight.
+    await show({ modelReading: true });
 
     expect(screen.getByText("Loading models…")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Model")).toBeNull();
+    expect(screen.queryByLabelText("Model", { selector: "#kb-embedding-model" })).toBeNull();
   });
 
   it("draws the mark of the key that pays, beside every model id", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(screen.getByLabelText("Model"));
 
@@ -312,7 +541,7 @@ describe("the embedding model picker", () => {
     // There is no deployment default any more: the first model the provider
     // serves is preselected, and what tells the rows apart is the width the
     // vector column would be created at.
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(screen.getByLabelText("Model"));
 
@@ -332,7 +561,7 @@ describe("choosing the provider", () => {
   });
 
   it("offers only the models the chosen provider serves", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(await screen.findByLabelText("Embedding provider"));
     await userEvent.click(await screen.findByRole("option", { name: "OpenAI" }));
@@ -343,7 +572,7 @@ describe("choosing the provider", () => {
   });
 
   it("offers only the keys that provider will accept", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(await screen.findByLabelText("Embedding provider"));
     await userEvent.click(await screen.findByRole("option", { name: "OpenAI" }));
@@ -353,18 +582,54 @@ describe("choosing the provider", () => {
     expect(screen.queryByRole("option", { name: /OpenRouter prod/ })).toBeNull();
   });
 
+  it("uses the organization's AWS credential for a Bedrock collection", async () => {
+    state.secrets = {
+      items: [
+        ...SECRETS.items,
+        {
+          id: "aws",
+          name: "AWS Frankfurt",
+          hint: "1234",
+          purpose: "bedrock",
+          kind: "aws_credentials",
+        },
+        { id: "wrong", name: "Wrong kind", hint: "5678", purpose: "bedrock", kind: "api_key" },
+      ],
+      total: 4,
+    };
+    await show();
+    await embeddingsShown();
+    await userEvent.click(screen.getByLabelText("Embedding provider"));
+    await userEvent.click(screen.getByRole("option", { name: "Amazon Bedrock" }));
+    await userEvent.click(screen.getByLabelText("Key"));
+    expect(screen.queryByRole("option", { name: /Wrong kind/ })).toBeNull();
+    await userEvent.click(await screen.findByRole("option", { name: /AWS Frankfurt/ }));
+    await userEvent.type(screen.getByLabelText("Name"), "Handbook");
+    vi.mocked(apiClient.post).mockResolvedValue({ id: "created" });
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() =>
+      expect(apiClient.post).toHaveBeenCalledWith(
+        "/kb",
+        expect.objectContaining({
+          embedding_provider: "bedrock",
+          embedding_model: "amazon.titan-embed-text-v2:0",
+          embedding_secret_id: "aws",
+        }),
+      ),
+    );
+  });
+
   it("asks for a server rather than a key on a keyless provider", async () => {
     // The server refuses a key named for an Ollama, so the key select would offer
     // only a mistake. What such a provider needs is an address, and the picker
     // offers the servers registered for it - the organization's and the
     // deployment-wide one, marked - and nothing registered for OCR.
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(await screen.findByLabelText("Embedding provider"));
     await userEvent.click(await screen.findByRole("option", { name: "Ollama" }));
 
     expect(screen.queryByLabelText("Key")).toBeNull();
-    expect(screen.getByText(/Ollama takes no key/)).toBeVisible();
     const server = screen.getByLabelText("Server");
     expect(server).toHaveTextContent("Choose a server");
     await userEvent.click(server);
@@ -374,7 +639,7 @@ describe("choosing the provider", () => {
   });
 
   it("posts a keyless provider with its server and no key", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(await screen.findByLabelText("Embedding provider"));
     await userEvent.click(await screen.findByRole("option", { name: "Ollama" }));
@@ -408,7 +673,7 @@ describe("choosing the provider", () => {
         },
       }),
     );
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(await screen.findByLabelText("Embedding provider"));
     await userEvent.click(await screen.findByRole("option", { name: "Ollama" }));
@@ -421,7 +686,7 @@ describe("choosing the provider", () => {
   });
 
   it("forgets a server chosen for the provider being left behind", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(await screen.findByLabelText("Embedding provider"));
     await userEvent.click(await screen.findByRole("option", { name: "Ollama" }));
@@ -439,7 +704,7 @@ describe("choosing the provider", () => {
     // A key is a key for a provider: an OpenRouter key sent to OpenAI's address
     // is refused after it has already arrived. Moving the provider empties the
     // key select rather than carrying the wrong key over to be refused on save.
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(screen.getByLabelText("Key"));
     await userEvent.click(await screen.findByRole("option", { name: /OpenRouter prod/ }));
@@ -464,7 +729,7 @@ describe("choosing the provider", () => {
         },
       }),
     );
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.type(screen.getByLabelText("Name"), "Handbook");
     await userEvent.click(screen.getByRole("button", { name: "Create" }));
@@ -473,7 +738,7 @@ describe("choosing the provider", () => {
   });
 
   it("posts the provider, its key and the model the provider serves", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(await screen.findByLabelText("Embedding provider"));
     await userEvent.click(await screen.findByRole("option", { name: "OpenAI" }));
@@ -503,16 +768,21 @@ describe("choosing the provider", () => {
  * being made at its width, so it is the one choice here nobody can revisit.
  */
 describe("when the embedding model list cannot be read", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     // The same dialog against a refused list. `serve` is called again because
     // the suite-wide `beforeEach` has already answered everything; `show` is
     // called here rather than per test, since every test in this block wants
     // the same refused mount.
     cleanup();
     vi.clearAllMocks();
-    state.permissions = [Perm.connectionsManage, Perm.secretsEdit];
+    state.permissions = [
+      Perm.connectionsManage,
+      Perm.modelsManage,
+      Perm.secretsEdit,
+      Perm.secretsCreate,
+    ];
     serve("refused");
-    show();
+    await show();
   });
 
   it("says the list was refused rather than that it is still coming", async () => {
@@ -547,7 +817,7 @@ describe("the two keys this dialog can store", () => {
    */
 
   it("names each of them, so neither of them is just 'a key'", async () => {
-    show();
+    await show();
     await embeddingsShown();
     await openParsing();
     await userEvent.click(screen.getByLabelText("Describe images"));
@@ -566,8 +836,8 @@ describe("the two keys this dialog can store", () => {
     // `collections:edit` is what opens this dialog; storing the embedding key is
     // `secrets:edit`, and a member holding the first and not the second was shown
     // both forms and refused by `POST /secrets` after pasting a key in (#361).
-    state.permissions = [Perm.connectionsManage];
-    show();
+    state.permissions = [Perm.connectionsManage, Perm.modelsManage];
+    await show();
     await embeddingsShown();
     await openParsing();
     await userEvent.click(screen.getByLabelText("Describe images"));
@@ -583,16 +853,95 @@ describe("the two keys this dialog can store", () => {
   });
 });
 
+describe("pictures and scans read by a model", () => {
+  const VISION: ModelProfile = {
+    id: "p-vision",
+    label: "Vision",
+    provider: "openai",
+    model: "gpt-4.1",
+    secret_id: "s-1",
+    params: {},
+    fallback_profile_ids: [],
+  };
+
+  it("start on, and say what Create waits for until a model is chosen", async () => {
+    // A base that skips them leaves a diagram's labels and a scan's words out of
+    // the index; but no profile says it reads images, so the model is asked for.
+    state.profiles = [VISION];
+    await show({ modelReading: true });
+    await embeddingsShown();
+    await userEvent.type(screen.getByLabelText("Name"), "Manuals");
+
+    expect(screen.getByRole("switch", { name: "Describe images" })).toBeChecked();
+    expect(screen.getByRole("switch", { name: "Read scanned pages (OCR)" })).toBeChecked();
+    expect(
+      screen.getByText("Choose the model that reads pictures and scans, or turn both off."),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
+  });
+
+  it("send both and the model once one is chosen", async () => {
+    state.profiles = [VISION];
+    await show({ modelReading: true });
+    await embeddingsShown();
+    await userEvent.type(screen.getByLabelText("Name"), "Manuals");
+    await userEvent.click(await screen.findByText(/^Use a saved model/));
+    await userEvent.click(
+      within(await screen.findByRole("radiogroup", { name: "Model" })).getByRole("radio", {
+        name: /Vision/,
+      }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalled());
+    const body = vi.mocked(apiClient.post).mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(body.ingestion_config).toMatchObject({
+      ocr: true,
+      describe_images: true,
+      image_description: { model_profile_id: "p-vision" },
+    });
+  });
+
+  it("send no configuration once both are turned off", async () => {
+    // Off is what the API does with no configuration, so nothing was chosen.
+    await show();
+    await embeddingsShown();
+    await userEvent.type(screen.getByLabelText("Name"), "Text only");
+
+    expect(
+      screen.queryByText("Choose the model that reads pictures and scans, or turn both off."),
+    ).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalled());
+    expect(vi.mocked(apiClient.post).mock.calls[0]?.[1]).not.toHaveProperty("ingestion_config");
+  });
+});
+
 describe("the image-description prompt", () => {
+  it("sits outside the parsing details, where a billed model call is seen", async () => {
+    // Every picture described, and every scan PyMuPDF reads, is a call billed
+    // to the model's key: that choice is on the dialog, not folded away.
+    await show();
+    await embeddingsShown();
+
+    expect(screen.getByRole("button", { name: "Chunking and parsing details" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await userEvent.click(screen.getByLabelText("Describe images"));
+    expect(await screen.findByRole("button", { name: "Model settings" })).toBeVisible();
+  });
+
   it("is a markdown editor in this dialog too, not a bare textarea", async () => {
     // The regression that matters: the field is easy to swap back, and it is a
     // model prompt several sentences long - the same control the Builder uses
-    // for an agent's instructions (#940). `IngestionSettings` is embedded whole
-    // here, so this dialog and the standalone one get it or neither does.
-    show();
+    // for an agent's instructions (#940). `ModelReadingSettings` is shared, so
+    // this dialog and the standalone one get it or neither does.
+    await show();
     await embeddingsShown();
-    await openParsing();
     await userEvent.click(screen.getByLabelText("Describe images"));
+    await userEvent.click(await screen.findByRole("button", { name: "Model settings" }));
 
     const prompt = await screen.findByLabelText("Prompt");
     expect(prompt).toBeVisible();
@@ -606,10 +955,10 @@ describe("the image-description prompt", () => {
   it("still caps what can be typed at the length the API enforces", async () => {
     // Swapping the control must not drop the bound: a field the server refuses
     // should not let somebody write past it and find out on submit.
-    show();
+    await show();
     await embeddingsShown();
-    await openParsing();
     await userEvent.click(screen.getByLabelText("Describe images"));
+    await userEvent.click(await screen.findByRole("button", { name: "Model settings" }));
 
     expect(await screen.findByLabelText("Prompt")).toHaveAttribute(
       "maxlength",
@@ -632,13 +981,14 @@ describe("a custom OpenRouter endpoint", () => {
       models: [{ model: "mistralai/mistral-embed-2312", dim: 1024 }],
       source: "live",
     };
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.type(screen.getByLabelText("Endpoint"), EU);
+    // The endpoint's answer replaces the catalog, so its one model is preselected.
+    await waitFor(() =>
+      expect(screen.getByLabelText("Model")).toHaveTextContent("mistralai/mistral-embed-2312"),
+    );
 
-    expect(
-      await screen.findByText("Only the models this endpoint serves are listed."),
-    ).toBeInTheDocument();
     await userEvent.click(screen.getByLabelText("Model"));
     expect(
       await screen.findByRole("option", { name: /mistralai\/mistral-embed-2312/ }),
@@ -662,7 +1012,7 @@ describe("a custom OpenRouter endpoint", () => {
 
   it("says when the endpoint serves none of the models on offer", async () => {
     state.endpointModels = { provider: "openrouter", models: [], source: "live" };
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.type(screen.getByLabelText("Endpoint"), EU);
 
@@ -677,7 +1027,7 @@ describe("a custom OpenRouter endpoint", () => {
       models: EMBEDDING_MODELS.providers[0]!.models,
       source: "curated",
     };
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.type(screen.getByLabelText("Endpoint"), EU);
 
@@ -688,7 +1038,7 @@ describe("a custom OpenRouter endpoint", () => {
 
   it("does not ask an endpoint for a caller who may not set one", async () => {
     state.permissions = [Perm.secretsEdit];
-    show();
+    await show();
     await embeddingsShown();
 
     expect(screen.queryByLabelText("Endpoint")).toBeNull();
@@ -717,7 +1067,7 @@ describe("a custom OpenRouter endpoint", () => {
         },
       }),
     );
-    show();
+    await show();
     await embeddingsShown();
     await userEvent.click(screen.getByLabelText("Key"));
     await userEvent.click(await screen.findByRole("option", { name: /OpenRouter prod/ }));
@@ -729,5 +1079,111 @@ describe("a custom OpenRouter endpoint", () => {
         "This endpoint does not serve the embedding model 'text-embedding-3-large'.",
       ),
     ).toBeInTheDocument();
+  });
+});
+
+/**
+ * A custom OpenAI-compatible endpoint serves whatever model it names, so nothing
+ * here can be trusted until the exact endpoint and model have been tested.
+ */
+describe("a custom OpenAI-compatible provider", () => {
+  const PASSED = {
+    passed: true,
+    outcome: "passed",
+    dim: 1024,
+    calls: 1,
+    knowledge_bases: [],
+    probe_token: "tok",
+    expires_at: "2026-11-25T12:10:00Z",
+  };
+
+  async function chooseCustom() {
+    await show();
+    await embeddingsShown();
+    await userEvent.click(await screen.findByLabelText("Embedding provider"));
+    await userEvent.click(
+      await screen.findByRole("option", { name: /Custom \(OpenAI-compatible\)/ }),
+    );
+  }
+
+  async function fillTheForm() {
+    await userEvent.type(screen.getByLabelText("Name"), "Handbook");
+    await userEvent.click(screen.getByLabelText("Server"));
+    await userEvent.click(await screen.findByRole("option", { name: /Corp gateway/ }));
+    await userEvent.type(screen.getByLabelText("Model"), "corp-embed");
+  }
+
+  it("offers Custom (OpenAI-compatible) last with a free-text model", async () => {
+    await show();
+    await embeddingsShown();
+    await userEvent.click(await screen.findByLabelText("Embedding provider"));
+    const options = await screen.findAllByRole("option");
+    expect(options.at(-1)).toHaveTextContent("Custom (OpenAI-compatible)");
+    await userEvent.click(options.at(-1)!);
+
+    expect(screen.getByLabelText("Model").tagName).toBe("INPUT");
+    expect(screen.queryByLabelText("Key")).toBeNull();
+    await userEvent.click(screen.getByLabelText("Server"));
+    expect(await screen.findByRole("option", { name: /Corp gateway/ })).toBeVisible();
+    expect(screen.queryByRole("option", { name: /GPU box/ })).toBeNull();
+  });
+
+  it("registers a gateway inline without letting the kind or style change", async () => {
+    await chooseCustom();
+    await userEvent.click(screen.getByRole("button", { name: "Add server" }));
+
+    const dialogs = screen.getAllByRole("dialog");
+    const inline = dialogs[dialogs.length - 1]!;
+    expect(inline.querySelector("#service-connection-kind")).toBeDisabled();
+    expect(inline.querySelector("#service-connection-style")).toBeDisabled();
+  });
+
+  it("creates a custom knowledge base only after a passing test, with its token", async () => {
+    vi.mocked(apiClient.post).mockResolvedValueOnce(PASSED);
+    await chooseCustom();
+    await fillTheForm();
+    expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
+    expect(screen.getByText(/Up to 1 embedding call.*keyed calls count toward/)).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "Test" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Create" })).toBeEnabled());
+    expect(apiClient.post).toHaveBeenCalledWith("/kb/embedding-probe", {
+      embedding_endpoint_id: "conn-1",
+      embedding_model: "corp-embed",
+      scope: "org",
+    });
+
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(apiClient.post).mock.calls[1]?.[0]).toBe("/kb");
+    expect(vi.mocked(apiClient.post).mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({
+        embedding_provider: "openai_compatible",
+        embedding_endpoint_id: "conn-1",
+        embedding_model: "corp-embed",
+        probe_token: "tok",
+      }),
+    );
+  });
+
+  it("shows the measured width from the test", async () => {
+    vi.mocked(apiClient.post).mockResolvedValueOnce(PASSED);
+    await chooseCustom();
+    await fillTheForm();
+    await userEvent.click(screen.getByRole("button", { name: "Test" }));
+
+    expect(await screen.findByText("Measured width: 1,024 dimensions")).toBeVisible();
+  });
+
+  it("blocks Create again when the model text changes after the test", async () => {
+    vi.mocked(apiClient.post).mockResolvedValueOnce(PASSED);
+    await chooseCustom();
+    await fillTheForm();
+    await userEvent.click(screen.getByRole("button", { name: "Test" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Create" })).toBeEnabled());
+
+    await userEvent.type(screen.getByLabelText("Model"), "-v2");
+
+    expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
   });
 });

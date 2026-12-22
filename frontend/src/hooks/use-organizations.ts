@@ -1,5 +1,7 @@
 "use client";
 
+import type { CurrencyAmount } from "@/lib/money";
+
 import { useCallback, useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslations } from "next-intl";
@@ -11,6 +13,7 @@ import { qk } from "@/lib/query-keys";
 import { useOrgStore } from "@/stores";
 import { useUnsavedChangesStore } from "@/stores/unsaved-changes-store";
 import type {
+  AttachmentReaderKind,
   Organization,
   OrganizationList,
   CreateOrganizationInput,
@@ -158,14 +161,19 @@ export function useOrganizations() {
    * This used to swallow the error and toast "Failed to create organization",
    * which discarded the server's account of what was wrong - a name that is
    * too short, a slug already in use - and left nothing to put beside a field.
+   * `announce: false` leaves the success toast to a caller that says so itself,
+   * as the setup conversation does in its next turn.
    */
   const createOrg = useCallback(
-    async (input: CreateOrganizationInput): Promise<Organization> => {
+    async (
+      input: CreateOrganizationInput,
+      { announce = true }: { announce?: boolean } = {},
+    ): Promise<Organization> => {
       const org = await apiClient.post<Organization>("/orgs", input);
       writeCache((prev) => [...prev, org]);
       // The deployment default-workspace picker may already be open in onboarding.
       void queryClient.invalidateQueries({ queryKey: qk.admin.organizations({}) });
-      toast.success(t("created"));
+      if (announce) toast.success(t("created"));
       return org;
     },
     [writeCache, t, queryClient],
@@ -202,9 +210,14 @@ export function useOrganizations() {
    * "remove the limit".
    */
   const setMonthlyBudget = useCallback(
-    async (id: string, limitUsd: number | null): Promise<Organization> => {
+    async (
+      id: string,
+      limitUsd: string | number | null,
+      monetaryInputs?: Record<string, CurrencyAmount>,
+    ): Promise<Organization> => {
       const updated = await apiClient.patch<Organization>(`/orgs/${id}`, {
         monthly_budget_usd: limitUsd,
+        ...(monetaryInputs ? { monetary_inputs: monetaryInputs } : {}),
       });
       writeCache((prev) => prev.map((o) => (o.id === id ? updated : o)));
       return updated;
@@ -243,12 +256,59 @@ export function useOrganizations() {
     [writeCache],
   );
 
+  const setMaxAgentsPerChat = useCallback(
+    async (id: string, limit: number): Promise<Organization> => {
+      const updated = await apiClient.patch<Organization>(`/orgs/${id}`, {
+        max_agents_per_chat: limit,
+      });
+      writeCache((prev) => prev.map((o) => (o.id === id ? updated : o)));
+      return updated;
+    },
+    [writeCache],
+  );
+
+  const setAttachmentReader = useCallback(
+    async (
+      id: string,
+      reader: AttachmentReaderKind,
+      connectionId: string | null,
+    ): Promise<Organization> => {
+      const updated = await apiClient.patch<Organization>(`/orgs/${id}`, {
+        attachment_reader: reader,
+        ...(reader === "connection" ? { attachment_reader_connection_id: connectionId } : {}),
+      });
+      writeCache((prev) => prev.map((o) => (o.id === id ? updated : o)));
+      return updated;
+    },
+    [writeCache],
+  );
+
+  const setRoutinesMayTrustAgent = useCallback(
+    async (id: string, allowed: boolean): Promise<Organization> => {
+      const updated = await apiClient.patch<Organization>(`/orgs/${id}`, {
+        routines_may_trust_agent: allowed,
+      });
+      writeCache((prev) => prev.map((o) => (o.id === id ? updated : o)));
+      return updated;
+    },
+    [writeCache],
+  );
+
   const setPublicAttribution = useCallback(
     async (id: string, enabled: boolean): Promise<Organization> => {
       const updated = await apiClient.patch<Organization>(`/orgs/${id}`, {
         public_agenticos_attribution: enabled,
       });
       writeCache((prev) => prev.map((o) => (o.id === id ? updated : o)));
+      return updated;
+    },
+    [writeCache],
+  );
+
+  const setMfaPolicy = useCallback(
+    async (id: string, required: boolean) => {
+      const updated = await apiClient.patch<Organization>(`/orgs/${id}`, { require_mfa: required });
+      writeCache((prev) => prev.map((org) => (org.id === id ? updated : org)));
       return updated;
     },
     [writeCache],
@@ -327,8 +387,12 @@ export function useOrganizations() {
     setProactivity,
     setWelcomeDm,
     setChatApprovalWaiver,
+    setMaxAgentsPerChat,
+    setAttachmentReader,
+    setRoutinesMayTrustAgent,
     setPublicAttribution,
     setPublicLiveData,
+    setMfaPolicy,
     setVoiceSettings,
     deleteOrg,
     switchOrg,

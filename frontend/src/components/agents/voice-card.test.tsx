@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render as renderBase, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -60,9 +60,18 @@ function model(id: string) {
   return { id, name: id, description: "" };
 }
 
-function mount(value: SpeechToTextSpec | null = null) {
+/** Provider dictation on and nothing else chosen: what the pair fields need to show. */
+const ON: SpeechToTextSpec = {
+  provider: null,
+  model: null,
+  language: null,
+  secret_id: null,
+  dictation: true,
+};
+
+function mount(value: SpeechToTextSpec | null = ON) {
   const onChange = vi.fn();
-  render(<VoiceCard value={value} onChange={onChange} />);
+  renderEditor(<VoiceCard value={value} onChange={onChange} />);
   return { onChange };
 }
 
@@ -86,7 +95,7 @@ beforeEach(() => {
 });
 
 function pair(provider: string, modelId: string, language: string | null = null) {
-  return { provider, model: modelId, language, secret_id: `key-${provider}`, dictation: false };
+  return { provider, model: modelId, language, secret_id: `key-${provider}`, dictation: true };
 }
 
 describe("the agent's Voice card", () => {
@@ -126,7 +135,7 @@ describe("the agent's Voice card", () => {
       model: "whisper-large-v3",
       language: null,
       secret_id: null,
-      dictation: false,
+      dictation: true,
     });
     expect(Object.keys(onChange.mock.calls[0]![0])).toEqual([
       "provider",
@@ -163,7 +172,7 @@ describe("the agent's Voice card", () => {
       model: "whisper-1",
       language: null,
       secret_id: null,
-      dictation: false,
+      dictation: true,
     });
   });
 
@@ -179,7 +188,7 @@ describe("the agent's Voice card", () => {
       model: "whisper-1",
       language: "pl",
       secret_id: null,
-      dictation: false,
+      dictation: true,
     });
   });
 
@@ -203,16 +212,16 @@ describe("the agent's Voice card", () => {
       model: null,
       language: "pl",
       secret_id: null,
-      dictation: false,
+      dictation: true,
     });
   });
 
-  it("returns to inherit as no block at all, key and all", async () => {
+  it("returns to inherit keeping only the switch, key and all dropped", async () => {
     const { onChange } = mount(pair("groq", "whisper-large-v3"));
 
     await userEvent.click(screen.getByRole("radio", { name: "Organization's" }));
 
-    expect(onChange).toHaveBeenCalledWith(null);
+    expect(onChange).toHaveBeenCalledWith(ON);
   });
 
   it("keeps a pinned language when the pair goes back to inherit", async () => {
@@ -225,23 +234,23 @@ describe("the agent's Voice card", () => {
       model: null,
       language: "pl",
       secret_id: null,
-      dictation: false,
+      dictation: true,
     });
   });
 
-  it("inheriting the language back clears the block", async () => {
+  it("inheriting the language back leaves only the switch", async () => {
     const { onChange } = mount({
       provider: null,
       model: null,
       language: "pl",
       secret_id: null,
-      dictation: false,
+      dictation: true,
     });
 
     await userEvent.click(screen.getByLabelText("Language"));
     await userEvent.click(screen.getByRole("option", { name: "Inherit (English)" }));
 
-    expect(onChange).toHaveBeenCalledWith(null);
+    expect(onChange).toHaveBeenCalledWith(ON);
   });
 
   it("says inheriting from an organization with no language is auto-detect", () => {
@@ -251,15 +260,17 @@ describe("the agent's Voice card", () => {
     expect(screen.getByLabelText("Language")).toHaveTextContent("Inherit (auto-detect)");
   });
 
-  it("says the provider reaches only channel bots while the Dictation switch is off", () => {
-    mount();
+  it("shows no provider or model while the Dictation switch is off", () => {
+    mount(null);
 
     expect(screen.getByRole("switch", { name: "Transcribe with a provider" })).not.toBeChecked();
-    expect(screen.getByText(/only changes how voice notes/)).toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "This agent's own" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Provider")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Language")).toBeInTheDocument();
   });
 
   it("switches provider dictation on, written as a block of its own", async () => {
-    const { onChange } = mount();
+    const { onChange } = mount(null);
 
     await userEvent.click(screen.getByRole("switch", { name: "Transcribe with a provider" }));
 
@@ -314,7 +325,7 @@ describe("the agent's Voice card", () => {
       model: "whisper-1",
       language: null,
       secret_id: null,
-      dictation: false,
+      dictation: true,
     });
   });
 
@@ -324,7 +335,7 @@ describe("the agent's Voice card", () => {
       model: "whisper-1",
       language: null,
       secret_id: null,
-      dictation: false,
+      dictation: true,
     });
     expect(screen.getByRole("radio", { name: "This agent's own" })).toHaveAttribute(
       "aria-checked",
@@ -334,7 +345,7 @@ describe("the agent's Voice card", () => {
   });
 
   it("offers the key once a provider is chosen, before its model is", () => {
-    mount({ provider: "groq", model: null, language: null, secret_id: null, dictation: false });
+    mount({ provider: "groq", model: null, language: null, secret_id: null, dictation: true });
     expect(screen.getByRole("button", { name: "choose key" })).toBeInTheDocument();
   });
 
@@ -362,7 +373,7 @@ describe("the agent's Voice card", () => {
   });
 
   it("is read-only for a caller who may not edit the agent", () => {
-    render(<VoiceCard value={null} onChange={vi.fn()} disabled />);
+    renderEditor(<VoiceCard value={ON} onChange={vi.fn()} disabled />);
 
     expect(screen.getByRole("radio", { name: "This agent's own" })).toBeDisabled();
     expect(screen.getByLabelText("Language")).toBeDisabled();
@@ -375,46 +386,113 @@ describe("the agent's Voice card", () => {
       hasGuardrails: false,
     };
 
-    it("are not offered where the page does not ask for them", () => {
+    it("shows dictation without offering unconfigured call controls or tabs", () => {
       mount();
-      expect(screen.queryByRole("tab", { name: "Voice calls" })).toBeNull();
-      expect(screen.getByRole("tab", { name: "Dictation" })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      );
+      expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "Voice calls" })).not.toBeInTheDocument();
+      expect(screen.getByRole("region", { name: "Dictation" })).toBeVisible();
     });
-
-    it("open on their own tab, apart from dictation", async () => {
-      render(<VoiceCard value={null} onChange={vi.fn()} conversation={conversation} disabled />);
-      expect(screen.getByRole("tab", { name: "Voice calls" })).toHaveAttribute(
-        "aria-selected",
-        "true",
+    it("lists calls and dictation together with read-only controls", () => {
+      renderEditor(
+        <VoiceCard value={null} onChange={vi.fn()} conversation={conversation} disabled />,
       );
+      expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+      const calls = screen.getByRole("region", { name: "Voice calls" });
+      const dictation = screen.getByRole("region", { name: "Dictation" });
+      expect(calls).toBeVisible();
+      expect(dictation).toBeVisible();
+      expect(
+        calls.compareDocumentPosition(dictation) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
       expect(screen.getByTestId("voice-conversation-fields")).toHaveTextContent("disabled true");
-      // Dictation's settings are on the other tab, not stacked beneath.
-      expect(screen.queryByLabelText("Language")).toBeNull();
-      await userEvent.click(screen.getByRole("tab", { name: "Dictation" }));
-      expect(screen.getByLabelText("Language")).toBeInTheDocument();
+      expect(screen.getByLabelText("Language")).toBeDisabled();
+      expect(screen.getByRole("switch", { name: "Transcribe with a provider" })).toBeDisabled();
     });
-
-    it("open on Calls for the call button's link", () => {
-      window.history.replaceState({}, "", "/agents/a1#agent-voice");
-      render(<VoiceCard value={null} onChange={vi.fn()} conversation={conversation} />);
-      expect(screen.getByRole("tab", { name: "Voice calls" })).toHaveAttribute(
-        "aria-selected",
-        "true",
+    it("keeps the language editable with dictation off", async () => {
+      const onChange = vi.fn();
+      renderEditor(<VoiceCard value={null} onChange={onChange} conversation={conversation} />);
+      expect(screen.getByRole("switch", { name: "Transcribe with a provider" })).not.toBeChecked();
+      await userEvent.click(screen.getByLabelText("Language"));
+      await userEvent.click(screen.getByRole("option", { name: "Polish (pl)" }));
+      expect(onChange).toHaveBeenCalledWith({
+        provider: null,
+        model: null,
+        secret_id: null,
+        language: "pl",
+        dictation: false,
+      });
+      expect(screen.getByRole("region", { name: "Voice calls" })).toBeVisible();
+    });
+    it("keeps Voice collapsed with a readable summary until asked", () => {
+      renderBase(
+        <VoiceCard collapsible value={null} onChange={vi.fn()} conversation={conversation} />,
       );
-      window.history.replaceState({}, "", "/");
+      const summary = screen.getByText("Calls off · Dictation off");
+      expect(summary).toBeVisible();
+      expect(summary.closest("details")).not.toHaveAttribute("open");
+      expect(screen.getByText("Voice calls")).not.toBeVisible();
+      expect(screen.getByText("Dictation")).not.toBeVisible();
     });
-
-    it("give way to the Dictation tab for a link to the dictation setup", () => {
-      window.history.replaceState({}, "", "/agents/a1#agent-voice-dictation");
-      render(<VoiceCard value={null} onChange={vi.fn()} conversation={conversation} />);
-      expect(screen.getByRole("tab", { name: "Dictation" })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      );
-      window.history.replaceState({}, "", "/");
-    });
+    it.each(["agent-voice", "agent-voice-dictation"])(
+      "opens the matching content for #%s",
+      (anchor) => {
+        window.history.replaceState({}, "", `/agents/a1#${anchor}`);
+        renderBase(
+          <VoiceCard collapsible value={null} onChange={vi.fn()} conversation={conversation} />,
+        );
+        const target = document.getElementById(anchor);
+        expect(target).not.toBeNull();
+        expect(target?.closest("details") ?? target?.querySelector("details")).toHaveAttribute(
+          "open",
+        );
+        expect(screen.getByRole("region", { name: "Voice calls" })).toBeVisible();
+        expect(screen.getByRole("region", { name: "Dictation" })).toBeVisible();
+        if (anchor === "agent-voice-dictation") {
+          expect(target).toBe(screen.getByRole("region", { name: "Dictation" }));
+          expect(target).toContainElement(screen.getByLabelText("Language"));
+        }
+        window.history.replaceState({}, "", "/");
+      },
+    );
   });
+});
+
+/** Existing editing cases open the same native section a person opens first. */
+function renderEditor(...args: Parameters<typeof renderBase>) {
+  const view = renderBase(...args);
+  for (const summary of view.container.querySelectorAll<HTMLElement>(
+    "details[data-focus-frame] > summary",
+  )) {
+    fireEvent.click(summary);
+  }
+  return view;
+}
+
+it("summarizes enabled calls and dictation without expanding their fields", () => {
+  renderBase(
+    <VoiceCard
+      collapsible
+      value={{ provider: null, model: null, language: null, secret_id: null, dictation: true }}
+      onChange={vi.fn()}
+      conversation={{
+        value: {
+          provider: "openai",
+          model: "voice-model",
+          deployment: null,
+          base_model: null,
+          secret_id: null,
+          voice: null,
+          language: null,
+          max_call_seconds: null,
+          voice_note: null,
+        },
+        onChange: vi.fn(),
+        hasGuardrails: false,
+      }}
+    />,
+  );
+  expect(screen.getByText("Calls on · Dictation on")).toBeVisible();
+  expect(screen.getByText("Calls on · Dictation on").closest("details")).not.toHaveAttribute(
+    "open",
+  );
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { type CSSProperties, useMemo, useState } from "react";
+import { type CSSProperties, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { ChevronDown, ChevronRight, LayoutGrid, MessageSquarePlus } from "lucide-react";
@@ -12,8 +12,9 @@ import { useStart } from "@/hooks/use-start";
 import { useSuggestions } from "@/hooks/use-suggestions";
 import { DashboardEditor } from "@/components/dashboard/dashboard-editor";
 import { DashboardPresetMenu } from "@/components/dashboard/dashboard-preset-menu";
-import { FilterRow } from "@/components/dashboard/filter-row";
-import { MeHeader } from "@/components/dashboard/me-header";
+import { PeriodControl } from "@/components/dashboard/period-control";
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
+import { DashboardHeader, MeHeader } from "@/components/dashboard/me-header";
 import { MeOpening } from "@/components/dashboard/me-opening";
 import { PageHeader } from "@/components/dashboard/page-header";
 import { DiscoverTips } from "@/components/dashboard/discover-tips";
@@ -22,9 +23,18 @@ import { StartChecklist } from "@/components/dashboard/start-checklist";
 import { ViewSwitcher } from "@/components/dashboard/view-switcher";
 import { WIDGET_COMPONENTS } from "@/components/dashboard/widgets";
 import { MySummaryWidget } from "@/components/dashboard/widgets/my-summary";
+import { RECENT_VISUALS_SHOWN } from "@/components/dashboard/widgets/recent-visuals";
+import { useRecentVisuals } from "@/hooks/use-recent-visuals";
 import { Button } from "@/components/ui";
-import { EmptyState } from "@/components/states";
-import { useDashboardLayout, useDashboardPresets, useGroups, usePermissions } from "@/hooks";
+import { useConsolePresentation } from "@/components/settings/console-experience-provider";
+import { ErrorState, EmptyState } from "@/components/states";
+import {
+  useDashboardLayout,
+  useDashboardPresets,
+  useGroups,
+  usePermissions,
+  useUsageStats,
+} from "@/hooks";
 import type { DashboardPreset } from "@/lib/dashboard-preset-api";
 import { useOrgStore } from "@/stores";
 import {
@@ -54,16 +64,12 @@ import {
   type Period,
 } from "@/lib/dashboard/period";
 import { BAND_GAP, HEADING_GAP } from "@/lib/dashboard/system";
-import {
-  applySectionsFilter,
-  formatSectionsParam,
-  parseSectionsParam,
-  sectionLabel,
-} from "@/lib/dashboard/sections";
+import { sectionLabel } from "@/lib/dashboard/sections";
 import { accentDecoration, isAccentColour, WIDGETS } from "@/lib/dashboard/registry";
 import { ROUTES } from "@/lib/constants";
 import { cn, setUrlParam } from "@/lib/utils";
 import { Perm } from "@/types/permissions";
+import styles from "./dashboard.module.css";
 
 /**
  * The role-aware dashboard, now arrangeable. Three layers decide what renders,
@@ -83,14 +89,34 @@ import { Perm } from "@/types/permissions";
  */
 export default function DashboardPage() {
   const t = useTranslations("dashboard");
+  const common = useTranslations("common");
+  const tNav = useTranslations("nav");
+  const phone = usePhoneLayout();
   const { can, role, isAppAdmin, isLoading } = usePermissions();
-  const { storedEntries, isLoading: layoutLoading, save, reset } = useDashboardLayout();
-  const { presets, savePreset, removePreset } = useDashboardPresets();
+  const {
+    storedEntries,
+    isLoading: layoutLoading,
+    error: layoutError,
+    refetch: retryLayout,
+    save,
+    reset,
+  } = useDashboardLayout();
+  const presentation = useConsolePresentation();
+  const sourceEntries = storedEntries ?? presentation.dashboardDefault ?? null;
+  const configuredHome = presentation.dashboardDefault != null;
   const searchParams = useSearchParams();
   const periodParam = searchParams.get("period");
   const period = useMemo(() => parsePeriodParam(periodParam), [periodParam]);
-  const sectionsParam = searchParams.get("sections");
   const [editing, setEditing] = useState(false);
+  const [animatedPanel, setAnimatedPanel] = useState<{
+    key: string;
+    direction: "forward" | "back";
+  } | null>(null);
+  useEffect(() => {
+    const restore = () => setAnimatedPanel(null);
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
   // Whether edit mode opened on a blank grid ("New blank layout") rather than on
   // the current arrangement. Composing from nothing and saving under a name is
   // how a person builds a preset that shares no cards with what they see today.
@@ -103,18 +129,30 @@ export default function DashboardPage() {
   // different one. A new `storedEntries` identity is exactly that renumbering, so
   // reset the map with it — during render, the pattern React recommends over an
   // effect for state that follows a changing value.
-  const [overridesFor, setOverridesFor] = useState(storedEntries);
-  if (overridesFor !== storedEntries) {
-    setOverridesFor(storedEntries);
+  const [overridesFor, setOverridesFor] = useState(sourceEntries);
+  if (overridesFor !== sourceEntries) {
+    setOverridesFor(sourceEntries);
     setCollapseOverrides({});
   }
   const activeOrgId = useOrgStore((state) => state.activeOrgId);
   const { groups, isLoading: groupsLoading } = useGroups(activeOrgId ?? "");
   const viewParam = searchParams.get("view");
+  const { presets, savePreset, removePreset } = useDashboardPresets(viewParam === "org");
   const groupParam = searchParams.get("group");
-  const personal = viewParam === null || viewParam === "me";
+  const personal = (viewParam === null && !configuredHome) || viewParam === "me";
   const start = useStart(personal);
   const briefing = useSuggestions(personal && can(Perm.agentsRun));
+  // The same question the summary card asks, so it is one request: a person
+  // with nothing run yet sees what the product does before empty figures.
+  const own = useUsageStats(
+    { from: period.from, to: period.to },
+    { scope: "own", enabled: personal && can(Perm.agentsRun) },
+  );
+  const nothingRunYet = own.usage !== null && own.usage.total_runs === 0;
+  // The same question the Recent visuals card asks. Until something has been
+  // drawn the card is left out: empty, it was 600px saying so at the foot of Me.
+  const visuals = useRecentVisuals(RECENT_VISUALS_SHOWN, personal);
+  const noVisuals = !visuals.error && visuals.visuals.length === 0;
   const openingLoading =
     personal &&
     ((activeOrgId !== null && start.isLoading) || (can(Perm.agentsRun) && briefing.isLoading));
@@ -126,10 +164,32 @@ export default function DashboardPage() {
   // A link to a group's view waits for the groups too: deciding without them
   // would open the organization's view for a moment and ask all of its
   // questions unnarrowed before the group arrived.
-  if (isLoading || layoutLoading || (viewParam === "group" && groupsLoading)) {
+  // Retain the header instance so resolving the layout does not close page help.
+  if (layoutError || presentation.problem)
+    return (
+      <ErrorState
+        cta={{
+          label: common("retry"),
+          onClick: () => {
+            retryLayout();
+            if (presentation.problem) presentation.retry();
+          },
+        }}
+      />
+    );
+  if (
+    isLoading ||
+    layoutLoading ||
+    presentation.pending ||
+    (viewParam === "group" && groupsLoading)
+  ) {
     return (
       <div className="space-y-4">
-        <PageHeader title={t("title")} />
+        {personal ? (
+          <MeHeader period={period} canRun={!isLoading && can(Perm.agentsRun)} />
+        ) : (
+          <DashboardHeader description={t("views.me.description")} />
+        )}
         <div className="flex min-h-56 items-center justify-center">
           <div role="status" aria-busy="true" aria-label={t("states.loading")}>
             <Spinner className="text-muted-foreground size-5" aria-hidden />
@@ -147,22 +207,23 @@ export default function DashboardPage() {
   // is theirs to keep reading - a group's for that and a group to read, and the
   // deployment's for the app admin flag. Their own is everybody's.
   const available = DASHBOARD_VIEWS.filter((option) => {
-    if (option === "org") return can(Perm.runsView) || isCustom;
+    if (option === "org") return can(Perm.runsView) || isCustom || configuredHome;
     if (option === "group") return can(Perm.runsView) && groups.length > 0;
     if (option === "deployment") return isAppAdmin;
     return true;
   });
-  // Everybody opens on their own view - the greeting, their activity and the
-  // tips - and switches to the organization's from there.
-  const fallbackView: DashboardView = "me";
+  // A configured role layout becomes the landing view; otherwise retain the
+  // personal greeting, activity and tips. Explicit view links still win.
+  const fallbackView: DashboardView = configuredHome ? "org" : "me";
   const view: DashboardView = available.includes(viewParam as DashboardView)
     ? (viewParam as DashboardView)
     : fallbackView;
   const group = groups.find((entry) => entry.id === groupParam) ?? groups[0] ?? null;
+  const panelKey = `${view}:${view === "group" ? (group?.id ?? "") : ""}`;
   const arrangeable = view === "org";
 
   const effective = arrangeable
-    ? resolveEffectiveLayout(audience, storedEntries)
+    ? resolveEffectiveLayout(audience, sourceEntries)
     : viewLayout(view, audience);
   const visible = visibleSections(effective, can, isAppAdmin);
 
@@ -170,16 +231,24 @@ export default function DashboardPage() {
     setUrlParam("period", formatPeriodParam(next));
   };
   const changeView = (next: DashboardView) => {
+    if (next !== view)
+      setAnimatedPanel({
+        key: `${next}:${next === "group" ? (group?.id ?? "") : ""}`,
+        direction: available.indexOf(next) > available.indexOf(view) ? "forward" : "back",
+      });
     setUrlParam("view", next === fallbackView ? null : next);
-    // A section chosen on one view names nothing on another.
-    setUrlParam("sections", null);
   };
   const changeGroup = (next: string) => {
+    if (next !== group?.id)
+      setAnimatedPanel({
+        key: `group:${next}`,
+        direction:
+          groups.findIndex((entry) => entry.id === next) >
+          groups.findIndex((entry) => entry.id === group?.id)
+            ? "forward"
+            : "back",
+      });
     setUrlParam("group", next);
-  };
-  const changeSections = (selected: string[] | null) => {
-    const value = formatSectionsParam(selected);
-    setUrlParam("sections", value);
   };
 
   const handleSave = async (entries: StoredEntry[]): Promise<boolean> => {
@@ -230,14 +299,16 @@ export default function DashboardPage() {
   // sections arrive as real, editable headings a person can rename and recolour.
   const initialItems = startBlank
     ? []
-    : storedEntries !== null
-      ? visibleItems(sanitizeEntries(storedEntries), can, isAppAdmin)
+    : sourceEntries !== null
+      ? visibleItems(sanitizeEntries(sourceEntries), can, isAppAdmin)
       : flattenDefaultToItems(visible, resolveSectionTitle);
 
   if (editing) {
     return (
       <div className="space-y-4">
-        <PageHeader title={t("title")} description={t("edit.subtitle")} />
+        {/* The page's one name, the sidebar's: "Dashboard" here read as
+            another page, and the controls explain themselves. */}
+        <PageHeader title={tNav("dashboard")} />
         <DashboardEditor
           initialEntries={initialItems}
           catalog={widgetCatalog(can, isAppAdmin)}
@@ -255,57 +326,51 @@ export default function DashboardPage() {
   // The arrange controls, then the page's one primary action - the position
   // every other page in the product puts its primary in (`New agent` on
   // Agents, `New collection` on Knowledge bases).
-  const headerActions = (
+  const presetActions = {
+    presets,
+    isCustom,
+    onApply: handleApplyPreset,
+    onUseDefault: handleReset,
+    onNewBlank: () => openEditor(true),
+    onDelete: removePreset,
+  };
+  // Customize, with the saved layouts behind its own chevron: one control for
+  // arranging the page rather than two buttons side by side.
+  const arrangeActions =
+    !phone && arrangeable ? (
+      <div
+        data-tour="dashboard-customize"
+        data-split-button
+        className="inline-flex items-stretch [&>button:first-child]:rounded-r-none [&>button:first-child]:border-r-0"
+      >
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-9 gap-1.5"
+          onClick={() => openEditor(false)}
+        >
+          <LayoutGrid className="size-4" aria-hidden />
+          {t("edit.customize")}
+        </Button>
+        <DashboardPresetMenu {...presetActions} />
+      </div>
+    ) : null;
+
+  const headerActions = !phone && (
     // Wrapping, because three buttons are wider than a phone (#2075).
     <div className="flex flex-wrap items-center gap-2">
-      {/* Arranging belongs to the organization's view: the others are fixed
-          pages, each made of the cards that answer its question. */}
-      {arrangeable ? (
-        <div data-tour="dashboard-customize" className="flex flex-wrap items-center gap-2">
-          <DashboardPresetMenu
-            presets={presets}
-            isCustom={isCustom}
-            onApply={handleApplyPreset}
-            onUseDefault={handleReset}
-            onNewBlank={() => openEditor(true)}
-            onDelete={removePreset}
-          />
-          <Button variant="outline" className="gap-1.5" onClick={() => openEditor(false)}>
-            <LayoutGrid className="size-4" aria-hidden />
-            {t("edit.customize")}
-          </Button>
-        </div>
-      ) : null}
       {can(Perm.agentsRun) ? (
         <Button asChild className="gap-1.5">
           <Link href={ROUTES.CHAT}>
             <MessageSquarePlus className="size-4" aria-hidden />
-            {t("actions.newChat")}
+            <span>{t("actions.newChat")}</span>
           </Link>
         </Button>
       ) : null}
     </div>
   );
 
-  // Empty is not failed: a person who hid every card sees an offer to reset and
-  // to keep arranging, never a blank page that reads as broken.
-  if (visible.length === 0) {
-    return (
-      <div className="space-y-4">
-        <PageHeader title={t("title")} description={t(`views.${view}.description`)} />
-        <EmptyState
-          icon={LayoutGrid}
-          title={t("edit.emptyTitle")}
-          description={t("edit.emptyDescription")}
-          cta={{ label: t("edit.customize"), onClick: () => openEditor(false) }}
-          secondaryCta={isCustom ? { label: t("edit.reset"), onClick: handleReset } : undefined}
-        />
-      </div>
-    );
-  }
-
-  const selectedSections = parseSectionsParam(sectionsParam, visible);
-  const sections = applySectionsFilter(visible, selectedSections);
+  const sections = visible;
 
   const personalSummary =
     view === "me"
@@ -314,12 +379,19 @@ export default function DashboardPage() {
           .find((entry) => entry.widget === "my-summary")
       : undefined;
 
-  const bandSections = personalSummary
-    ? sections.map((section) => ({
-        ...section,
-        entries: section.entries.filter((entry) => entry.widget !== "my-summary"),
-      }))
-    : sections;
+  const bandSections =
+    view === "me"
+      ? sections
+          .map((section) => ({
+            ...section,
+            entries: section.entries.filter(
+              (entry) =>
+                !(personalSummary && entry.widget === "my-summary") &&
+                !(noVisuals && entry.widget === "recent-visuals"),
+            ),
+          }))
+          .filter((section) => section.entries.length > 0)
+      : sections;
 
   const bands = (
     <div className={cn(BAND_GAP, "mt-6")}>
@@ -348,7 +420,7 @@ export default function DashboardPage() {
                   ended and the next began - a mono kicker is the level
                   between. */}
             {heading ? (
-              <h2 className="flex items-center gap-2">
+              <h2>
                 <button
                   type="button"
                   onClick={toggleCollapsed}
@@ -358,21 +430,21 @@ export default function DashboardPage() {
                       ? t("edit.expand", { title: heading })
                       : t("edit.collapse", { title: heading })
                   }
-                  className="text-muted-foreground hover:text-foreground -ml-1 flex size-5 shrink-0 items-center justify-center"
+                  className="text-muted-foreground hover:text-foreground focus-visible:ring-ring touch:min-h-11 flex min-h-5 w-full min-w-0 items-center gap-2 rounded-sm text-start focus-visible:ring-2"
                 >
                   {collapsed ? (
-                    <ChevronRight className="size-4" aria-hidden />
+                    <ChevronRight className="size-4 shrink-0" aria-hidden />
                   ) : (
-                    <ChevronDown className="size-4" aria-hidden />
+                    <ChevronDown className="size-4 shrink-0" aria-hidden />
                   )}
+                  {coloured ? (
+                    <span className="dash-swatch size-2.5 shrink-0 rounded-full" aria-hidden />
+                  ) : null}
+                  <span className="truncate font-mono text-xs font-medium tracking-[0.1em] uppercase">
+                    {heading}
+                  </span>
+                  <span className="bg-border h-px min-w-6 flex-1" aria-hidden />
                 </button>
-                {coloured ? (
-                  <span className="dash-swatch size-2.5 shrink-0 rounded-full" aria-hidden />
-                ) : null}
-                <span className="text-muted-foreground truncate font-mono text-xs font-medium tracking-[0.1em] uppercase">
-                  {heading}
-                </span>
-                <span className="bg-border h-px min-w-6 flex-1" aria-hidden />
               </h2>
             ) : null}
             {collapsed ? null : (
@@ -388,11 +460,7 @@ export default function DashboardPage() {
                   return (
                     <div
                       key={`${entry.widget}-${index}`}
-                      className={cn(
-                        cell,
-                        !isCustom && "lg:has-[[data-widget-empty]:not([open])]:row-span-1",
-                        coloured && "dash-tile-accent",
-                      )}
+                      className={cn(cell, coloured && "dash-tile-accent")}
                     >
                       <Widget
                         title={t(entry.titleKey ?? `widgets.${entry.widget}.title`)}
@@ -426,16 +494,19 @@ export default function DashboardPage() {
   );
 
   return (
-    <div>
+    <div className="flex min-h-0 flex-1 flex-col">
       {view === "me" ? (
         <MeHeader period={period} canRun={can(Perm.agentsRun)} actions={headerActions} />
       ) : (
-        <PageHeader
-          className="mb-4"
-          title={t("title")}
-          description={t(`views.${view}.description`)}
-          actions={headerActions}
-        />
+        <DashboardHeader description={t(`views.${view}.description`)} actions={headerActions} />
+      )}
+      {phone && (
+        <div
+          data-tour="dashboard-filters"
+          className="fixed end-[var(--phone-dock-end)] bottom-[var(--phone-dock-bottom)] z-25 max-w-[calc(100vw-2rem)]"
+        >
+          <PeriodControl period={period} onChange={changePeriod} variant="menu" />
+        </div>
       )}
       <ViewSwitcher
         views={available}
@@ -445,50 +516,84 @@ export default function DashboardPage() {
         groupId={group?.id ?? null}
         onGroupChange={changeGroup}
         actions={
-          <FilterRow
-            period={period}
-            onPeriodChange={changePeriod}
-            sections={visible}
-            selectedSections={selectedSections}
-            onSectionsChange={changeSections}
-          />
+          !phone && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div data-tour="dashboard-filters">
+                <PeriodControl period={period} onChange={changePeriod} variant="menu" />
+              </div>
+              {arrangeActions}
+            </div>
+          )
         }
       />
-      {/* Setting the organization up belongs where somebody acts on it - their
+      <div
+        key={panelKey}
+        className={cn(styles.panel, "flex flex-1 flex-col gap-6 [&>*]:mt-0")}
+        // Only an explicit scope change enters; arriving at the dashboard or
+        // restoring its URL must not animate the whole working surface.
+        data-state={animatedPanel?.key === panelKey ? "active" : undefined}
+        data-direction={animatedPanel?.key === panelKey ? animatedPanel.direction : undefined}
+        data-dashboard-view={view}
+        onAnimationEnd={(event) => {
+          if (event.target === event.currentTarget) setAnimatedPanel(null);
+        }}
+      >
+        {visible.length === 0 ? (
+          <EmptyState
+            icon={LayoutGrid}
+            title={t("edit.emptyTitle")}
+            description={phone ? undefined : t("edit.emptyDescription")}
+            cta={
+              phone ? undefined : { label: t("edit.customize"), onClick: () => openEditor(false) }
+            }
+            secondaryCta={isCustom ? { label: t("edit.reset"), onClick: handleReset } : undefined}
+          />
+        ) : (
+          <>
+            {/* Setting the organization up belongs where somebody acts on it - their
           own view or the organization's - not beside a group's or the host's
           numbers. */}
-      {activeOrgId && view === "org" && <StartChecklist orgId={activeOrgId} />}
-      {personalSummary && (
-        <div className="mt-6 min-h-64 lg:h-[18.5rem]">
-          <MySummaryWidget
-            title={t(personalSummary.titleKey ?? "widgets.my-summary.title")}
-            hint={t("widgets.my-summary.description")}
-            period={
-              personalSummary.options?.period
-                ? resolvePreset(personalSummary.options.period)
-                : period
-            }
-            options={personalSummary.options}
-            seeAll={WIDGETS["my-summary"].seeAll}
-          />
-        </div>
-      )}
-      {view === "me" && <MeOpening orgId={activeOrgId} period={period} pending={openingLoading} />}
-      {view === "me" && <DiscoverTips />}
-      {/* The bands own a rhythm of their own, four times the gap between two
+            {activeOrgId && view === "org" && <StartChecklist orgId={activeOrgId} />}
+            {view === "me" && nothingRunYet && <DiscoverTips />}
+            {personalSummary && (
+              <div className="min-h-40">
+                <MySummaryWidget
+                  title={t(personalSummary.titleKey ?? "widgets.my-summary.title")}
+                  hint={t("widgets.my-summary.description")}
+                  period={
+                    personalSummary.options?.period
+                      ? resolvePreset(personalSummary.options.period)
+                      : period
+                  }
+                  options={personalSummary.options}
+                  seeAll={WIDGETS["my-summary"].seeAll}
+                />
+              </div>
+            )}
+            {view === "me" && (
+              <MeOpening orgId={activeOrgId} period={period} pending={openingLoading} />
+            )}
+            {view === "me" && !nothingRunYet && <DiscoverTips />}
+            {/* The bands own a rhythm of their own, four times the gap between two
           cards, which is what makes a band read as a band. The header and the
-          control strip above keep the 24px every other page uses. */}
-      {view === "group" && group !== null ? (
-        <QuietGroup
-          group={group}
-          period={period}
-          onWiden={period.preset === "90d" ? undefined : () => changePeriod(resolvePreset("90d"))}
-        >
-          {bands}
-        </QuietGroup>
-      ) : (
-        bands
-      )}
+          control strip stays 16px above the first surface; the panel owns
+          24px between its rendered children, even when an optional one disappears. */}
+            {view === "group" && group !== null ? (
+              <QuietGroup
+                group={group}
+                period={period}
+                onWiden={
+                  period.preset === "90d" ? undefined : () => changePeriod(resolvePreset("90d"))
+                }
+              >
+                {bands}
+              </QuietGroup>
+            ) : (
+              bands
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

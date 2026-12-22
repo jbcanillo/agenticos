@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { InlineSecret } from "./inline-secret";
+import { ApiError } from "@/lib/api-error";
 import { Perm } from "@/types/permissions";
 import type { Permission } from "@/types/permissions";
 
@@ -17,12 +18,14 @@ import type { Permission } from "@/types/permissions";
  * finished.
  */
 
-const held: { permissions: Permission[] } = { permissions: [] };
+const held: { permissions: Permission[]; error: unknown } = { permissions: [], error: null };
 /** The write itself. Hoisted so a test can assert it was never sent. */
 const storeKey = vi.hoisted(() => vi.fn());
 
 vi.mock("@/hooks", () => ({
-  useSecrets: () => ({ create: { mutate: storeKey, isPending: false } }),
+  useSecrets: () => ({
+    create: { mutate: storeKey, isPending: false, error: held.error, reset: vi.fn() },
+  }),
   usePermissions: () => ({
     can: (permission: Permission) => held.permissions.includes(permission),
   }),
@@ -30,7 +33,8 @@ vi.mock("@/hooks", () => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
-  held.permissions = [Perm.secretsEdit];
+  held.permissions = [Perm.secretsEdit, Perm.secretsCreate];
+  held.error = null;
 });
 
 function mount(suggestedName: string, disabled = false) {
@@ -46,6 +50,23 @@ function mount(suggestedName: string, disabled = false) {
 }
 
 describe("the inline vault form's button", () => {
+  it("opens the Vault for AWS credentials", () => {
+    render(
+      <InlineSecret
+        kind="aws_credentials"
+        purpose="bedrock"
+        suggestedName="Amazon Bedrock"
+        onCreated={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("link", { name: /open the vault/i })).toHaveAttribute(
+      "target",
+      "_blank",
+    );
+    expect(screen.queryByRole("button", { name: /add a key/i })).toBeNull();
+  });
+
   it("names the key it would store", () => {
     mount("OpenAI");
 
@@ -66,22 +87,23 @@ describe("the inline vault form's button", () => {
 
 describe("who is offered the form at all", () => {
   /**
-   * The write is `POST /secrets`, which is `Perm.SECRETS_EDIT` and nothing else -
+   * The write is `POST /secrets`, which is `Perm.SECRETS_CREATE` and nothing else -
    * the same permission whichever page rendered this. So the check lives here
    * rather than at seven call sites, six of which had forgotten it (#361), and a
    * caller who cannot make the write is told so instead of finding out from a
    * 403 after pasting a key in.
    */
 
-  it("offers it to a caller holding secrets:edit", () => {
+  it("offers it to a caller holding only secrets:create", () => {
+    held.permissions = [Perm.secretsCreate];
     mount("OpenAI");
 
     expect(screen.getByRole("button", { name: "Add a key: OpenAI" })).toBeInTheDocument();
     expect(screen.queryByText(/permission you do not hold/)).toBeNull();
   });
 
-  it("offers no form, and says why, without it", () => {
-    held.permissions = [];
+  it("offers no form to a caller who can only edit", () => {
+    held.permissions = [Perm.secretsEdit];
     mount("OpenAI");
 
     expect(screen.queryByRole("button", { name: "Add a key: OpenAI" })).toBeNull();
@@ -106,7 +128,7 @@ describe("who is offered the form at all", () => {
 describe("a surface that has gone read-only under an open form", () => {
   /**
    * `disabled` is what a caller passes when its own form may no longer be
-   * written to - a dialog mid-save (`ingestion-dialog.tsx` passes `isSaving`,
+   * written to - a dialog mid-save (`edit-kb-dialog.tsx` passes `saving`,
    * `create-kb-dialog.tsx` passes `isSubmitting`), a panel somebody may only
    * read. It gated the button that *opens* this form and nothing else, so a
    * form already open kept an enabled Save and stored an organization-wide
@@ -143,6 +165,79 @@ describe("a surface that has gone read-only under an open form", () => {
 
     expect(storeKey).toHaveBeenCalledWith(
       { name: "OpenAI", value: { kind: "api_key", api_key: "sk-live-1234" }, purpose: "openai" },
+      expect.anything(),
+    );
+  });
+
+  it("says why the vault refused the key, under the key", async () => {
+    held.error = new ApiError(422, "Validation failed", {
+      error: {
+        code: "VALIDATION_ERROR",
+        message: "Validation failed",
+        details: {
+          fields: [
+            {
+              field: "value.api_key",
+              message: "Must be at least 8 characters - is the paste complete?",
+            },
+          ],
+        },
+      },
+    });
+    mount("OpenAI");
+    await userEvent.click(screen.getByRole("button", { name: "Add a key: OpenAI" }));
+
+    expect(
+      screen.getByText("Must be at least 8 characters - is the paste complete?"),
+    ).toBeVisible();
+    expect(screen.getByLabelText("Key")).toHaveAttribute("aria-invalid", "true");
+  });
+});
+
+describe("a key added beside an address", () => {
+  /**
+   * The server sends a key to a typed address only when it is stored for it,
+   * and only whoever types the value may store it so. A key added inline beside
+   * a gateway or sandbox address is therefore stored for that address.
+   */
+
+  it("is stored for the address the form sends it to, and says so", async () => {
+    render(
+      <InlineSecret
+        kind="api_key"
+        purpose="openai"
+        suggestedName="Gateway"
+        endpoint=" https://gateway.example.com/v1 "
+        onCreated={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Add a key: Gateway" }));
+    expect(screen.getByText(/Stored for https:\/\/gateway\.example\.com\/v1/)).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("Key"), "sk-live-1234");
+    await userEvent.click(screen.getByRole("button", { name: "Save key" }));
+
+    expect(storeKey).toHaveBeenCalledWith(
+      expect.objectContaining({ endpoints: ["https://gateway.example.com/v1"] }),
+      expect.anything(),
+    );
+  });
+
+  it("names no address when the form has none typed yet", async () => {
+    render(
+      <InlineSecret
+        kind="api_key"
+        purpose="openai"
+        suggestedName="OpenAI"
+        endpoint="   "
+        onCreated={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Add a key: OpenAI" }));
+    await userEvent.type(screen.getByLabelText("Key"), "sk-live-1234");
+    await userEvent.click(screen.getByRole("button", { name: "Save key" }));
+
+    expect(storeKey).toHaveBeenCalledWith(
+      expect.not.objectContaining({ endpoints: expect.anything() }),
       expect.anything(),
     );
   });

@@ -47,7 +47,7 @@ const KINDS: readonly {
 }[] = [
   { kind: "agent", icon: Bot, heading: "Agents", href: ROUTES.AGENT_DETAIL },
   { kind: "collection", icon: Database, heading: "Collections", href: ROUTES.RAG_DETAIL },
-  { kind: "skill", icon: BookOpen, heading: "Skills", href: () => ROUTES.SKILLS },
+  { kind: "skill", icon: BookOpen, heading: "Skills", href: ROUTES.SKILL_DETAIL },
   { kind: "context", icon: FileText, heading: "Context", href: () => ROUTES.CONTEXT },
   { kind: "artifact", icon: AppWindow, heading: "Apps", href: ROUTES.ARTIFACT_DETAIL },
   { kind: "mcp_connection", icon: Plug, heading: "McpServers", href: () => ROUTES.MCP_SERVERS },
@@ -119,16 +119,16 @@ export default function GroupPage({ params }: PageProps) {
     <div className="space-y-4">
       <PageHeader
         breadcrumbs={[{ label: t("departmentsTitle"), href: ROUTES.GROUPS }, { label: group.name }]}
-        title={
-          <span className="flex min-w-0 items-start gap-3 sm:items-center">
-            <GroupIcon icon={group.icon} className="h-10 w-10 [&_svg]:h-5 [&_svg]:w-5" />
-            <span className="min-w-0 [overflow-wrap:anywhere]">{group.name}</span>
-          </span>
-        }
+        title={group.name}
+        icon={<GroupIcon icon={group.icon} className="h-10 w-10 [&_svg]:h-5 [&_svg]:w-5" />}
         description={group.description ?? undefined}
         secondaryActions={
           <>
-            <TaskBoardButton scope="group" scopeId={group.id} />
+            <Button variant="outline" onClick={() => setMembers(true)} data-tour="group-members">
+              <Users className="h-4 w-4" />
+              {t("memberCount", { count: group.member_count })}
+            </Button>
+            <TaskBoardButton fullLabel scope="group" scopeId={group.id} />
             {canManage && (
               <Button variant="outline" onClick={() => setEditing(true)}>
                 <Pencil className="h-4 w-4" />
@@ -138,16 +138,14 @@ export default function GroupPage({ params }: PageProps) {
           </>
         }
         actions={
-          <>
-            <Button variant="outline" onClick={() => setMembers(true)} data-tour="group-members">
-              <Users className="h-4 w-4" />
-              {t("memberCount", { count: group.member_count })}
-            </Button>
-            <Button onClick={() => setAdding(true)} data-tour="group-add-to">
-              <Share2 className="h-4 w-4" />
-              {t("addToGroup")}
-            </Button>
-          </>
+          <Button
+            onClick={() => setAdding(true)}
+            data-tour="group-add-to"
+            className={!isLoading && !error && resources.length === 0 ? "max-md:hidden" : undefined}
+          >
+            <Share2 className="h-4 w-4" />
+            <span className="max-md:sr-only">{t("addToGroup")}</span>
+          </Button>
         }
       />
 
@@ -170,12 +168,12 @@ export default function GroupPage({ params }: PageProps) {
             cta={{ label: t("addToGroup"), onClick: () => setAdding(true) }}
           />
         ) : (
-          <div className="grid items-start gap-3 md:grid-cols-2">
+          <div className="grid items-start gap-x-6 gap-y-5 md:grid-cols-2">
             {KINDS.map(({ kind, icon: Icon, heading, href }) => {
               const items = resources.filter((resource) => resource.kind === kind);
               if (items.length === 0) return null;
               return (
-                <section key={kind} className="border-border min-w-0 rounded-xl border p-3">
+                <section key={kind} className="min-w-0">
                   <h2 className="flex items-center gap-2 text-sm font-medium">
                     <Icon className="h-3.5 w-3.5" aria-hidden />
                     {t(`resource${heading}`)}
@@ -183,7 +181,7 @@ export default function GroupPage({ params }: PageProps) {
                       {items.length}
                     </span>
                   </h2>
-                  <ul className="mt-3 space-y-1">
+                  <ul className="mt-2 space-y-1">
                     {items.map((item) => (
                       <li key={item.id}>
                         {/* The thing's face where it has one - an agent - and its
@@ -191,7 +189,7 @@ export default function GroupPage({ params }: PageProps) {
                             it drew it. */}
                         <Link
                           href={href(item.id)}
-                          className="hover:bg-accent/50 flex min-h-11 min-w-0 items-center gap-2.5 rounded-lg px-2 py-2"
+                          className="hover:bg-accent/50 flex min-h-10 min-w-0 items-center gap-2.5 rounded-lg px-2 py-2"
                         >
                           {item.kind === "agent" ? (
                             <AgentFace agentId={item.id} className="size-8 shrink-0" />

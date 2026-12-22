@@ -1,4 +1,4 @@
-.PHONY: test-deployment ci-test-db-configure test-frontend-jobs-check test-frontend-reports-check test-frontend-merge build-frontend-pack docker-test-db docker-test-db-down docker-minio install format lint desktop-dev desktop-build desktop-check mobile-android mobile-ios mobile-check lint-backend lint-frontend check audit licenses licenses-check build-frontend test run clean help sandbox-token sandbox-workspace sandbox-runtimes deps-upgrade deps-upgrade-all db-init dev dev-down dev-logs dev-rebuild dev-frontend docker-clean dev-server dev-server-down dev-server-logs dev-server-frontend stage stage-down prod prod-down prod-frontend upgrade upgrade-dry-run upgrade-new-features upgrade-finalize docs docs-build docs-slug-check presentation audit-frontend sbom
+.PHONY: test-backend-shard test-backend-jobs-check test-backend-merge test-deployment ci-test-db-configure test-frontend-jobs-check test-frontend-reports-check test-frontend-merge build-frontend-pack docker-test-db docker-test-db-down docker-minio install format lint desktop-dev desktop-build desktop-check mobile-android mobile-ios mobile-check lint-backend lint-frontend check audit licenses licenses-check build-frontend test run clean help sandbox-token subscription-gateway-token sandbox-workspace sandbox-runtimes deps-upgrade deps-upgrade-all db-init dev dev-down dev-logs dev-rebuild dev-frontend docker-clean dev-server dev-server-down dev-server-logs dev-server-frontend stage stage-down prod prod-down prod-frontend upgrade upgrade-dry-run upgrade-new-features upgrade-finalize docs docs-build docs-slug-check presentation audit-frontend sbom eval-parsing eval-parsing-check
 
 # === Environments ===========================================================
 # Three. The images are published to GHCR by `.github/workflows/images.yml`
@@ -43,6 +43,24 @@ sandbox-token:
 		token=$$(python3 -c "import secrets; print(secrets.token_urlsafe(32))"); \
 		printf '\n# Authorises opening a sandbox session, and a session runs commands\n# on this host. Treat it like the Docker socket it sits in front of.\nSANDBOXD_TOKEN=%s\n' "$$token" >> backend/.env; \
 		echo "▶ Generated SANDBOXD_TOKEN in backend/.env"; \
+	fi
+
+# The token the API, the worker and the subscription gateway share. Generated
+# into backend/.env once, like the sandbox's, and read from there by `make dev`
+# for docker-compose.yml, whose fixed fallback is only for a stack started
+# without a clone. A bare `SUBSCRIPTION_GATEWAY_TOKEN=` line is left alone.
+# docker-compose.yml takes the token by interpolation, which reads the shell and
+# the root .env, not backend/.env - so every `up` here hands it over, and the API
+# and the gateway it recreates never start on two different tokens.
+WITH_GATEWAY_TOKEN = SUBSCRIPTION_GATEWAY_TOKEN="$${SUBSCRIPTION_GATEWAY_TOKEN:-$$(sed -n 's/^SUBSCRIPTION_GATEWAY_TOKEN=//p' backend/.env 2>/dev/null | tail -1)}"
+
+subscription-gateway-token:
+	@if grep -q '^SUBSCRIPTION_GATEWAY_TOKEN=' backend/.env 2>/dev/null; then \
+		echo "SUBSCRIPTION_GATEWAY_TOKEN already set in backend/.env"; \
+	else \
+		token=$$(python3 -c "import secrets; print(secrets.token_hex(32))"); \
+		printf '\n# Shared by the API, the worker and the subscription gateway.\n# An empty value turns subscription accounts off on a server.\nSUBSCRIPTION_GATEWAY_TOKEN=%s\n' "$$token" >> backend/.env; \
+		echo "▶ Generated SUBSCRIPTION_GATEWAY_TOKEN in backend/.env"; \
 	fi
 
 # Where the sandbox service keeps each session's files, mounted at the same path
@@ -95,14 +113,14 @@ sandbox-runtimes:
 # `sandboxd:0.2` once served an older API than the backend's client spoke, and
 # every command failed as a lost session (#2484). `--pull missing` would add
 # nothing, and would override `pull_policy: never` on the images built here.
-dev: sandbox-token sandbox-workspace
+dev: sandbox-token sandbox-workspace subscription-gateway-token
 	@echo "▶ Building the backend image and starting the stack (migrations run as the \`migrate\` service)…"
-	@if ! docker compose $(COMPOSE_LOCAL) $(COMPOSE_DEV_PROFILES) up -d --build; then \
+	@if ! $(WITH_GATEWAY_TOKEN) docker compose $(COMPOSE_LOCAL) $(COMPOSE_DEV_PROFILES) up -d --build; then \
 		echo ""; \
 		echo "⚠ First start failed. Tearing down stale containers and retrying once…"; \
 		echo "  (volumes preserved — DB data is safe; use 'make docker-clean' for a full wipe)"; \
 		docker compose $(COMPOSE_LOCAL) down --remove-orphans; \
-		docker compose $(COMPOSE_LOCAL) $(COMPOSE_DEV_PROFILES) up -d --build; \
+		$(WITH_GATEWAY_TOKEN) docker compose $(COMPOSE_LOCAL) $(COMPOSE_DEV_PROFILES) up -d --build; \
 	fi
 	@echo ""
 	@echo "🚀 Dev stack ready:"
@@ -165,7 +183,7 @@ dev-logs:
 
 dev-rebuild:
 	docker compose $(COMPOSE_LOCAL) build --no-cache app
-	docker compose $(COMPOSE_LOCAL) up -d --force-recreate app
+	$(WITH_GATEWAY_TOKEN) docker compose $(COMPOSE_LOCAL) up -d --force-recreate app
 
 # Naming the service enables its `console` profile; `--no-deps` keeps `--build`
 # from rebuilding the backend image on the way, since `make dev` owns that.
@@ -210,7 +228,10 @@ stage-down: dev-server-down
 # them - `nginx/nginx.conf` is that template. With it, the containers join an
 # existing Traefik's network and carry the labels it discovers them by, which is
 # the shorter path where Traefik is already running. See docs/deploy.md.
-PROD_FILES := -f docker-compose-prod.yml $(if $(filter traefik,$(PROXY)),-f docker-compose-prod.traefik.yml)
+# The optional host updater's overlay, kept whenever backend/.env names its
+# runtime directory - a restart without it disconnects the console's update panel.
+UPDATER_FILES := $(if $(shell grep -s '^UPDATE_STATE_DIR=.' backend/.env),-f docker-compose-prod.updater.yml)
+PROD_FILES := -f docker-compose-prod.yml $(if $(filter traefik,$(PROXY)),-f docker-compose-prod.traefik.yml) $(UPDATER_FILES)
 # A project of its own, and this one is not tidiness. Compose derives the project
 # name from the directory, so both invocations were `agenticos` - and the
 # frontend one then reported the five backend containers as **orphans**, with
@@ -523,10 +544,43 @@ test:
 	uv run --directory backend coverage report --include="$(PLATFORM_COVERAGE)" || [ $$status -ne 0 ] || status=2; \
 	exit $$status
 
+# CI distributes complete files; only the merged report applies the 100% gate.
+test-backend-shard:
+	$(TEST_DB_START)
+	$(TEST_DB_ENV) uv run --directory backend python ../scripts/ci_backend_shards.py run --index $(BACKEND_SHARD)
+
+test-backend-jobs-check:
+	@test "$(TESTS)" = success
+
+test-backend-merge:
+	uv run --directory backend python ../scripts/ci_backend_shards.py check-reports
+	uv run --directory backend coverage combine coverage-data
+	uv run --directory backend coverage xml -q --fail-under=0 --include="$(PLATFORM_COVERAGE)"
+	uv run --directory backend coverage report --include="$(PLATFORM_COVERAGE)"
+
 # Fast loop while writing code — no coverage, no gate.
 test-fast:
 	$(TEST_DB_START)
 	$(TEST_DB_ENV) uv run --directory backend pytest tests/ -q --no-cov -n auto --maxprocesses 4
+
+# The contracts this platform holds with Pydantic AI, its graph, Harness and Skills:
+# Code Mode and its checkpoints, guardrails and reviewers, Skills, and nested
+# delegation. `.github/workflows/agent-frameworks.yml` runs it against the locked
+# tuple and the newest one the lock allows. Unit-level, so no database.
+AGENT_FRAMEWORK_TESTS := \
+	tests/test_code_mode.py tests/test_code_mode_errors.py tests/test_code_continuation.py \
+	tests/test_code_diagnostics.py \
+	tests/test_guardrails_capability.py tests/test_guardrails_answer_tools.py tests/test_run_reviewer.py \
+	tests/test_skills.py tests/test_capability_layout.py tests/test_read_skill_loader.py \
+	tests/test_skill_package_runtime.py \
+	tests/test_subagents_capability.py tests/test_subagents_library_contract.py \
+	tests/test_subagent_nested_resume.py tests/test_delegation_seams.py \
+	tests/test_gated_delegation_resume.py tests/test_delegate_partial_reason.py \
+	tests/test_tool_text_shape.py tests/test_loop_guard.py
+
+.PHONY: test-agent-frameworks
+test-agent-frameworks:
+	uv run --directory backend pytest $(AGENT_FRAMEWORK_TESTS) -q --no-cov -n auto --maxprocesses 4
 
 # Integration tests only. These talk to a real database: the throwaway one above.
 test-integration:
@@ -546,10 +600,11 @@ test-security:
 	$(TEST_DB_START)
 	$(TEST_DB_ENV) uv run --directory backend pytest tests/ -m security -q --no-cov -p no:randomly
 
-# The list of refusal tests written to backend/security-tests.txt, and appended to
-# the CI job summary when one is present. Collection only - no database, no run -
-# so it is the cheap step CI calls with `if: always()`. Informational: it lists,
-# it does not gate, which is why `check` never reaches it and test_ci_parity.py
+# The complete list of refusal tests written to backend/security-tests.txt, with a
+# bounded preview appended to the CI job summary when one is present. Collection
+# only - no database, no run - so it is the cheap step CI calls with
+# `if: always()`. Informational: it lists, it does not gate, which is why `check`
+# never reaches it and test_ci_parity.py
 # names it in CI_ONLY_TARGETS.
 security-report:
 	cd backend && uv run pytest tests/ -m security -p no:randomly -p no:cacheprovider --no-cov --collect-only -q > $${TMPDIR:-/tmp}/security-collect.txt 2>&1 || { echo "security-marker collection failed:"; cat $${TMPDIR:-/tmp}/security-collect.txt; exit 1; }
@@ -559,8 +614,9 @@ security-report:
 	if [ -n "$$GITHUB_STEP_SUMMARY" ]; then \
 	  { echo "## Security refusal tests"; echo; \
 	    echo "$$count tests carry the security marker. Run them with: make test-security"; echo; \
-	    echo '<details><summary>The list</summary>'; echo; echo '```'; \
-	    cat backend/security-tests.txt; echo '```'; echo; echo '</details>'; \
+	    echo 'Full list: download the security-tests artifact (security-tests.txt).'; echo; \
+	    echo '<details><summary>Preview (first 100 tests, at most 32 KiB)</summary>'; echo; echo '```'; \
+	    head -c 32768 backend/security-tests.txt | sed -n '1,100p'; echo; echo '```'; echo; echo '</details>'; \
 	  } >> "$$GITHUB_STEP_SUMMARY"; \
 	fi
 
@@ -650,11 +706,15 @@ mobile-check:
 # the whole of it; the script's own 0/1/75 is for callers that invoke it directly.
 AUDIT_ATTEMPTS ?= 3
 AUDIT_TIMEOUT ?= 30
+# The temporary Mirage exception (#4029) applies only to the reviewed pair of
+# locked releases. Set AUDIT_PY_IGNORE= to run without any exceptions.
+AUDIT_PY_IGNORE ?= $(shell python3 scripts/audit_dependencies.py --mirage-exceptions backend/uv.lock)
 
 audit:
 	cd backend && uv export --frozen --no-emit-project --no-hashes -o requirements-audit.txt
 	uv run --directory backend python3 ../scripts/audit_dependencies.py requirements-audit.txt \
-		--attempts $(AUDIT_ATTEMPTS) --timeout $(AUDIT_TIMEOUT)
+		--attempts $(AUDIT_ATTEMPTS) --timeout $(AUDIT_TIMEOUT) \
+		-- $(addprefix --ignore-vuln ,$(AUDIT_PY_IGNORE))
 
 # The frontend half of the same job. `make audit` reads `backend/uv.lock`; this
 # reads `frontend/bun.lock`, which nothing checked until #1415 - `bun audit` was
@@ -800,6 +860,22 @@ EVAL_ARGS ?=
 eval-retrieval:
 	@uv run --directory backend python ../evals/retrieval/run.py $(EVAL_ARGS)
 
+# The parsing benchmark (#3993): PDFs from simple prose to scans, broken files and
+# hostile drawings, each parsed by PyMuPDF and LiteParse with and without OCR and
+# scored on its words, order, headings, lists and tables. No model is called.
+# `eval-parsing-check` fails on a crash or a score below `baseline.json`. The OCR
+# runner fetches its pinned Tesseract English model on the first run.
+# `docs/parsing-eval.md` has the cases, the measures and how to move the baseline.
+eval-parsing:
+	@uv run --directory backend python ../evals/parsing/run.py $(EVAL_ARGS)
+
+eval-parsing-check:
+	@uv run --directory backend python ../evals/parsing/run.py --check
+
+.PHONY: eval-personal
+eval-personal:
+	@uv run --directory backend python ../evals/personal/run.py $(EVAL_ARGS)
+
 # Every CI job, in the order the workflow declares them, with the exceptions
 # named below. This is the one claim in this file that has to be exactly true:
 # a command advertised as CI that runs less than CI prints "All checks passed"
@@ -833,7 +909,7 @@ CHECK_DB_PORT ?= 5432
 # Where `test` reached its database: the throwaway one, or the one `CHECK_DB_PORT` names.
 INTEGRATION_DB_PORT = $(if $(TEST_DB_START),$(TEST_DB_PORT),$(CHECK_DB_PORT))
 
-check: lint test db-check test-frontend-cov build-frontend docs-build docs-slug-check audit audit-frontend licenses-check
+check: lint test db-check test-frontend-cov build-frontend docs-build docs-slug-check audit audit-frontend licenses-check eval-parsing-check
 	@echo ""
 	@echo "All checks passed — every CI job except e2e."
 	@if ! python3 -c 'import socket; socket.create_connection(("127.0.0.1", $(INTEGRATION_DB_PORT)), 1).close()' 2>/dev/null; then \
@@ -1125,6 +1201,7 @@ help:
 	@echo "Development:"
 	@echo "  make run           Start dev server (with hot reload)"
 	@echo "  make test          Run tests"
+	@echo "  make test-agent-frameworks  The Pydantic AI and Harness contracts alone"
 	@echo "  make lint          Every static check: ruff, ty, eslint, prettier, tsc, the guards, codespell"
 	@echo "  make desktop-dev   Open the desktop shell against a console you name"
 	@echo "  make desktop-build Package the desktop shell for this machine"
@@ -1146,7 +1223,12 @@ help:
 	@echo "  make load-test        Offer the workload and print the report"
 	@echo ""
 	@echo "Retrieval evaluation (billed model calls - see docs/retrieval-eval.md):"
+	@echo "  make eval-personal    Validate the personal assistant corpus; EVAL_ARGS= passes options"
 	@echo "  make eval-retrieval   Measure knowledge retrieval on the docs; EVAL_ARGS= passes options"
+	@echo ""
+	@echo "Parsing benchmark (no model calls - see docs/parsing-eval.md):"
+	@echo "  make eval-parsing        Parse every benchmark PDF and write a report; EVAL_ARGS= passes options"
+	@echo "  make eval-parsing-check  The same, failing on a crash or a regression against the baseline"
 	@echo ""
 	@echo "Database:"
 	@echo "  make db-init       Initialize database (start + migrate)"

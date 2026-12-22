@@ -13,6 +13,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 
 from app.commands.sandbox_runtimes import COMPOSE_FILES
@@ -70,6 +71,19 @@ def test_every_compose_file_runs_the_version_the_client_speaks():
     assert pinned == {name: [SANDBOXD_VERSION] for name in COMPOSE_FILES}
 
 
+EXPORTER_EXAMPLES = ("backend/.env.example", "docker-compose.sandbox-host.yml")
+
+
+def test_every_live_project_exporter_example_runs_the_version_the_client_speaks():
+    """The host updater refuses an exporter on another version than sandboxd, so an
+    example left behind by a bump would stop the next update of anyone who copied it."""
+    pattern = re.compile(r"SANDBOXD_FILESYSTEM_EXPORT_IMAGE[:=] *(\S+)")
+    named = {name: pattern.findall((REPO_ROOT / name).read_text()) for name in EXPORTER_EXAMPLES}
+
+    expected = f"{SANDBOXD_IMAGE}:{SANDBOXD_VERSION}"
+    assert named == {name: [expected] for name in EXPORTER_EXAMPLES}
+
+
 def test_the_licence_inventory_names_the_version_the_compose_files_run():
     """The inventory feeds the notices and the release SBOM, so a bump that moved
     only the compose files would ship a record of an image nothing runs."""
@@ -77,6 +91,23 @@ def test_the_licence_inventory_names_the_version_the_compose_files_run():
     [entry] = [c for c in inventory["component"] if c["name"] == SANDBOXD_IMAGE]
 
     assert entry["version"] == SANDBOXD_VERSION
+
+
+def test_released_daemon_matches_the_frozen_registry_client() -> None:
+    project = tomllib.loads((REPO_ROOT / "backend/pyproject.toml").read_text())
+    assert "pydantic-ai-backend" not in project["tool"]["uv"].get("sources", {})
+    lock = tomllib.loads((REPO_ROOT / "backend/uv.lock").read_text())
+    [client] = [item for item in lock["package"] if item["name"] == "pydantic-ai-backend"]
+    assert client["source"] == {"registry": "https://pypi.org/simple"}
+    for name in COMPOSE_FILES:
+        compose = yaml.safe_load((REPO_ROOT / name).read_text())
+        daemon = compose["services"]["sandboxd"]
+        assert daemon["image"] == f"{SANDBOXD_IMAGE}:{client['version']}", name
+        assert "build" not in daemon, name
+        assert daemon.get("pull_policy") != "build", name
+    inventory = tomllib.loads((REPO_ROOT / "licenses/components.toml").read_text())
+    [entry] = [item for item in inventory["component"] if item["name"] == SANDBOXD_IMAGE]
+    assert entry["source"].endswith(f"/tree/v{client['version']}")
 
 
 class TestMissingEndpoints:

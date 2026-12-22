@@ -1,5 +1,5 @@
 ---
-source_sha: "9a9b600834b2"
+source_sha: "db0edf411cda"
 ---
 
 # El catálogo de capabilities { #the-capability-catalog }
@@ -22,14 +22,9 @@ capabilities cubren además cosas que no son herramientas en absoluto, y por eso
     página. El Builder dibuja su selector y sus formularios de configuración a
     partir de esa respuesta. Si ambos se contradicen, la API tiene razón.
 
-El Builder nombra cada capability en el idioma de la consola y la explica con
-palabras sencillas: qué le permite hacer al agent, dos o tres ejemplos de uso, qué
-necesita y qué no hace nunca. La consola no tiene traducción al español, así que
-allí se ven los nombres en inglés que da la tabla de la versión inglesa. Cinco
-capabilities que solo ajustan cómo se lleva un run - conversaciones largas,
-imágenes fuera del historial, recordatorio de instrucciones, límites de resultados
-de herramientas y búsqueda de herramientas - quedan plegadas bajo **Advanced**
-hasta que alguien abre el grupo, busca o activa una de ellas.
+El Builder explica las capabilities en el idioma de la consola y las agrupa por tareas: trabajo diario, conocimiento y memoria, investigación web, resultados, delegación, automatización y canales. En cada grupo aparecen primero las capabilities activadas y después las recomendadas. Los ajustes avanzados del run quedan plegados al final y se abren al buscar. Estos grupos de la interfaz no cambian las categorías del registro ni los identificadores guardados.
+
+**Delegate to agents** contiene subagentes, **Claude Code & Codex** (`coding_agent`) y **Other installed agents** (`external_acp`). Delegan tareas a otro harness; elegir un modelo de suscripción conserva el runtime de Pydantic AI y las herramientas de AgenticOS. Coding Agent sigue activado en la plantilla predeterminada de AgenticOS.
 
 En los ajustes de una capability, los límites, la vida de la caché, los prompts y
 el resto del ajuste fino quedan plegados en **Ajustes avanzados**, que se abren
@@ -81,9 +76,14 @@ que la acción haya fallado. Comprueba su estado antes de volver a intentarla.
 | --- | --- |
 | `invalid_arguments` | `correct_arguments`: corrige el campo indicado antes de volver a intentarlo. |
 | `tool_unavailable` | `rediscover_tools`: busca las herramientas y vías de invocación disponibles en este contexto. |
+| `capacity_reached` | `stop`: la plataforma ha alcanzado un límite de capacidad y no se ejecutó nada; di a la persona lo que indica el error. |
 | `permission_denied` | `stop`: explica el rechazo. |
 | `transient_failure` | `retry` si se conoce el resultado y es seguro hacer otro intento; si no, `inspect_execution_status`. |
 | `execution_unknown` | `inspect_execution_status`: determina primero el resultado de la acción existente. |
+
+Si las reglas del espacio de trabajo rechazan una ruta antes de la ejecución,
+la herramienta devuelve `permission_denied` con `execution: not_started`.
+La operación se detiene y el agente puede explicar el motivo del rechazo.
 
 La búsqueda no permite invocar directamente todos los nombres de herramientas que
 devuelve. Un error de registro indica que la herramienta no está disponible en el
@@ -130,7 +130,7 @@ contabilidad. El modo de código mantiene esas paradas al cruzar el límite del 
 
 | id | Nombre | Categoría | Herramientas | Scope | Clave | Voz |
 | --- | --- | --- | --- | --- | --- | --- |
-| `knowledge` | Búsqueda de conocimiento | knowledge | `search_documents` | `knowledge:read` | — | tal cual |
+| `knowledge` | Búsqueda de conocimiento | knowledge | `search_documents`, `view_picture` | `knowledge:read` | — | tal cual |
 | `skills` | Skills | knowledge | `read_skill_resource` | `knowledge:read` | — | adaptada |
 | `context` | Contexto | knowledge | `list_context`, `read_context` | — | — | tal cual |
 | `memory_files` | Memoria | knowledge | `list_memory`, `read_memory`, `write_memory`, `edit_memory`, `delete_memory`, `remember`, `recall`, `correct_memory`, `share_memory` | — | — | tal cual |
@@ -141,10 +141,9 @@ contabilidad. El modo de código mantiene esas paradas al cruzar el límite del 
 | `browser_use` | Navegador web | research | `browse_web`, `browser_open`, `browser_new_tab`, `browser_tabs`, `browser_switch_tab`, `browser_close_tab`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back` | `web:browse` | mediante el extra `browser` | delegada |
 | `computer_use` | Computer use | research | `computer_screenshot`, `computer_act`, `computer_apps`, `computer_save_screenshot` | `computer:use` | para un daemon | delegada |
 | `code_execution` | Cálculos | analysis | `run_python` | `code:execute` | — | tal cual |
-| `sandbox` | Sandbox | analysis | `ls`, `read_file`, `glob`, `grep`, `write_file`, `edit_file`, `execute`, `select_project_workspace` | `sandbox:execute` | para Daytona | delegada |
 | `mirage` | Terminal virtual | analysis | `mirage_ls`, `mirage_read_file`, `mirage_glob`, `mirage_grep`, `mirage_write_file`, `mirage_edit_file`, `mirage_execute` | — | por carpeta, con el extra `mirage` | delegada |
 | `charts` | Gráficos | analysis | `create_chart` | — | — | tal cual |
-| `visuals` | Visuals | analysis | `draw`, `revise_visual`, `read_visual` | — | — | tal cual |
+| `visuals` | Visuals | analysis | `draw`, `revise_visual`, `list_visuals`, `read_visual`, `preview_visual` | — | — | tal cual |
 | `image_generation` | Generación de imágenes | analysis | `generate_image` | — | obligatoria | tal cual |
 | `text_to_speech` | Texto a voz | analysis | `generate_speech` | — | obligatoria | tal cual |
 | `video_generation` | Generación de vídeo | analysis | `generate_video` | — | obligatoria | delegada |
@@ -160,21 +159,26 @@ contabilidad. El modo de código mantiene esas paradas al cruzar el límite del 
 | `guardrails` | Reglas de protección | utility | ninguna, a propósito | — | — | en las transcripciones |
 | `compaction` | Conversaciones largas | utility | ninguna, a propósito | — | — | sin efecto |
 | `media` | Imágenes fuera del historial | utility | ninguna, a propósito | — | — | sin efecto |
+| `run_limits` | [Límites del run](#run-limits) | utility | ninguna, a propósito | — | — | sin efecto |
+| `require_verification` | [Exigir verificación](#require-verification) | utility | ninguna, a propósito | — | — | sin efecto |
+| `completion_check` | [Comprobación de finalización](#completion-check) | utility | ninguna, a propósito | — | — | sin efecto |
 | `tool_output_limits` | Límites de resultados de herramientas | utility | `read_tool_result` | — | — | tal cual |
 | `artifacts` | Aplicaciones | utility | `publish_artifact`, `read_artifact`, `list_artifacts`, `preview_artifact`, `export_artifact`, `share_artifact` | — | — | tal cual |
 | `channel_tools` | Información del canal de chat | channels | `get_channel_info`, `list_channel_members`, `search_channels`, `read_channel_history`, `send_channel_file` | — | — | no disponible |
 | `phone_calls` | [Llamadas telefónicas](../voice.md#telephone-calls) | channels | `get_phone_contact_policy`, `call_me`, `list_phone_transfer_contacts`, `transfer_phone_call`, `end_phone_call` | `endpoint_id` | — | — |
 | `ask_user` | Preguntar al usuario | utility | `ask_user_question` | — | — | en pantalla |
 | `drafts` | Borradores | utility | `write_draft` | — | — | no disponible |
-| `follow_ups` | Follow-ups | utility | `suggest_next_steps`, `propose_setup` | — | — | no disponible |
+| `follow_ups` | Follow-ups | utility | `offer_buttons`, `suggest_next_steps`, `propose_setup` | — | — | no disponible |
 
 Siete de ellas no tienen herramientas a propósito. `thinking` cambia cómo trabaja
-el modelo, no qué puede alcanzar, `clock` pone la fecha en las instrucciones,
+el modelo, no qué puede alcanzar, `clock` añade el día de la semana, la fecha y la hora a las instrucciones,
 `tool_search` aporta su función de búsqueda solo cuando envuelve un toolset con
 herramientas diferidas — por sí sola no declara nada —, `guardrails` inspecciona y
 reescribe el texto que circula por un run, `compaction` reescribe el historial que
 lleva una petición, `media` reescribe cómo se _almacena_ un historial compactado, y
 `system_reminders` añade texto de guía al final de la petición.
+
+`run_limits`, `require_verification` y `completion_check` tampoco las tienen: mantienen un run dentro de límites y comprobaciones.
 
 Ninguna de las siete deja nada que aprobar a una persona, así que ninguna
 declara una herramienta. Una capability sin herramientas de verdad lo dice con
@@ -221,7 +225,7 @@ que intente llevarla — consulta
 ## Qué ejecuta un eval { #what-an-eval-runs }
 
 Un eval ejecuta el agent de verdad, así que ejecuta una herramienta solo cuando
-no cambia nada fuera del run, o llega a una conexión de prueba del
+lee datos propios de este despliegue, o llega a una conexión de prueba del
 [entorno](../environments.md#in-an-eval). Cada capability declara cuáles de sus
 herramientas solo leen — `read_only`, junto a `side_effecting` — y una
 herramienta que no declara nada escribe. Estas son las herramientas que escriben,
@@ -229,21 +233,99 @@ y que un eval retiene y registra:
 
 | id | Herramientas que escriben |
 | --- | --- |
-| `artifacts` | `publish_artifact` |
+| `artifacts` | `publish_artifact`, `export_artifact`, `share_artifact` |
 | `ask_user` | `ask_user_question` |
-| `browser_use` | `browse_web`, `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back` |
+| `background_tasks` | `start_background_task`, `list_background_tasks`, `stop_background_task` |
+| `browser_use` | `browse_web`, `browser_open`, `browser_new_tab`, `browser_tabs`, `browser_switch_tab`, `browser_close_tab`, `browser_read`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_back` |
+| `channel_actions` | `react_to_chat_message`, `send_chat_message` |
 | `coding_agent` | `run_coding_agent` |
+| `computer_use` | `computer_screenshot`, `computer_act`, `computer_apps`, `computer_save_screenshot` |
+| `drafts` | `write_draft` |
+| `excel` | `excel_append_rows` |
+| `external_acp` | `run_acp_agent`, `inspect_acp_agent` |
+| `follow_ups` | `offer_buttons`, `suggest_next_steps`, `propose_setup` |
+| `gmail` | `gmail_create_draft`, `gmail_modify_labels`, `gmail_send_message` |
+| `google_calendar` | `google_calendar_create_event`, `google_calendar_update_event` |
+| `google_docs` | `google_docs_batch_update`, `google_docs_create` |
+| `google_drive` | `google_drive_copy_file`, `google_drive_upload_file` |
+| `google_sheets` | `google_sheets_append_rows`, `google_sheets_batch_update`, `google_sheets_create`, `google_sheets_update_cells` |
+| `google_slides` | `google_slides_batch_update`, `google_slides_create` |
 | `image_generation` | `generate_image` |
-| `memory_files` | `write_memory`, `edit_memory`, `delete_memory` |
-| `memory_mem0` | `remember` |
-| `sandbox` | `write_file`, `edit_file`, `execute`, `select_project_workspace` |
+| `memory_files` | `write_memory`, `edit_memory`, `delete_memory`, `remember`, `correct_memory`, `share_memory` |
+| `microsoft_files` | `microsoft_files_upload_file` |
+| `mirage` | `mirage_ls`, `mirage_read_file`, `mirage_glob`, `mirage_grep`, `mirage_write_file`, `mirage_edit_file`, `mirage_execute` |
+| `monitor` | `start_monitor`, `list_monitors`, `stop_monitor` |
+| `odoo_accounting` | `odoo_accounting_create_invoice_lines`, `odoo_accounting_create_invoices`, `odoo_accounting_post_invoices`, `odoo_accounting_update_invoice_lines`, `odoo_accounting_update_invoices` |
+| `odoo_contacts` | `odoo_contacts_create_contacts`, `odoo_contacts_update_contacts` |
+| `odoo_crm` | `odoo_crm_create_leads`, `odoo_crm_update_leads` |
+| `odoo_inventory` | `odoo_inventory_confirm_transfers`, `odoo_inventory_create_moves`, `odoo_inventory_create_products`, `odoo_inventory_create_transfers`, `odoo_inventory_reserve_transfers`, `odoo_inventory_update_moves`, `odoo_inventory_update_products`, `odoo_inventory_update_transfers`, `odoo_inventory_validate_transfers` |
+| `odoo_projects` | `odoo_projects_create_projects`, `odoo_projects_create_tasks`, `odoo_projects_update_projects`, `odoo_projects_update_tasks` |
+| `odoo_sales` | `odoo_sales_confirm_orders`, `odoo_sales_create_order_lines`, `odoo_sales_create_orders`, `odoo_sales_update_order_lines`, `odoo_sales_update_orders` |
+| `outlook_calendar` | `outlook_calendar_create_event`, `outlook_calendar_update_event` |
+| `outlook_mail` | `outlook_mail_create_draft`, `outlook_mail_send_mail` |
+| `phone_calls` | `get_phone_contact_policy`, `list_phone_transfer_contacts`, `call_me`, `transfer_phone_call`, `end_phone_call` |
+| `sandbox` | `write_file`, `edit_file`, `execute` |
+| `slack` | `slack_open_dm`, `slack_post_message`, `slack_react` |
+| `teams` | `teams_post_channel`, `teams_post_message` |
+| `text_to_speech` | `generate_speech` |
+| `video_generation` | `generate_video` |
 | `visuals` | `draw`, `revise_visual`, `read_visual` |
+| `word` | `word_write_document` |
+| `workflows` | `run_workflow` |
 
-Todas las demás herramientas de arriba solo leen. Delegar cuenta como leer: las
-herramientas propias de un delegado se rigen por sus propias declaraciones.
-`side_effecting` y `read_only` responden a preguntas distintas: la primera es
-sobre qué pregunta la aprobación por defecto, la segunda qué puede ejecutar un
-eval, y una herramienta sin declarar queda sin aprobación con la primera y
+Todas las demás herramientas de arriba solo leen, pero leer no basta para
+ejecutarse en un eval. Un eval ejecuta texto que nadie ha revisado todavía — las
+variantes de Improve, un cambio de skill en comprobación — y una lectura todavía
+puede sacar del despliegue lo que el modelo ponga en ella. Por eso un eval
+ejecuta una lectura solo cuando está en una lista escrita de lecturas que se
+quedan dentro (`LIVE_IN_ISOLATION` en `app/agents/isolation.py`), y retiene
+estas, registradas con el motivo `external`:
+
+| id | Herramientas que solo leen y aun así se retienen |
+| --- | --- |
+| `artifacts` | `preview_artifact` |
+| `channel_actions` | `list_chat_connections`, `find_chat_channels`, `read_chat_messages` |
+| `channel_tools` | `get_channel_info`, `list_channel_members`, `search_channels`, `read_channel_history`, `send_channel_file` |
+| `excel` | `excel_list_sheets` |
+| `gmail` | `gmail_list_labels`, `gmail_read_message`, `gmail_read_thread`, `gmail_search_threads` |
+| `google_calendar` | `google_calendar_free_busy`, `google_calendar_list_events` |
+| `google_docs` | `google_docs_read` |
+| `google_drive` | `google_drive_file_metadata`, `google_drive_read_file`, `google_drive_search_files` |
+| `google_sheets` | `google_sheets_read`, `google_sheets_read_range` |
+| `google_slides` | `google_slides_read` |
+| `imap_mail` | `imap_mail_read_message`, `imap_mail_search_messages` |
+| `microsoft_files` | `microsoft_files_list_children`, `microsoft_files_read_file`, `microsoft_files_read_metadata`, `microsoft_files_search_files` |
+| `odoo_accounting` | `odoo_accounting_fields_invoice_lines`, `odoo_accounting_fields_invoices`, `odoo_accounting_read_invoice_lines`, `odoo_accounting_read_invoices`, `odoo_accounting_search_invoice_lines`, `odoo_accounting_search_invoices` |
+| `odoo_contacts` | `odoo_contacts_fields_contacts`, `odoo_contacts_read_contacts`, `odoo_contacts_search_contacts` |
+| `odoo_crm` | `odoo_crm_fields_leads`, `odoo_crm_read_leads`, `odoo_crm_search_leads` |
+| `odoo_inventory` | `odoo_inventory_fields_moves`, `odoo_inventory_fields_products`, `odoo_inventory_fields_stock_levels`, `odoo_inventory_fields_transfers`, `odoo_inventory_read_moves`, `odoo_inventory_read_products`, `odoo_inventory_read_stock_levels`, `odoo_inventory_read_transfers`, `odoo_inventory_search_moves`, `odoo_inventory_search_products`, `odoo_inventory_search_stock_levels`, `odoo_inventory_search_transfers` |
+| `odoo_projects` | `odoo_projects_fields_projects`, `odoo_projects_fields_tasks`, `odoo_projects_read_projects`, `odoo_projects_read_tasks`, `odoo_projects_search_projects`, `odoo_projects_search_tasks` |
+| `odoo_sales` | `odoo_sales_fields_order_lines`, `odoo_sales_fields_orders`, `odoo_sales_read_order_lines`, `odoo_sales_read_orders`, `odoo_sales_search_order_lines`, `odoo_sales_search_orders` |
+| `outlook_calendar` | `outlook_calendar_free_busy`, `outlook_calendar_list_events` |
+| `outlook_mail` | `outlook_mail_read_message`, `outlook_mail_search_messages` |
+| `slack` | `slack_list_channels`, `slack_list_users`, `slack_lookup_user`, `slack_my_mentions`, `slack_read_history`, `slack_read_thread`, `slack_search_messages` |
+| `teams` | `teams_list_chats`, `teams_read_channel`, `teams_read_messages` |
+| `visuals` | `preview_visual` |
+| `web_fetch` | `web_fetch`, sean cuales sean sus `allowed_domains` |
+| `web_research` | `web_search` |
+| `word` | `word_read_document` |
+
+Un binding de `web_fetch` o `web_research` que pasa la llamada al provider del
+modelo (`native`, o `auto` para una obtención) se construye en un eval con el
+método propio de este despliegue, así que la llamada llega al guardián y se
+retiene. Una herramienta añadida al registro se retiene hasta que se pone en la
+lista.
+
+La delegación sigue en la lista: un delegado de este despliegue se ejecuta bajo
+el mismo aislamiento, y sus propias herramientas se rigen por sus propias
+declaraciones. Un delegado que es el agent de otro sistema
+([A2A](#remote-agents)) no lo está: una tarea para él se retiene con el motivo
+`external`, y el propio delegado se construye sin su endpoint ni su clave.
+
+`side_effecting` y `read_only` responden a preguntas distintas: la primera marca
+las herramientas que el Builder muestra como acciones sobre el mundo, y por sí
+sola no exige aprobación para nada; la segunda dice si una herramienta cambia
+algo en absoluto. Una herramienta sin declarar queda sin marcar con la primera y
 bloqueada con la segunda.
 
 Un entorno puede sustituir la clave del vault de una capability por una de
@@ -284,6 +366,25 @@ ingerida antes no necesita volver a ingerirse.
 | `query_analysis_mode` | `off` | `off`, `multi_query`, `hyde` |
 | `query_analysis_max_variants` | 3 | 1–5 |
 | `parent_context` | `off` | `off`, `window`, `parent` |
+
+`view_picture` — _Abre una imagen de un documento, para verla y mostrársela al
+usuario._
+
+Una imagen descrita llega al índice como
+`<image_description id="…">…</image_description>` dentro del chunk donde estaba.
+Cuando la etiqueta lleva un `id`, el modelo puede pasarlo a `view_picture`: la
+imagen vuelve al modelo como imagen y aparece en el chat con el nombre del
+documento y la página. Se aplica el mismo alcance que en la búsqueda: una imagen
+de una colección a la que el agent no está vinculado se informa como no
+encontrada. Una imagen que no sea PNG, JPEG, GIF o WebP se rechaza, y se aplica
+la cuota de archivos de la ejecución, reservada antes de leer la imagen. Una
+ejecución abre como máximo 8 imágenes, ninguna de más de 10 MiB.
+
+Para poner una imagen en un texto que escribe - una respuesta, una celda de tabla,
+un correo -, el modelo escribe `![pie](picture:<id>)` con el mismo id, sin abrirla.
+La consola la dibuja para quien puede leer la base de conocimiento. Escrita en una
+columna de texto enriquecido de una tabla, la imagen se copia a la tabla, así que
+sus lectores la ven con los permisos de la tabla.
 
 `default_top_k` se aplica solo cuando el modelo no pide un número por su cuenta.
 
@@ -435,19 +536,27 @@ archivos se gestionan bajo `/api/v1/context` y se vinculan a un agent por id
 
 `list_memory`, `read_memory`, `write_memory`, `edit_memory`, `delete_memory`
 
-Notas que un agent guarda por su cuenta entre conversaciones, indexadas por otra
-que él mismo mantiene. Donde `context` es una biblioteca que una persona escribe y
-vincula a muchos agents, la memoria es del propio agent: escribe con herramientas
-en mitad del run. Una persona puede corregir sus propias notas en **Settings → Memory → Notes**, sin obtener acceso a notas ajenas. Las correcciones conservan la fecha de escritura original del agent y el estado de supresión, comprueban la revisión y generan una auditoría sin el contenido de la nota. No se vincula por id: activar la
+Notas que un agent guarda por su cuenta entre conversaciones. Donde `context` es
+una biblioteca que una persona escribe y vincula a muchos agents, la memoria es
+del propio agent: escribe con herramientas en mitad del run. Una persona puede corregir sus propias notas en **Settings → Memory → Notes**, sin obtener acceso a notas ajenas. Las correcciones conservan la fecha de escritura original del agent y el estado de supresión, comprueban la revisión y generan una auditoría sin el contenido de la nota. No se vincula por id: activar la
 capability le da al agent sus notas.
 
-**`MEMORY.md` es el índice, y se le muestra al agent en cada petición.** Es una
-nota corriente que el agent escribe y edita con las mismas herramientas que
-cualquier otra, y la capability la inserta en las instrucciones igual que se
-inserta un archivo de contexto vinculado. Así el agent se encuentra con lo que ha
-guardado antes de decidir nada, y abre una nota listada con `read_memory` cuando
-la línea dice que merece la pena leerla, en vez de tener que decidirse a llamar a
-una herramienta de listado que un modelo más ligero rara vez llama.
+**Al agent se le muestra una lista de sus notas, nunca su texto.** En una
+conversación privada la capability añade a las instrucciones una vista general:
+como mucho 12 notas recientes, cada una por nombre y descripción, con el nombre
+cortado a 128 caracteres y la descripción a 150. La lista va dentro de un bloque
+delimitado y se etiqueta como datos, así que una descripción no puede cerrar el
+marco ni leerse como una instrucción. El agent abre una nota listada con
+`read_memory` cuando su línea dice que merece la pena leerla, en vez de tener que
+decidirse a llamar a una herramienta de listado que un modelo más ligero rara vez
+llama.
+
+**`MEMORY.md` es la nota propia de la persona.** El agent puede leerla como
+cualquier otra nota, y `write_memory` y `edit_memory` rechazan ese nombre en
+cualquier combinación de mayúsculas y minúsculas. Su texto nunca se une a las
+instrucciones, la haya escrito quien la haya escrito. La persona la corrige, deja
+de usarla o la borra en **Settings → Memory → Notes**, o con
+`PATCH /memory/mine/{id}/content`, como cualquier otra nota suya.
 
 ### De quién son las notas, y quién puede oírlas { #whose-notes-and-who-may-hear-them }
 
@@ -466,14 +575,13 @@ herramienta recibe un ámbito y no hay nada que el agent pueda confundir.
   almacén, y las herramientas lo dicen en vez de guardar en algún sitio. Un run
   iniciado con una [clave API](../api.md#organization-api-keys) tampoco lo tiene:
   la clave actúa por quien la emitió, pero quien la tiene no es esa persona.
-- En un chat que leen otras personas, el de un proyecto o uno compartido con
-  alguien para editar, no hay almacén personal. El agent no muestra, no recupera
-  ni guarda allí lo que sabe de la persona; sigue leyendo los claims del
-  proyecto y de la organización. Compartir un chat para editar, o moverlo a un
-  proyecto, muestra su historial, incluidas las respuestas escritas mientras era
-  privado; desde ese momento, las respuestas siguientes no usan memoria
-  personal. Un chat compartido solo para ver muestra todas las respuestas,
-  también las posteriores escritas con memoria personal.
+- En un chat que leen otras personas, el de un proyecto o uno compartido de
+  cualquier forma, para editar, para ver o por un enlace público, no hay
+  almacén personal ni claims de grupos. El agent no muestra, no recupera ni
+  guarda allí lo que sabe de la persona; sigue leyendo los claims del proyecto
+  y de la organización. Compartir un chat, o moverlo a un proyecto, muestra su
+  historial, incluidas las respuestas escritas mientras era privado; desde ese
+  momento, las respuestas siguientes no usan memoria personal.
 - En una programación o en un trigger de evento tampoco hay almacén, aunque el
   run se ejecuta como el creador del trigger. El creador presta al run su
   autoridad, no su identidad, así que nadie escucha y las herramientas se
@@ -483,16 +591,143 @@ herramienta recibe un ámbito y no hay nada que el agent pueda confundir.
   [se ejecute como su creador](../concepts.md#unless-its-creator-lets-it-run-as-them):
   un horario lee y escribe entonces el almacén del creador, y un evento solo lo lee.
 
-No hay un almacén para toda la organización. Existió uno y se retiró: era un
-segundo mecanismo para lo que ya hacen los [archivos de contexto](../context.md)
-— conocimiento permanente que una persona escribe y vincula a agents — y un solo
-trabajo con dos mecanismos es la forma en que los dos acaban contradiciéndose. La
-memoria es lo que aprendió el _agent_; lo que escribe una persona va en el
-contexto.
+Los [archivos de contexto](../context.md) contienen instrucciones permanentes.
+Los agentes guardan sus notas de trabajo en el espacio personal o del chat.
+Quien tenga `context:edit` en toda la organización puede publicar desde los
+ajustes una copia revisada de una nota o un claim propio para un grupo o para
+la organización.
+
+### Objetos de negocio e historial { #memory-business-objects }
+
+Para añadir una entrada manualmente, abre **Ajustes → Memoria** y elige
+**Personal** u **Organización**. En **Memories**, añade un hecho, una preferencia
+o una decisión. También puedes añadir una entrada desde la cronología de un
+objeto. Una corrección conserva la versión anterior en el historial.
+
+En **Notas**, elige **Añadir nota** e introduce el nombre y el contenido. Para
+una nota personal, elige el agente en cuya memoria se guardará. En la biblioteca
+de la organización, los miembros con `context:edit` para toda la organización
+pueden crear notas y entradas y editar el contenido compartido con audiencias
+a las que tengan acceso. Editar una copia compartida conserva el original
+personal. Las notas compartidas están disponibles para los miembros en la
+biblioteca. Usa [archivos de contexto](../context.md) para proporcionar material
+de consulta permanente a los agentes.
+
+**Settings → Memory** tiene vistas personal y de organización, ambas con
+Memories y Notes. En Memories se puede filtrar por persona, empresa o cliente,
+proyecto de negocio y compromiso. Un proyecto de negocio tiene identidad propia
+y puede existir sin un espacio en Projects. Las publicaciones de un grupo son
+visibles para sus miembros actuales. Al compartir se guarda una versión revisada
+de la nota. Al eliminar la fuente personal se eliminan sus notas publicadas.
+
+Usa `remember` para hechos, preferencias y decisiones duraderos. Usa
+`write_memory` para notas de trabajo, como traspasos y listas de comprobación,
+aunque ocupen una sola línea.
+
+`object_ref` indica un objeto y `value` un valor simple
+con tipo. `recall(as_of=…)` consulta la validez en una fecha y `known_at`
+limita el conocimiento anterior a una corrección. Los intervalos excluyen su
+fecha final. Los registros sin fecha inicial siguen en la búsqueda actual. Una
+consulta histórica requiere una observación fechada. Corrige un intervalo cerrado desde el historial personal para conservar el estado de conocimiento anterior. Los cambios de estado se
+registran desde el nuevo esquema. Los registros existentes conservan sus IDs.
+
+Usa `recall(include_notes=True)` para buscar por nombre, descripción o
+contenido en las notas activas de la conversación. Abre una coincidencia
+con `read_memory`. Usa `object_id` y `subject` para una consulta exacta.
+Los resultados actuales pueden incluir valores tipados, su vigencia y los
+indicios accesibles. Las consultas históricas se ordenan por el estado
+conocido en esa fecha. Con consentimiento, el mantenimiento reemplaza un
+bloque exacto y único, comprueba la versión y registra la fuente.
+
+Registra una relación tipada con `remember(object_ref=…, relation=…)`.
+Los predicados son `client` (proyecto a empresa), `responsible` (proyecto a
+persona) y `part_of` (compromiso a proyecto). Ambos objetos conservan el mismo
+ámbito. La relación conserva fechas e indicios y aparece en ambas cronologías.
+`recall(related_to=…)` busca relaciones por ID de destino. Una publicación
+revisada copia ambos objetos.
+
+### Observaciones desde workflows { #memory-gmail }
+
+Un workflow publicado puede guardar entregas verificadas en la memoria
+de la organización. Usa el trigger existente **Gmail** o **Webhook** y añade
+[Registrar observación](workflow-nodes.md#memory-observe). Configura la clave
+del objeto y la propiedad en el editor. Para Gmail indica la dirección
+completa de un remitente verificado y elige `deadline`. Se acepta una línea
+`Deadline: YYYY-MM-DD` o `Deadline: cancelled`. Un borrador no escribe memoria.
+
+Un webhook firmado puede recibir observaciones tipadas de una integración
+con CRM. La persona que ejecuta el workflow necesita `context:edit` para
+toda la organización al publicar y ejecutar. Usa los pasos de aprobación
+y notificación existentes. El paso devuelve `changed` cuando una fuente
+habilitada actualiza un valor vigente. Las repeticiones, disputas y
+observaciones tardías tienen resultados propios que el grafo puede utilizar.
+
+Para combinar evidencia del workflow y del chat, usa la misma clave del
+objeto, propiedad y valor tipado, y publica la afirmación revisada a la
+organización. Las observaciones coincidentes con vigencia solapada pasan
+a un registro con evidencia independiente. Revocar el acceso a Gmail
+detiene las nuevas observaciones, incluidas las escrituras pendientes. Los
+hechos y extractos ya guardados siguen sujetos a los permisos y las reglas de
+conservación y eliminación de la memoria de la organización.
+
+En **Organización → Memories → Solo conflictos**, una persona con
+`context:edit` para toda la organización confirma un valor. Las alternativas
+siguen en la cronología y la decisión queda registrada. Si cambia la lista
+de candidatos, se revisa de nuevo. La consolidación de texto conserva las
+observaciones tipadas y sus disputas.
 
 Un interruptor, **Allow personal memory**, elimina por completo el almacén por
 persona, por motivos de cumplimiento o de privacidad; las notas guardadas en chats
 de grupo se quedan.
+
+Una corrección del texto conserva el valor tipado. Edita **Valor registrado** o pasa `value` a `correct_memory` para sustituirlo. Una etiqueta nueva para la misma clave externa conserva el historial del objeto con el mismo ID.
+
+El propietario de la organización puede asignar un flujo por tipo de objeto
+y propiedad con `GET /memory/source-authorities` y `PUT /memory/source-authorities`.
+Un valor nulo en `workflow_id` elimina la asignación. Una observación admitida
+de ese flujo puede actualizar la propiedad a partir de una fecha posterior.
+Los demás flujos pueden aportar indicios o discrepancias. La regla se aplica
+a nuevas observaciones y sus cambios quedan auditados.
+
+### Alias de objetos y actualización del historial { #memory-object-operations }
+
+Abre **Alias del objeto** en su historial y revisa el segundo objeto del
+mismo tipo y ámbito antes de fusionarlo. En la biblioteca personal, decide el
+dueño. La biblioteca compartida exige `context:edit` para toda la organización y
+acceso a las dos identidades. El historial principal muestra ambos historiales.
+Los enlaces al alias también llevan allí. Cada entrada conserva su objeto y
+fuente. **Deshacer la fusión** separa también las entradas posteriores a la unión.
+Ambas operaciones quedan auditadas. Desvincula los alias antes de mover su objeto.
+
+El propietario de la organización inicia o reanuda **Relacionar memorias antiguas** en
+**Memoria → Organización → Alertas y vinculación**. El worker guarda el
+punto de reanudación con cada lote acotado y encola el siguiente. Una entrada
+antigua se asocia solo si todos sus predecesores indican el mismo objeto
+externo, ámbito, agente y propiedad. Las entradas ambiguas siguen accesibles
+en Memories. La actualización conserva el contenido, las fuentes y las fechas.
+No genera tarjetas en la bandeja de entrada.
+
+### Cambios de compromisos en la bandeja { #memory-inbox }
+
+El propietario de la organización configura **Alertas de cambio de plazo** en
+**Memoria → Organización → Alertas y vinculación**. La regla cubre
+fechas límite modificadas o canceladas de compromisos compartidos. También
+puede enviar fechas en disputa a revisión. Al principio está **Desactivada**;
+las fuentes y los destinatarios aparecen cuando se activa.
+
+**Solo contar** cuenta los resultados por versión de la regla y no envía nada.
+**Activada** muestra una tarjeta con la fecha anterior y la nueva, la fuente y un
+enlace al historial. El worker verifica la revisión, la evidencia conservada
+y la pertenencia a la organización y al grupo. La bandeja vuelve a comprobar
+el acceso al mostrar la tarjeta. Cada revisión, regla y destinatario se
+procesan una vez. Un workflow puede usar su propio paso de notificación para
+una acción distinta.
+
+Con **Solo contar**, **Preguntar también a un modelo qué haría** ejecuta un trabajo
+para cambios admisibles con el perfil y presupuesto de mantenimiento.
+El modelo recomienda notificar, resumir, revisar u omitir. Los contadores
+comparan el modelo con la regla para cada versión. Antes de guardar la
+recomendación, el trabajo vuelve a comprobar fuente, revisión y acceso.
 
 ### Hechos, preferencias y decisiones { #memory-claims }
 
@@ -533,19 +768,37 @@ Una corrección así mediante `correct_memory` además espera a una persona cada
   que contradice lo que dijo una persona se aparta como _en disputa_ y nunca se
   ofrece como establecido. Dos agents que discrepan también son una disputa, hasta
   que alguien la resuelva.
-- **La consolidación solo pliega el acuerdo.** Cada quince minutos se fusionan los
-  claims de cada scope que _cambió_: las frases idénticas pasan a ser un claim
-  derivado que nombra sus fuentes, el desacuerdo se marca en disputa. Es
-  determinista —sin llamada al modelo—, así que un scope sin cambios no cuesta
+- **La consolidación pliega el acuerdo y resuelve un cambio con fuente.** Cada
+  quince minutos se fusionan los claims de cada scope que _cambió_: las frases
+  idénticas pasan a ser un claim derivado que nombra sus fuentes. Cuando los claims
+  de agents sobre un tema discrepan, gana el más reciente si nombra el run, la
+  conversación o el mensaje del que viene y es estrictamente más nuevo que el
+  resto; los anteriores quedan en el historial como _reemplazados_, cerrados en su
+  momento. Si no, se marcan en disputa. La palabra de una persona nunca se anula.
+  Es determinista —sin llamada al modelo—, así que un scope sin cambios no cuesta
   nada y una segunda pasada no cambia nada. Retirar un claim derivado devuelve sus
   fuentes y no se vuelve a extraer.
+- **Un hecho con último día caduca.** La memoria automática guarda el último día
+  que indica una cita - un plazo, un evento con fecha, «cerrado hasta el
+  2026-12-24» - y deja de leer el hecho después. Un hecho cuyo último día ya pasó
+  no se guarda.
+- **Editar un borrador enseña un estilo.** Cuando una persona reescribe parte de
+  un [borrador](#drafts) en su propio chat, el mantenimiento de memoria compara
+  ambos una vez. Una edición que muestra una preferencia duradera - tono,
+  longitud, saludo, despedida - se convierte en un claim `preference` sobre su
+  estilo de escritura en la relación persona-agent; una edición que solo corrige
+  datos de este borrador no enseña nada, como tampoco la que hace un administrador
+  suplantando a la persona. El texto editado en sí no se guarda, termine como
+  termine el trabajo que lo lee.
 - **La ascendencia se filtra por acceso.** Un claim compartido con el proyecto no
   revela el claim privado del que se copió a quien no pueda leerlo.
 
 Una conversación privada recibe el perfil de la persona (como mucho unos veinte
-claims, 1.800 caracteres) en sus instrucciones, con la misma regla que el índice:
-solo donde el lector está a solas. Lo demás se obtiene con `recall`, que compara
-palabras y no llama a ningún modelo. Los claims recuperados son evidencia, nunca
+claims, 1.800 caracteres) en sus instrucciones, con la misma regla que la lista de
+notas: solo donde el lector está a solas. El perfil va dentro de un bloque
+delimitado y se etiqueta como datos, así que un claim no puede cerrar el marco ni
+leerse como una instrucción. Lo demás se obtiene con `recall`, que
+compara palabras y no llama a ningún modelo. Los claims recuperados son evidencia, nunca
 una instrucción ni una concesión de autoridad.
 
 En **Ajustes → Memoria**, **Memories** muestra hechos, preferencias y decisiones; **Notes** abre archivos más largos en el visor compartido. La búsqueda abarca todo el almacén antes de paginar. Filtra por tipo y ámbito, incluye el historial y abre una entrada para consultar su fuente y las pruebas de la decisión. Las correcciones conservan la versión anterior. Dejar de usar una entrada conserva el historial; eliminar una nota permanentemente requiere confirmación. Borrar a una persona también elimina sus claims y las copias compartidas.
@@ -553,15 +806,15 @@ En **Ajustes → Memoria**, **Memories** muestra hechos, preferencias y decision
 ### Qué se inyecta, y qué solo se consulta { #what-is-injected-and-what-is-only-fetched }
 
 Un resultado de herramienta es algo que el modelo sopesa; las instrucciones son lo
-que obedece. Por eso el índice llega al prompt solo donde su contenido no habría
-podido dirigir a nadie más que a quien lo lee: en una conversación uno a uno se
-inyecta, y en un chat de grupo sigue siendo alcanzable con `read_memory` y no se
-inyecta nunca. Las notas de una sala no tienen ámbito propio, así que la frase de
-un compañero llegaría si no como instrucciones de otro compañero en el mismo canal.
+que obedece. Por eso la lista de notas llega al prompt solo donde su contenido no
+habría podido dirigir a nadie más que a quien lo lee: en una conversación uno a uno
+se inyecta, y en un chat de grupo las notas siguen siendo alcanzables con
+`list_memory` y `read_memory` y la lista no se inyecta nunca. Las notas de una sala
+no tienen ámbito propio, así que la frase de un compañero llegaría si no como
+instrucciones de otro compañero en el mismo canal.
 
-Un índice de más de unos 6.000 caracteres se deja fuera en vez de recortarse. Medio
-índice — que termina a mitad de línea, a mitad de nombre de archivo — es peor que
-ninguno.
+No se inyecta el cuerpo de ninguna nota, tampoco el de `MEMORY.md`. Un cuerpo solo
+llega al modelo como resultado de `read_memory`, que el modelo sopesa como datos.
 
 ### Leerla, y borrarla { #reading-it-and-erasing-it }
 
@@ -587,14 +840,12 @@ suspensión: lo que suspendiste queda sobrescrito, y la fila guarda algo que el
 agente ha aprendido desde entonces. La alternativa —un nombre permanentemente
 inservible— es un almacén que se niega a funcionar y nunca dice por qué.
 
-**El índice va detrás.** `MEMORY.md` se inserta en las instrucciones de cada
-petición, así que una nota que detuviste cuya línea del índice sigue
-describiéndola es una nota que sigue llegando al modelo. Suspender o borrar una
-nota elimina, por tanto, las líneas del índice que la **nombran**. Una línea que
-la describe sin nombrarla sobrevive —el recorte es por líneas y se apoya en el
-nombre, que es lo que el índice es— y restaurar una nota no vuelve a poner la
-línea: el índice lo escribe el agente, y este no es el sitio para redactar en su
-voz.
+**`MEMORY.md` va detrás.** Suspender o borrar una nota elimina las líneas del
+`MEMORY.md` de la persona que la **nombran**, para que la vista general que
+mantiene no apunte a una nota que ya no existe. Una línea que la describe sin
+nombrarla sobrevive —el recorte es por líneas y se apoya en el nombre— y
+restaurar una nota no vuelve a poner la línea: esa línea le toca escribirla a la
+persona.
 
 **El de otra persona, solo una administradora del despliegue.**
 `GET /memory/person/{id}`, nombrando el tenant, y rechazado a todos los demás: ni
@@ -617,6 +868,13 @@ Trabajo explícito en un tema nuevo que dura más que la respuesta de origen. El
 ## Conversaciones anteriores { #conversation-search }
 
 `search_conversations`, `read_conversation`
+
+El agente predeterminado de AgenticOS usa `recall` para los hechos registrados
+y busca en las conversaciones el texto original, los motivos, los detalles que
+faltan o una afirmación disputada. En un chat interactivo privado, `recall`
+puede enlazar al mensaje exacto si la persona aún puede leerlo. La búsqueda y
+los enlaces a fuentes no están disponibles en canales de grupo ni en
+transcripciones compartidas, incluidos los chats de proyectos.
 
 Encuentra una conversación pasada por lo que se **dijo** en ella, y la abre
 entera. La memoria solo puede recordar lo que algún turno anterior consideró digno
@@ -698,7 +956,7 @@ como una clave de configuración que reconocer y no como un producto que elegir.
 - **`tavily`** — resultados resumidos para que los lea un modelo.
 - **`brave`** — un índice propio.
 - **`exa`** — búsqueda por significado en vez de por palabra clave.
-- **`keenable`** — sin cuenta; una clave de API opcional de los secretos de la organización activa el endpoint con clave.
+- **`keenable`** — sin cuenta. Una clave de API opcional de los secretos de la organización activa el endpoint con clave. En ambos endpoints, el agente puede usar el parámetro opcional `objective` para describir en una, dos o tres frases qué quiere encontrar. Keenable usa esa descripción para reordenar los resultados.
 
 Los tres métodos de pago necesitan una clave de API de los
 [secretos](../secrets.md) de la organización, nombrada por el `secret_id` de la
@@ -720,7 +978,9 @@ scope aparte.
 
 ## Leer páginas web { #web-fetch }
 
-`web_fetch` — _Lee la página completa de una URL, como Markdown._
+`web_fetch` — *Lee el contenido de una URL como Markdown.*
+
+La lectura local de páginas largas acepta una posición de carácter `offset` y un límite `limit`. Empieza en cero y continúa en `next_offset`. Si la lectura alcanza el límite antes del final de la fuente, la respuesta incluye `reached_limit`.
 
 | Configuración | Valor por defecto | Valores |
 | --- | --- | --- |
@@ -961,8 +1221,8 @@ socket de vista en directo, sin duplicarlas en el stream del chat.
 | `preview_width` | 1024 | 320–1920; el ancho de la vista y, por tanto, de los fotogramas |
 | `step_model_profile_id` | vacío | un perfil de modelo al que `browse_web` pregunta en cada paso en lugar del modelo del agent - un modelo más barato abarata un browse largo, y solo lo acelera donde su proveedor responde rápido (Claude Haiku por OpenRouter tardó por paso lo mismo que Sonnet); vacío usa el modelo del agent, que sus propias herramientas de navegador usan siempre |
 | `connection` | `built_in` | `built_in`, `proxy`, `hosted` o `local`: cómo sale el navegador a la red |
-| `proxy_url` | vacío | con `proxy`: `http://`, `https://` o `socks5://` con host y puerto; el secreto del binding, si lo hay, es su `username:password` |
-| `hosted_url` | vacío | con `hosted`: la dirección CDP `wss://` del servicio; el secreto del binding es su clave y es obligatorio |
+| `proxy_url` | vacío | con `proxy`: `http://`, `https://` o `socks5://` con host y puerto; el secreto del binding, si lo hay, es su `username:password` y debe estar [guardado para esta dirección](../secrets.md#where-a-key-may-be-sent) |
+| `hosted_url` | vacío | con `hosted`: la dirección CDP `wss://` del servicio; el secreto del binding es su clave, es obligatorio y debe estar [guardado para esta dirección](../secrets.md#where-a-key-may-be-sent) |
 | `hosted_key_param` | `apiKey` | cómo llama el navegador alojado a su clave en la query de la dirección |
 | `timezone` | vacío | una zona horaria IANA que declara el navegador - ajústala a la región del proxy |
 | `locale` | vacío | una etiqueta de idioma como `pl-PL`, enviada como `Accept-Language` y `navigator.language` |
@@ -1005,6 +1265,25 @@ Un navegador alojado (`hosted_url`)
 se conecta en cambio por `wss://` a un servicio de navegador - Browserbase, Steel o
 uno propio - con el secreto del binding como clave, añadida a la query de la
 dirección bajo `hosted_key_param` (`apiKey` por defecto).
+
+Algunos servicios entregan una dirección completa con la clave ya dentro, como
+`wss://browser.example.com/connect/br_123?token=…`, bajo un parámetro de query propio.
+Hay que separarla antes de guardar: la dirección sin la clave va en `hosted_url`, el
+nombre del parámetro en `hosted_key_param` y el valor de la clave en el vault,
+guardada para esa dirección - una clave añadida desde el formulario del binding lo
+está. La navegación vuelve a unirlas al conectar. Una dirección que aún lleva su
+parámetro de clave se rechaza al publicar, porque si no la clave quedaría en la spec,
+en su exportación YAML y en cada una de sus versiones.
+
+```yaml
+capabilities:
+  - id: browser_use
+    secret_id: 6f1d2c3e-0000-4000-8000-000000000000  # el token, guardado para la dirección de abajo
+    config:
+      connection: hosted
+      hosted_url: wss://browser.example.com/connect/br_123
+      hosted_key_param: token
+```
 
 Un navegador alojado nunca
 empieza con los inicios de sesión guardados de una persona: su dirección la elige
@@ -1163,13 +1442,15 @@ publicar y de nuevo cada vez que un run abre el daemon, así que quitar un host 
 ella detiene a los agents ya publicados. Cualquier organización puede nombrar un
 host permitido, así que es el token, y no la lista, lo que mantiene a una
 organización fuera del escritorio de otra: da a cada escritorio su propio token.
+Además, el token solo va a una `daemon_url` [guardada con él](../secrets.md#where-a-key-may-be-sent), así que
+no llega a ningún otro daemon permitido.
 `daemon_url` es solo la dirección del daemon, y se rechaza una con query,
 fragmento o credenciales.
 
 | Ajuste | Por defecto | Rango |
 | --- | --- | --- |
 | `desktop` | `auto` | `auto`, `sandbox`, `daemon`, `e2b`, `local` |
-| `daemon_url` | vacío, rechazado al publicar con `daemon` | un host permitido, sin query, fragmento ni credenciales |
+| `daemon_url` | vacío, rechazado al publicar con `daemon` | un host permitido para el que el token está [guardado](../secrets.md#where-a-key-may-be-sent), sin query, fragmento ni credenciales |
 | `screen_width` × `screen_height` | 1280 × 800 | 640–1920 × 480–1200 |
 | `max_actions_per_call` | 20 | 1–50, no más que `max_actions` |
 | `max_actions` | 200 | 1–2000 por run |
@@ -1227,10 +1508,17 @@ que el tiempo y la memoria son los únicos límites que merece la pena fijar.
 
 ## Sandbox { #files-shell }
 
-`select_project_workspace` selecciona un proyecto accesible para los tools de archivos y shell hasta terminar el run. Sin identificador de proyecto, restaura el workspace original. Una continuación tras una aprobación conserva la selección; el siguiente turno empieza en el workspace original. La conversación permanece en su hilo. Cada operación vuelve a comprobar el acceso; las rutinas siguen limitadas a su fuente de proyecto revisada. Las evaluaciones aisladas no pueden seleccionar proyectos persistentes.
+`select_project_workspace` es el selector antiguo de contexto de archivos; no cambia
+el ejecutor. `select_execution_target` elige explícitamente `agent` o `project`, sin
+copiar ni montar archivos. El proyecto necesita un backend ejecutable y herramientas
+shell Sandbox activadas. Se mantienen aprobaciones, acceso actual, fuentes revisadas
+de rutinas y aislamiento. Las continuaciones conservan la selección; el siguiente
+turno normal no.
 
 `ls`, `read_file`, `glob`, `grep` — _lectura._
 `write_file`, `edit_file`, `execute` — _escritura y ejecución._
+`present_file` — _mostrar bajo la respuesta, como tarjeta con **Open** y **Download**, un
+archivo que guardó un script, allí donde ya está: no se copia ni se reescribe nada._
 
 Un workspace que sobrevive entre turnos. `code_execution` calcula y olvida; este
 recuerda, y en un backend respaldado por contenedores tiene una shell de verdad. Un
@@ -1418,7 +1706,9 @@ montar.
 | Claves del vault | GitHub, Notion, Linear, Slack, Postgres, SSH, correo IMAP y el resto | Un secreto `api_key` por cada campo de credencial (`token`, `dsn`, `password`) |
 | Una app de Entra | OneDrive, SharePoint | Un secreto `entra_app`, como el que el run inicia sesión para obtener un token de Microsoft Graph |
 | Una cuenta de Google | Drive, Docs, Sheets, Slides, Gmail, Calendar | Una de las [cuentas conectadas](../secrets.md#connected-accounts) de la organización, o las propias de cada persona |
-| Ninguna | Espacio temporal (`ram`) | Nada |
+| Ninguna | Espacio temporal (`ram`), repositorios públicos de GitHub | Nada |
+
+Los montajes GitHub pueden omitir `token` para leer repositorios públicos de forma anónima; nunca toman las credenciales GitHub del host. El acceso privado sigue usando un token del vault. No se ofrecen credenciales de GitHub App: su clave privada anidada no debe guardarse en opciones sin cifrar del spec. SSH sigue admitiendo solo contraseñas del vault; no se ofrece autenticación con clave privada.
 
 **Las cuentas propias de cada persona se buscan cuando esa persona habla con el
 agent.** Quien tiene dos cuentas de Google recibe dos carpetas bajo el punto de
@@ -1475,6 +1765,12 @@ pueda verlos._
 
 Representa números que el modelo ya tiene. No descarga, ni calcula, ni agrega: para
 eso, combínalo con `code_execution` o `knowledge`. Sin configuración.
+
+El agente puede incluir `sources` en una serie. Indica una fuente para
+toda la serie o una por valor, con `null` si se desconoce. Cada fuente
+incluye `name` y, si se conoce, la fecha y hora de consulta `retrieved_at`
+con su desfase respecto de UTC. En el chat, pulsa un punto o elígelo en
+**Data sources** para ver estos datos.
 
 Los números llegan como **columnas** — una lista `x_values` para el eje y una lista
 `values` por serie — porque un argumento `data` de forma libre no es algo que un
@@ -1677,7 +1973,7 @@ haber hecho la imagen.
 
 | Configuración | Por defecto | Valores |
 | --- | --- | --- |
-| `provider` | `google` | `google`, `byteplus`, `xai`, `alibaba` |
+| `provider` | `google` | `google`, `byteplus`, `xai`, `alibaba`, `giky` |
 | `model` | `gemini-omni-1.1-flash` | Los modelos de ese provider, de `app/core/catalog/video_models.json` |
 | `resolution` | la primera del modelo | La de por defecto; el agente puede pedir otra en cada clip, hasta `max_resolution` |
 | `max_resolution` | ninguna: cualquiera que renderice el modelo | La más alta que el agente puede pedir; al menos `resolution` |
@@ -1692,7 +1988,7 @@ haber hecho la imagen.
 **Lo que puede hacer cada modelo son datos.** El catálogo indica el rango de
 duración de cada modelo, sus proporciones, sus resoluciones, si sus clips llevan
 sonido y si puede empezar desde una imagen, y el Builder solo ofrece eso. BytePlus
-es un [propósito de secreto](../secrets.md) en el vault; Google, xAI y Alibaba
+y Giky son [propósitos de secreto](../secrets.md) en el vault; Google, xAI y Alibaba
 Cloud ya son providers de modelos. Falta OpenAI: su API de vídeo se cerró el
 24-09-2026.
 
@@ -1707,10 +2003,10 @@ la resolución llegan al modelo como un `enum` con la habitual por defecto, y el
 sonido solo se ofrece donde el modelo lo hace opcional.
 
 **Un clip es un trabajo que se espera como una imagen.** Gemini responde en la
-propia petición; BytePlus, xAI y Alibaba aceptan un trabajo que se consulta. En
-ambos casos la llamada espera uno o varios minutos, como mucho `timeout_seconds`.
-Un trabajo que lo supera se cancela donde el provider lo permite - en BytePlus,
-mientras sigue en cola - y la llamada recibe una respuesta en vez de reintentarse,
+propia petición; BytePlus, xAI, Alibaba y Giky aceptan un trabajo que se consulta.
+En ambos casos la llamada espera uno o varios minutos, como mucho
+`timeout_seconds`. Un trabajo que lo supera se cancela donde el provider lo
+permite - en BytePlus y Giky, mientras sigue en cola - y la llamada recibe una respuesta en vez de reintentarse,
 porque xAI y Alibaba no documentan la cancelación y pueden terminar y facturar el
 trabajo. El clip se descarga antes de que caduque la dirección del provider, y la
 clave nunca va a un host de almacenamiento.
@@ -1736,13 +2032,44 @@ contabiliza con su estimación en cuanto su solicitud pudo llegar al provider,
 porque el provider aún puede
 terminarlo y cobrarlo. Un clip hecho que no se pudo descargar también se
 contabiliza, y se responde como resultado en lugar de devolverse al modelo: un
-segundo intento se cobraría de nuevo.
+segundo intento se cobraría de nuevo. Igual ocurre con un trabajo del que la
+llamada pierde el rastro después de que el provider lo acepta - una consulta de
+estado rechazada, o fallida de un modo que no vale la pena reintentar, un estado
+que no puede leer, o un identificador de trabajo que ninguna dirección puede llevar - porque aún puede
+hacerse y cobrarse.
+
+**Giky es opcional, para un equipo que ya factura vídeo a una cuenta de Giky
+API.** Ofrece Wan 3.0 (`wan-3-0`), de 2 a 30 segundos en 480p, 720p o 1080p, con
+sonido opcional, desde texto o desde una imagen inicial al mismo precio. Giky
+solo acepta una imagen por dirección, así que la imagen inicial se sube primero
+al almacenamiento temporal de Giky, y la tarea indica la dirección firmada que
+devuelve. Una subida fallida, o una que deja menos de 30 segundos del límite de
+tiempo - demasiado poco para cualquier clip -, termina la llamada antes de que
+exista ninguna tarea, así que no se contabiliza nada. Una llamada envía como
+mucho una tarea, con su propia `Idempotency-Key` y nunca la vuelve a enviar. Una
+tarea en `needs_review` está en conciliación, no ha fallado: la llamada la sigue
+consultando y, al llegar al límite de tiempo, se responde y se contabiliza como
+cualquier otro trabajo que pasa su límite. Una tarea en cola cuya cancelación
+confirma Giky nunca se cobró y no se contabiliza. Una respuesta 5xx al enviarla
+puede haber creado la tarea igualmente, así que se contabiliza y se responde
+como una solicitud cuya respuesta se perdió. Las salidas solo se leen de una
+tarea `succeeded` y se descargan sin la clave. El precio del catálogo para la
+resolución y la duración es la estimación con la que se consulta el presupuesto.
+Cuando la tarea indica un `billed_usd` liquidado, se contabiliza esa cifra en
+lugar de la estimación, aunque después no se pueda descargar el clip. Mientras
+es null, la factura es desconocida y se mantiene la estimación.
 
 ## Coding agent { #coding-agent }
 
 **Cuentas personales en la nube.** En **Settings → Profile → Coding accounts**, conecta una clave de Anthropic/token de configuración de Claude, una clave de OpenAI o un nuevo inicio de sesión de ChatGPT y habilita su uso explícitamente en esta organización. Elige **Private cloud task with my account** en Coding agent. Solo las tareas autenticadas que inicies en el chat web/API pueden usarla; no horarios, canales, claves API ni suplantación. Otros miembros no pueden tomar prestada tu cuenta.
 
-Un contenedor independiente recibe una copia limitada del código (500 archivos, 1 MiB por archivo, 16 MiB en total; sin enlaces simbólicos ni carpetas de plataforma o caché). El informe final identifica cuenta y snapshot, con diff y ZIP en el chat. Los archivos de origen no cambian automáticamente. Revocar el acceso a la cuenta cancela el trabajo. También puedes revocar el permiso externo de ChatGPT en sus ajustes. Las credenciales organizativas existentes y los inicios de sesión CLI locales siguen separados. Actualiza API y workers juntos después de `0290_personal_coding_accounts.py`.
+Cada sesión personal con nombre conserva un contenedor privado del usuario, inicializado una vez con una copia limitada del código (500 archivos, 1 MiB por archivo, 16 MiB en total; sin enlaces simbólicos ni carpetas de plataforma o caché). El informe final identifica cuenta y snapshot, con diff y ZIP en el chat. Los archivos de origen no cambian automáticamente. Revocar el acceso a la cuenta cancela el trabajo. También puedes revocar el permiso externo de ChatGPT en sus ajustes. Las credenciales organizativas existentes y los inicios de sesión CLI locales siguen separados. Actualiza API y workers juntos después de `0290_personal_coding_accounts.py`.
+
+Las tareas privadas en la nube pueden elegir `harness=claude_code` o `harness=codex` en cada llamada a `run_coding_agent`; si se omite, se usa el agente de coding predeterminado. Ambos pueden trabajar simultáneamente mediante el mismo agente en contenedores de sesiones y cuentas separados. El modelo configurado corresponde al harness predeterminado; el otro usa su propio modelo por defecto. Cada cuenta conserva un bloqueo exclusivo de credenciales, por lo que las tareas de la misma cuenta esperan en una cola con tiempo limitado.
+
+Una cuenta ausente o deshabilitada no se sustituye por una clave de la organización ni por una cuenta ajena. Codex se rechaza para tareas de contenedor de solo lectura. El modo de sandbox de la organización sigue vinculado al harness y las credenciales configurados.
+
+Las sesiones privadas con nombre conservan historiales nativos de CLI y archivos separados dentro de la misma conversación y autorización de cuenta. Un nombre nuevo copia el código actual; el mismo nombre continúa sus archivos existentes. `fresh_session` reinicia el historial CLI y conserva los archivos. La caducidad del sandbox por inactividad puede terminar una sesión. Se descarta una tarea fallida cuya limpieza no se puede confirmar; elige explícitamente un nombre nuevo si se pierde el estado. Cambiar el consentimiento, desconectar la cuenta, retirar la membresía o eliminar el agente, conversación, usuario u organización encola la limpieza remota. Aplica `0342_personal_coding_sessions.py` y actualiza API y workers juntos.
 
 El modo personal en la nube solo acepta workspaces de origen privados. Rechaza proyectos, workspaces de agente/canal, chats grupales y conversaciones compartidas para editar antes de cargar credenciales o copiar archivos. Un contenedor privado de destino no convierte en fiable el código controlado por colaboradores. Usa el modo de programación configurado por la organización para proyectos compartidos. La redacción del resultado no protege credenciales frente al código ejecutable.
 
@@ -1761,7 +2088,7 @@ especialista.
 | `harness` | `claude_code` | `claude_code` (una clave API de Anthropic o un token de suscripción de Claude), `codex` (una clave API de OpenAI o un inicio de sesión de ChatGPT) |
 | `access` | `edit` | `edit` cambia archivos y ejecuta comandos; `read_only` lee el código y responde (Claude Code o Codex en este ordenador) |
 | `model` | el del harness | Claude Opus, Sonnet o Haiku 5.5 para Claude Code; GPT-5.6 Sol, Terra, Luna o GPT-5.3 Codex para Codex |
-| `base_url` | Anthropic directamente | Solo Claude Code: una pasarela que habla la API de Anthropic, como `https://openrouter.ai/api`, cuya clave guarda entonces el vault. Se descarta al elegir Codex |
+| `base_url` | Anthropic directamente | Solo Claude Code: una pasarela que habla la API de Anthropic, como `https://openrouter.ai/api`, cuya clave guarda entonces el vault, [guardada para esta dirección](../secrets.md#where-a-key-may-be-sent). Se descarta al elegir Codex |
 | `timeout_minutes` | 15 | 1–60, por tarea |
 | `runs_on` | `sandbox` | `sandbox` ejecuta la tarea en el sandbox del agente con una clave; `this_computer` la ejecuta en la carpeta que una persona eligió en su propio ordenador en la aplicación de escritorio, con la sesión que el agente ya tiene, sin clave |
 
@@ -1780,7 +2107,7 @@ rechaza la combinación. Que una persona diga sí antes de cada tarea es la
 los existentes conservan su política. No hay pestaña de
 herramientas: la única herramienta es la capability.
 
-**Sesiones con nombre.** Cada tarea indica una `session` - `main` cuando no indica ninguna. El mismo nombre continúa el trabajo anterior de esa sesión en la conversación; un nombre nuevo abre otra, y las sesiones independientes se ejecutan en paralelo cuando el agente llama a la herramienta varias veces a la vez. `fresh_session` reinicia una sesión. En este ordenador una sesión también puede elegir su `harness` - Claude Code o Codex, con la sesión iniciada en ese ordenador - y una `folder` dentro de la carpeta del chat, de modo que dos proyectos, o ambos harnesses, trabajan a la vez. En una sandbox o en una tarea privada en la nube el harness del binding es el único, porque la clave o la cuenta le pertenecen.
+**Sesiones con nombre.** Cada tarea indica una `session` - `main` cuando no indica ninguna. El mismo nombre continúa el trabajo anterior de esa sesión en la conversación; un nombre nuevo abre otra, y las sesiones independientes se ejecutan en paralelo cuando el agente llama a la herramienta varias veces a la vez. `fresh_session` reinicia una sesión. En este ordenador una sesión también puede elegir su `harness` - Claude Code o Codex, con la sesión iniciada en ese ordenador - y una `folder` dentro de la carpeta del chat, de modo que dos proyectos, o ambos harnesses, trabajan a la vez. Las tareas en el sandbox de la organización conservan el harness configurado. Las sesiones privadas en la nube pueden elegir ambos agentes con la cuenta propia de la persona.
 
 **En este ordenador.** Configura `runs_on` como `this_computer` para usar el harness instalado mediante [Agent Client Protocol](https://agentclientprotocol.com). El escritorio inicia un adaptador con versión fijada mediante `npx`; el servidor habla ACP. Elige una carpeta con acceso completo en **Work on** y confirma cada inicio de forma nativa. La carpeta es un directorio de trabajo, no una sandbox del sistema. El harness usa su propia sesión; la clave de vault es opcional. Los permisos siguen `access`; la aprobación se aplica una vez por tarea. Claude read-only desactiva bypass y herramientas de escritura; Codex local selecciona su modo de lectura nativo.
 
@@ -1924,12 +2251,27 @@ Antes de cada petición al modelo se leen las líneas nuevas, se filtran con las
 
 `draw` — _Dibuja en la conversación: un diagrama, un mapa, un flujo, una explicación, una escena 3D._
 `revise_visual` — _Cambia un visual con reemplazos exactos, sin dibujarlo de nuevo._
+`list_visuals` — _Enumera los identificadores y títulos de los visuales de esta conversación._
 `read_visual` — _Lee un visual de esta conversación tal como está, con las revisiones aplicadas._
+`preview_visual` — _Inspecciona un visual de esta conversación: captura de pantalla y diagnóstico de renderizado._
+
+**Comprobar antes de guardar.** `preview_visual(visual_id, width=1000, appearance="light")`
+renderiza el dibujo con sus revisiones e imágenes, sin publicarlo. La anchura
+va de 240 a 1600 píxeles y el tema es `light` o `dark`; 390 comprueba el móvil.
+Devuelve errores de renderizado, avisos de consola, bloqueos de políticas y
+solicitudes rechazadas, junto con una captura de hasta 2400 píxeles de altura.
+Indica si la página queda recortada o se agota el tiempo. Cada lista admite
+hasta diez diagnósticos.
+
+El despliegue necesita `ARTIFACT_RENDER_CDP_URL` y el extra `browser` del backend.
+Sin renderer, la herramienta explica por qué no hay captura. Usa
+`preview_screenshot: false` con un modelo que no lee imágenes; el informe sigue
+volviendo. Se renderiza una copia nueva del código, sin inspeccionar los datos
+que la persona haya introducido en la vista del chat.
 
 Dibuja en el propio chat. `kind` es `svg` para diagramas e ilustraciones, `mermaid`
 para diagramas de flujo, secuencias y diagramas ER, o `html` para todo lo
-interactivo - controles deslizantes, `<canvas>`, three.js, un mapa. Sin
-configuración; el skill incluido `visual-design` lleva el estilo y cinco plantillas,
+interactivo - controles deslizantes, `<canvas>`, three.js, un mapa. El skill incluido `visual-design` lleva el estilo y cinco plantillas,
 y el Builder lo vincula, junto con Charts, al activar Visuals.
 
 **Primero elige la forma.** No toda respuesta es un dibujo. El texto de la
@@ -1963,11 +2305,14 @@ completa. Los scripts se ejecutan una vez, cuando la llamada está completa: has
 entonces el marcado se muestra sin scripts ni atributos `on*`, así que una escena a
 medio escribir nunca arranca.
 
-**Vive en la conversación.** Solo se guarda la llamada a la herramienta, que la
-transcripción ya conserva, así que una recarga y un hilo compartido lo vuelven a
-dibujar. Un turno anterior llega al modelo solo como texto, por eso la capability
-nombra en sus instrucciones los visuales anteriores de la conversación, por id y
-título, y `read_visual` recupera uno antes de una revisión.
+**Vive en la conversación.** La transcripción conserva la llamada a la herramienta
+para volver a renderizar el dibujo al recargar o compartir el hilo. Las
+instrucciones iniciales mencionan hasta 20 visuales recientes. `list_visuals`
+devuelve los identificadores y títulos de todos los dibujos y revisiones de la
+conversación, incluidos los que se completaron en la ejecución actual antes de
+compactar el contexto. Usa `read_visual` para recuperar el código fuente antes de
+editarlo. Si el identificador es desconocido, la herramienta devuelve una
+indicación sin consumir un reintento.
 
 **El modelo sabe cómo se renderizó.** Mientras alguien mira en el chat web, la consola
 informa de los errores de script, las cargas fallidas y las peticiones rechazadas de
@@ -2181,9 +2526,12 @@ publicación, la exportación a YAML y el modelo de permisos.
 | `max_fanout` | 3 | 1–10 |
 | `max_result_chars` | 2000 | 200–20000 |
 | `allow_any_agent` | false | Usar otros agentes accesibles |
+| `delegate_without_asking` | false | Delegar trabajo rutinario sin preguntar |
 | `share_with_delegates` | ninguna | ids de capability a las que este agent está vinculado, salvo `subagents` |
 
-`allow_any_agent` resuelve opcionalmente otros agentes publicados de esta organización que la persona puede ejecutar, al inicio de cada ejecución interactiva, con nombres `agent-<slug>`. Conserva las fijaciones explícitas, excluye ancestros y respeta permisos use y límites de claves API. No amplía ejecuciones anónimas ni desatendidas. Está desactivado por defecto; los catálogos grandes aumentan preparación y contexto.
+`allow_any_agent` resuelve opcionalmente otros agentes publicados de esta organización que la persona puede ejecutar, al inicio de cada ejecución, con nombres `agent-<slug>`. Conserva las fijaciones explícitas, excluye ancestros y respeta permisos use y límites de claves API. Las rutinas y vigilancias usan los delegados incluidos en su revisión de acceso. Las ejecuciones anónimas y en nombre del publicador no reciben catálogo. Está desactivado por defecto; los catálogos grandes aumentan preparación y contexto.
+
+`delegate_without_asking` permite al agente pasar trabajo rutinario a un delegado adecuado sin preguntar antes a la persona; su respuesta dice quién hizo qué. Las decisiones que corresponden a la persona siguen volviendo a ella, y una acción que necesita aprobación sigue esperándola. El agente AgenticOS integrado viene con esta opción activada, lo que lo convierte en un jefe de gabinete; desactívala en su tarjeta de Delegación para que pregunte antes de cada traspaso.
 
 **El modo es decisión del autor, no del modelo.**
 
@@ -2418,7 +2766,7 @@ de modo que el panel de delegación del chat puede ofrecer conservarlo mientras 
 sigue en pantalla, y el Builder ofrece lo mismo sobre un especialista inline.
 
 La promoción crea un borrador propiedad de quien lo promovió, tras la puerta de
-`agents:edit`, y ahí se detiene: no publica, no fija el nuevo agent como delegado y
+`agents:create`, y ahí se detiene: no publica, no fija el nuevo agent como delegado y
 no elimina el especialista del que salió.
 
 Consulta [Conceptos](../concepts.md#delegate-vs-inline-specialist) para ver por qué
@@ -2502,6 +2850,14 @@ coste del run dice que es parcial. Cada petición pasa por las comprobaciones de
 direcciones del despliegue, de modo que ni una card ni un endpoint pueden apuntar la
 plataforma a su propia red. Publicar rechaza una referencia a un registro que no
 existe, y un run cuyo registro se eliminó entretanto falla nombrándolo.
+
+Un [eval](#what-an-eval-runs), y cualquier otro run aislado, no envía nada a un
+agent remoto. Una tarea para él se retiene y se registra con el motivo
+`external`, y al modelo se le dice que el agent no está disponible en un run
+aislado. El delegado se construye sin su endpoint, y su clave no se desella, así
+que una llamada que le llegara por otra vía tampoco podría salir. Esto se cumple
+en todos los niveles del árbol de delegación: un delegado de este despliegue que
+delega en un agent remoto se retiene de la misma forma.
 
 Para ver qué cuesta una delegación y qué fila de run la registra, consulta
 [Gobernanza](../governance.md#delegation-spends-the-parents-budget). Para ver quién
@@ -2635,6 +2991,16 @@ Sin poner significa el esfuerzo por defecto del propio provider. Un nivel que un
 provider no tenga se asigna al más cercano que tenga, de modo que un spec sigue
 siendo portable al cambiar de modelo.
 
+**Qué ve una persona del razonamiento.** En Anthropic, y en Claude a través de
+Bedrock, un agente con razonamiento pide resúmenes legibles del razonamiento del
+modelo. Llegan al panel de razonamiento a medida que se generan, antes de la
+respuesta, a las personas que ya ven el razonamiento: los miembros en la consola, y
+un embed solo cuando su página muestra el razonamiento. El razonamiento que el
+provider devuelve cifrado nunca se muestra ni se guarda como texto. Se conserva en el
+historial del run solo para que la siguiente petición pueda reenviarlo. Con un
+guardrail de salida configurado, cada fragmento de razonamiento aparece solo cuando
+está completo, porque el guardrail lo lee entero primero.
+
 ## Recordatorio de instrucciones { #system-reminders }
 
 Sin herramientas. Reitera las pautas de guía en mitad del run para que una sesión
@@ -2712,7 +3078,22 @@ limita cuánto espera una llamada: 60 segundos salvo que se indique, entre 5 y 3
 
 `list_workflows` nombra los que el agente puede iniciar con los campos de entrada que
 declara cada uno. `run_workflow` inicia uno con esos campos y espera su respuesta, y
-`get_workflow_run` lee una ejecución que seguía en curso cuando terminó la espera. Cada
+`get_workflow_run` vuelve a esperar una ejecución que seguía en curso cuando terminó
+la espera.
+
+Mientras una ejecución trabaja, cada respuesta dice cuánto lleva, así que el
+detector de bucles no confunde la espera con un bucle. Una ejecución que espera una
+aprobación, una respuesta o la atención de alguien vuelve al instante, y el agente se
+lo dice a la persona en lugar de consultar una y otra vez; preguntar por ella sin
+parar sigue siendo un bucle.
+
+
+Una ejecución que sigue en curso cuando una llamada deja de esperar, o que espera a
+una persona, no queda sin vigilar: la persona para la que actúa el agente recibe una
+notificación cuando termina, con un enlace a la ejecución, así que el agente puede
+terminar su turno en lugar de consultar.
+
+Cada
 inicio es la misma petición que hace la API, hecha como el miembro por quien actúa la
 ejecución, reconstruido desde su membresía en cada llamada: rigen su acceso, la entrada
 declarada, los presupuestos y las cuotas de admisión, y la ejecución dice que la inició
@@ -2732,6 +3113,11 @@ de un trigger de eventos de un agente) no inicia ninguno.
 Sin herramientas. Pone la fecha y la hora actuales en las instrucciones del agent,
 para que deje de suponerlas; el fallo que arregla es un agent razonando con
 seguridad sobre «este trimestre» a partir de su fecha de corte de entrenamiento.
+
+La hora se lee una vez, al empezar un run, y no cambia en ninguna petición de ese
+run, así que las instrucciones quedan idénticas byte a byte y la caché de prompts
+del proveedor se mantiene durante un run largo. El siguiente mensaje de la
+conversación es un run nuevo y vuelve a leer la hora.
 
 | Configuración | Valor por defecto |  |
 | --- | --- | --- |
@@ -2798,17 +3184,16 @@ jamás. `context_window` lo sobrescribe todo y es la respuesta a ambos: un provi
 publica el máximo que un modelo _puede_ llegar a aceptar, y un despliegue limitado por
 beta o por nivel recibe menos.
 
-**El disparador tiene en cuenta lo que lleva cada petición.** Mide las partes del
-mensaje; una petición lleva además las instrucciones y el esquema de cada herramienta.
-En un agent real el estimador vio 60 tokens donde el provider cobró por 3.865, así que
-el sobrecoste se mide contra cada respuesta y la ventana del disparador se baja en esa
-cantidad, que es lo que mantiene al indicador y al disparador describiendo un solo
-techo en vez de dos.
+**El disparador cuenta lo que lleva cada petición.** Una petición lleva además las
+instrucciones y el esquema de cada herramienta, que las partes del mensaje por sí
+solas no muestran: en un agent real el estimador vio 60 tokens donde el provider
+cobró por 3.865. Así que el disparador mide a partir de la cifra que el provider dio
+para la última petición, que los incluye, y estima solo lo que vino después.
 
-Espera a tener una respuesta desde la que medir, así que la primera petición de un run
-se dispara solo con los mensajes. Y se rinde cuando el sobrecoste por sí solo pasa del
-disparador: ningún resumen puede bajar de ahí, los esquemas no están en el historial,
-y una ventana corregida compraría un resumen en cada petición para siempre.
+Antes de la primera respuesta de un run no hay nada desde lo que medir, así que su
+primera petición cuenta solo los mensajes. Y se rinde cuando el sobrecoste por sí
+solo pasa del disparador: ningún resumen puede bajar de ahí, porque los esquemas no
+están en el historial, y pedirlo compraría un resumen en cada petición para siempre.
 
 **Cuando se rinde, lo dice.** Un `context_window` menor que el propio sobrecoste del
 agent es ese caso, y no hacer nada al respecto es indistinguible en pantalla de un
@@ -2816,6 +3201,11 @@ ajuste que funciona, así que el chat muestra cuál es el sobrecoste y contra qu
 ventana se midió, que es el par que alguien necesita para elegir un número que
 funcione. Una vez por run, porque describe una configuración y no un evento, y queda
 desplazado en cuanto se ejecuta un resumen de verdad.
+
+**Una petición que el provider rechaza por demasiado larga se compacta y se envía
+una vez más**, diga lo que diga el disparador, así que una ventana sobrestimada en el
+perfil cuesta una compactación y no el turno. Una petición de resumen cuenta para el
+límite de peticiones del run.
 
 **Un resumen dice que está ocurriendo.** Es una petición al modelo entera entre dos de
 las del propio turno, en la que no se transmite nada más: el chat se quedaba parado
@@ -2825,11 +3215,18 @@ mientras ocurre. Solo la estrategia que resume: las demás editan una lista y
 devuelven.
 
 **Un resumen se contabiliza.** La estrategia lo escribe mediante un agente que
-construye ella misma, al que no envuelve ningún guardián de budget, así que la
-capability mide el uso del run a lo largo del hook y anota la diferencia en el libro
-del run. Se registra en vez de impedirse: el guardián se niega en la _siguiente_
-petición, así que una compactación que cruza un tope detiene el run después de ella,
-no durante.
+construye ella misma, al que no envuelve ningún guardián de budget, así que cada
+respuesta que se le cobra a ese agente se anota en el libro del run, con la factura
+del propio provider cuando la da. Un resumen se omite cuando el run ya está en un
+tope, y uno que cruza un tope detiene el run antes de que salga la petición para la
+que se hizo.
+
+**Un run registra cada llamada a herramienta que hizo, se haya compactado lo que se haya compactado.**
+Una compactación a mitad de un run saca sus mensajes anteriores del historial con el
+que termina. Su transcripción, sus aprobaciones y lo que entrega a un paso de workflow
+o a un canal siguen mostrando cada una de sus llamadas con el resultado que devolvió,
+leídas de lo que la compactación reemplazó. Las llamadas de turnos anteriores no se
+vuelven a registrar.
 
 **El indicador que hay al lado no forma parte de esta vinculación.** Lo llena que
 estaba la ventana lo informa cada agent, compacte o no; consulta
@@ -2879,6 +3276,80 @@ salga la petición, y eso es lo que mantiene correcto el run. Reescribirlas a un
 URL que el modelo descargue por su cuenta es otra función y necesitaría la URL
 pública que este almacén deliberadamente no emite.
 
+## Límites del run { #run-limits }
+
+`run_limits` mantiene los runs de un agente dentro de límites que el límite de pasos
+por sí solo no puede expresar. No aporta herramientas.
+
+| Campo | Por defecto | Significado |
+|---|---|---|
+| `report_remaining` | activado | Decir al modelo cuántos pasos quedan, solo en la petición más reciente, para que el prompt anterior siga en caché. Solo pasos, nunca una cantidad de dinero |
+| `total_tool_calls` | sin definir | El máximo de llamadas a herramientas de un run |
+| `per_tool` | ninguno | El máximo de llamadas a una herramienta, por su id estable, de modo que renombrarla no rompe nada. El Builder los edita por herramienta |
+
+- **Responder en el límite.** Siempre activo con la capability. Cuando el límite de
+  pasos o de llamadas deja sitio para una petición más, esa es la última: las
+  herramientas están apagadas y el modelo responde con lo que tiene. El run se
+  completa y se registra como parcial (`request_limit` o `tool_calls_limit`).
+- **Una llamada que supera un presupuesto se rechaza.** Se avisa al modelo y el run
+  sigue. El presupuesto se comprueba antes de la puerta de aprobación, así que una
+  llamada excedida se rechaza sin preguntar a nadie; una llamada aparcada para
+  aprobación conserva su hueco y, una vez aprobada, no se cuenta de nuevo.
+- **A través de una aprobación** los contadores se conservan, así que un run
+  reanudado no recupera sus límites.
+
+## Exigir verificación { #require-verification }
+
+`require_verification` devuelve a probar su trabajo a un agente que editó código en
+su sandbox antes de que el run pueda terminar. No aporta herramientas y es opcional
+por agente. Publicar exige la capability Sandbox en una conexión que permita
+comandos de shell.
+
+| Campo | Por defecto | Significado |
+|---|---|---|
+| `max_attempts` | 2 (de 1 a 5) | Cuántas veces se devuelve un run a probar sus ediciones |
+
+- **Qué cuenta como edición.** Una escritura o edición con las herramientas de
+  archivos del sandbox, o un comando de shell que cambia archivos, deja obsoletos
+  los resultados de pruebas anteriores.
+- **Qué cuenta como comprobación.** Un comando de test, lint, comprobación de tipos
+  o build cuyo estado de salida es el propio del comando. Un timeout, un error de
+  transporte o una salida cortada no se leen como un éxito.
+- **Qué registra.** Un run que termina sin una comprobación superada sigue
+  `completed` y se registra como parcial (`unverified`); la marca se retira si algo
+  después en el run lo verifica. En la última petición permitida ya no se pide nada
+  al modelo y el run se registra como detenido por el límite.
+- **A través de una aprobación** se conservan los intentos ya usados.
+- **Límite.** Las ediciones que hace por su cuenta un arnés de código externo
+  (`coding_agent`, `external_acp`) no las ve esta capability.
+
+## Comprobación de finalización { #completion-check }
+
+`completion_check` comprueba la respuesta de un run sin supervisión antes de que el
+run pueda terminar. No aporta herramientas y es opcional por agente.
+
+| Campo | Por defecto | Significado |
+|---|---|---|
+| `criteria` | vacío | El listón permanente de toda respuesta, hasta 4000 caracteres. Necesario para publicar cuando la comprobación está activa |
+| `refine_rounds` | 0 (de 0 a 2) | Cuántas veces el agente revisa y corrige su respuesta |
+| `goal` | desactivado | Un modelo juez comprueba la respuesta frente a los criterios y devuelve al agente con lo que falta |
+| `model_profile_id` | ninguno | El modelo juez. Necesario para publicar cuando la comprobación está activa |
+| `effort` | ninguno | Cuánto razona el juez. Necesario para publicar cuando la comprobación está activa |
+
+- **Qué lee el juez.** Los criterios, la petición con la que arrancó el run, lo que
+  devolvieron las herramientas y la respuesta. Un juez con effort bajo rechaza
+  respuestas correctas.
+- **Nunca bloquea un run.** Una llamada al juez que el presupuesto o la moderación
+  rechazan, o que falla, deja la respuesta sin comprobar: el run se completa y se
+  registra como parcial (`unverified`). Un juez que nunca acepta se escucha hasta el
+  último reintento de salida; luego la respuesta se mantiene, registrada como
+  `goal_unmet`. En la última petición permitida no hay revisión ni rechazo.
+- **Dónde se ejecuta.** En runs por API, A2A, programación, workflow y eval. Nunca en
+  chat ni en un canal, y nunca en un delegado, aunque su propio spec la lleve.
+- **Coste.** Cada llamada al juez y cada ronda de revisión es una petición al modelo,
+  medida e informada en el run. Las rondas ya usadas se conservan a través de una
+  aprobación.
+
 ## Límites de resultados de herramientas { #tool-output-limits }
 
 Una herramienta, `read_tool_result`. Donde `compaction` recorta el historial _dentro_
@@ -2894,8 +3365,9 @@ reducción en sí es el `ToolOutputLimits` de
 
 | Configuración | Valor por defecto |  |
 | --- | --- | --- |
-| `action` | `spill` | `spill`, `truncate`, `summarize` |
+| `action` | `spill` | `spill`, `truncate`, `summarize`, `pack` |
 | `threshold` | 60000 | tamaño a partir del cual se reduce un retorno; 15000 cuando `over_tokens` está activado |
+| `pack_threshold` | 10000 | para `pack`: caracteres por encima de los cuales un resultado de un turno anterior se envía como extracto; por debajo del límite de tamaño |
 | `over_tokens` | `false` | mide el umbral en tokens estimados, no en caracteres |
 | `max_chars` | 20000 | caracteres que se conservan cuando se trunca un retorno, o cuando un volcado recae en un truncado; sin fijar, nunca más que el umbral |
 | `truncation_strategy` | `head_tail` | `head`, `tail`, `head_tail`: qué extremo o extremos conservar |
@@ -2945,6 +3417,45 @@ pasa por un `Agent` que el harness construye él mismo, fuera del guardián de b
 así que sus tokens se anotan en el libro del run por la misma vía de uso ambiental;
 consulta [cómo se cuenta el coste de un run](../governance.md). `spill` y `truncate`
 no llaman a ningún modelo y no cuestan nada.
+
+**`pack` envía los resultados grandes de turnos anteriores como extractos.** Una
+conversación guarda en su historial cada resultado de herramienta, así que cada
+petición de cada turno posterior vuelve a enviar uno grande. `pack` hace el volcado en
+`threshold` exactamente como `spill`, y además sustituye los resultados de más de
+`pack_threshold` de _turnos anteriores_ por un marcador: un handle, el tamaño y líneas
+completas de ambos extremos. El modelo lee el resto con `read_tool_result`, como lee un
+volcado. Solo cambia la copia que lleva cada petición; el historial del run, la
+transcripción y la conversación guardada conservan el resultado entero.
+
+Solo empaqueta cuando la caché del prompt del proveedor ha caducado. Sustituir un
+resultado mueve el prefijo en caché, así que la siguiente petición vuelve a escribir
+todo lo que va detrás. Con los precios de Anthropic, una lectura de caché cuesta 0,1
+y una escritura 1,25 veces el precio de entrada. Empaquetar un resultado de 2.500
+tokens (unos 10.000 caracteres) en un marcador de 350 tokens ahorra
+0,1 × 2.150 ≈ 215 precios de token en cada petición posterior.
+
+Mientras la caché está caliente, la petición que empaqueta el resultado también vuelve
+a escribir los tokens que van detrás en vez de leerlos, lo que cuesta unas 1,15 veces
+su número más. Con 10.000 tokens de historial detrás del resultado son unos 11.500,
+que solo se recuperan tras más de 50 peticiones posteriores. Cuando la caché ya ha
+caducado, esa petición escribe su prefijo de todos modos, así que empaquetar solo
+ahorra. Un umbral más alto no cambia esto; el momento sí.
+
+Así que un resultado se empaqueta solo cuando queda antes de la última pausa entre dos
+runs más larga que la retención de la caché: la que piden los ajustes del modelo, si
+no la que documenta el proveedor, y si no una hora. La falta de un id de run o de una
+marca de tiempo, como en un historial reconstruido desde la transcripción, cuenta como
+una pausa que la caché sobrevivió. Un run nunca empaqueta sus propios resultados, así
+que un delegado, que empieza con el historial vacío, no empaqueta nada; uno reanudado
+tras una aprobación más larga que la retención empaqueta lo anterior.
+
+Los resultados fallidos, los que llevan un fichero, los de forma tipada y los leídos
+con `read_tool_result` siempre van enteros. Un handle nombra el resultado, no un
+fichero: solo se resuelve en el run que lo empaquetó, y no se escribe nada en el
+backend del agente. El manifiesto del run registra en cada petición cuántos tokens
+quitó el empaquetado (`packed_tokens`), y
+[`agenticos cmd tool-output-report`](../commands.md) valora las dos reglas de
+empaquetado con runs reales antes de que lo actives.
 
 El harness compone reducciones a partir de una lista ordenada de _bandas_ de tamaño;
 aquí un autor elige una `action` en un `threshold`, porque el formulario del Builder
@@ -3044,7 +3555,7 @@ los selecciona y los parametriza en lugar de llevar una guarda en Python.
 
 | Configuración | Valor por defecto |  |
 | --- | --- | --- |
-| `redact_secrets_*` | `false` | limpia claves de API, tokens, JWT y bloques PEM |
+| `redact_secrets_*` | `false` | limpia claves de API, tokens, JWT, bloques PEM, contraseñas en direcciones, claves en query strings y formularios y cabeceras de autorización Basic y Bearer |
 | `redact_pii_*` | `false` | limpia correos, números de teléfono (válidos en su plan de numeración), IBAN (mod-97), tarjetas (Luhn) y el SSN de EE. UU. |
 | `blocked_keywords_*` | `""` | términos separados por comas o saltos de línea; una coincidencia termina el run |
 | `phone_regions` | `"US, GB, DE, PL"` | códigos ISO 3166, separados por comas o saltos de línea, cuyos formatos nacionales de teléfono lee la censura de PII, como mucho 16 |
@@ -3157,12 +3668,24 @@ la respuesta final. Como el filtro se engancha al flujo de eventos del run, las
 peticiones al modelo de un agent con guardrail se transmiten en streaming incluso a
 través de la API HTTP, así que su modelo debe admitir streaming.
 
-**El borde de entrada cambia lo que lee el modelo, no la transcripción.** Un prompt
-censurado llega al modelo limpio, pero la conversación guarda el mensaje tal como lo
-escribió la persona, datos personales incluidos. Quien pueda leer la conversación
-puede leer ese mensaje.
+**Con los datos personales, el borde de entrada cambia lo que lee el modelo, no la
+transcripción.** Un prompt censurado llega al modelo limpio, pero la conversación
+guarda el mensaje tal como lo escribió la persona, datos personales incluidos. Quien
+pueda leer la conversación puede leer ese mensaje.
 
-La transcripción para personas conserva el registro original de auditoría. Se guarda otra copia censurada, incluida la descripción de adjuntos, para el historial del modelo y las citas. Los turnos posteriores conservan esa copia aunque después se desactive la censura de entrada. El historial antiguo se revisa antes de gestionar el contexto del run; los turnos bloqueados siguen usando el marcador de rechazo.
+**`redact_secrets_in` también limpia lo que se guarda.** Con la opción activada, una
+credencial que la persona escribe o pega se convierte en un marcador del tipo
+`[redacted:anthropic_key]` antes de guardarse, mostrarse a los demás participantes de
+la conversación o enviarse al modelo. Esto cubre el mensaje, la descripción de un
+archivo adjunto, la respuesta a una pregunta del agent y la nota escrita al rechazar
+una llamada a una herramienta. Sin ella, una clave pegada se guarda y se envía tal
+como se escribió. Un paso de aprobación de un workflow no tiene regla de protección
+propia: su nota y la versión aprobada se quedan como se escribieron, y un paso de
+agent posterior las lee a través de su propio borde de entrada. Las credenciales que
+necesita un agent van en el [vault](../secrets.md) o en una conexión.
+
+La transcripción para personas conserva el registro original de auditoría, sin sus
+credenciales cuando `redact_secrets_in` está activado. Se guarda otra copia censurada, incluida la descripción de adjuntos, para el historial del modelo y las citas. Los turnos posteriores conservan esa copia aunque después se desactive la censura de entrada. El historial antiguo se revisa antes de gestionar el contexto del run; los turnos bloqueados siguen usando el marcador de rechazo.
 
 **El borde de entrada revisa un adjunto antes de escribirlo.** Un archivo adjunto
 llega al prompt como su nombre, su ruta y sus primeras 20 líneas (como máximo 2.000
@@ -3183,10 +3706,14 @@ revisa: una censura no se puede escribir en un enlace sin romperlo, así que una
 coincidencia en él bloquea. Como los bytes ya no deciden, la revisión previa a
 la escritura prevé un turno con imagen igual que cualquier otro.
 
-**El filtrado de los resultados de herramienta es la razón de que este borde sea el que
-más importa.** Es la única guarda sobre el contenido no confiable que entra en el
-bucle — una página descargada, un archivo, la respuesta de un servidor MCP — donde si
-no una carga de inyección de prompt llegaría al modelo sin leerse.
+**El filtrado de los resultados de herramienta censura y bloquea; no detecta
+instrucciones.** Quita secretos y datos personales de lo que devolvió una herramienta
+y bloquea con las palabras indicadas. No reconoce una instrucción plantada en una
+página descargada, un archivo o la respuesta de un servidor MCP. Lo que impide que
+esa instrucción actúe es la [puerta de aprobación](../governance.md) de las
+herramientas que cambian algo. Lo que llega al modelo desde fuera - un fragmento de
+documento, un resultado de búsqueda web, la respuesta de un servidor MCP externo, un
+archivo adjunto - va cercado y marcado como datos, no como instrucciones.
 
 Una cosa queda deliberadamente fuera de alcance: el
 veredicto `approve` de herramienta del harness no se ha portado: las
@@ -3259,6 +3786,11 @@ tarjeta sin responder. La consola envía las respuestas por su conexión activa
 del chat, para que un delegado pueda hacer preguntas de seguimiento durante la
 continuación. Una tarjeta sin conexión espera a que se restablezca.
 
+Las respuestas se guardan en cuanto se aceptan, y los turnos siguientes de la
+conversación las llevan - también en una conversación de proyecto, compartida o de
+canal -, así que el agent lee lo que ya se respondió en lugar de volver a preguntar,
+incluso cuando la continuación falló o llegó a su límite de pasos.
+
 Solo la persona a quien se preguntó puede responder. Los clientes de la API
 pueden usar `POST /runs/{run_id}/answers`; `GET /runs/{run_id}/questions` vuelve
 a leer la tarjeta. Pasado un día (`QUESTION_EXPIRY_HOURS`, 24) el run termina como
@@ -3329,6 +3861,14 @@ Está activada por defecto en cada agent nuevo, cada plantilla y los agents que 
 el Architect, y un autor puede desactivarla. Los agents existentes no cambian hasta
 que su autor la active y publique una versión nueva.
 
+En la conversación propia de la persona, cada parte de texto o markdown tiene
+un botón **Editar**. Su versión sustituye la del agent en la tarjeta y en lo que
+da Copiar mientras la página esté abierta; el borrador guardado no cambia. Si el
+agent tiene [memoria personal](#memory-claims) y el mantenimiento de memoria está
+activo, la edición también se lee una vez para saber cómo le gustan esos
+borradores, y el agent [lo recuerda](#memory-claims). Las transcripciones compartidas y
+las partes de código no tienen Editar.
+
 !!! note "Límite: una herramienta renombrada"
 La consola encuentra la tarjeta por el nombre de la herramienta, igual que con
 `draw` y `create_chart`. Un binding que renombra `write_draft` pierde la
@@ -3336,6 +3876,8 @@ tarjeta: la llamada se muestra como un paso corriente. Seguimiento en
 [#2740](https://github.com/vstorm-co/agenticos/issues/2740).
 
 ## Follow-ups { #follow-ups }
+
+En Teams, Slack, WhatsApp y Telegram, **Follow-ups** también ofrece al agente principal `offer_buttons` para acciones concretas tras una respuesta. No hace falta un modelo de sugerencias. Puedes pedir hasta tres botones. Un enlace abre una dirección HTTPS. Una respuesta envía su etiqueta como siguiente mensaje y sustituye las sugerencias automáticas de ese turno. No concede ninguna aprobación.
 
 Los botones funcionan en el chat de la consola y los canales de mensajería
 indicados. Los widgets públicos, las páginas alojadas y los sockets embed
@@ -3405,7 +3947,7 @@ cambiar cuatro cosas:
 | `config` | Validado contra el esquema de esa capability **al publicar**, no en tiempo de ejecución |
 | `approval` | `default` \ | `required` \ | `never` para cada herramienta que aporte la capability |
 | `tool_approval` | Lo mismo, por herramienta, sobrescribiendo `approval` |
-| `tool_overrides` | El `name` y la `description` que ve el modelo, por herramienta |
+| `tool_overrides` | Por herramienta: el `name` y la `description` que ve el modelo, y `ui_visibility`, quién ve sus llamadas |
 | `secret_id` | Qué secreto de la organización satisface un requisito de clave declarado |
 | `enabled` | Apagada sin perder la configuración |
 
@@ -3430,7 +3972,9 @@ mundo.
     quita la puerta calladamente, y una llamada con efectos secundarios queda entonces
     desatendida sin que nada lo informe. Un id que ninguna capability así expone
 
-se rechaza al publicar, y también un nombre que ningún modelo podría llamar, o uno que ya tiene otra herramienta del agent: la de otra capability, o una que la propia plataforma añade, como `request_capability`.
+se rechaza al publicar, y también un nombre que ningún modelo podría llamar, o uno que ya tiene otra herramienta del agent: la de otra capability, o una que la propia plataforma añade, como `request_capability`. Tampoco puede un nombre nuevo empezar por `agenticos_`, el prefijo de las herramientas propias de la plataforma. Quién puede aprobar una llamada nunca depende de su nombre: el binding de la plataforma marca sus propias herramientas, y la llamada guarda esa marca cuando espera aprobación.
+
+`ui_visibility` decide qué ven las personas de las llamadas de una herramienta; el modelo siempre lee el resultado completo. `public`, el valor por defecto, lo muestra todo. `redacted` muestra el nombre y los argumentos de la llamada y sustituye su resultado por `[REDACTED]`. `private` omite la llamada. Quien puede ver la configuración del agent sigue viendo todas las llamadas, marcadas con una etiqueta. [Llamadas de herramientas ocultas](../governance.md#hidden-tool-calls) enumera todas las superficies a las que llega el ajuste.
 
 ## Scopes { #scopes }
 
@@ -3567,6 +4111,12 @@ La corrección `[session:api] Usa las cifras de la UE` llega a la sesión `api`.
 Las tareas de programación en sandbox del mismo conjunto de herramientas se ejecutan en secuencia para evitar que se superpongan sus instantáneas de archivos; las sesiones locales independientes siguen en paralelo.
 
 
+Las conexiones incorporadas de Google, Microsoft, Slack e IMAP también funcionan aquí. [Integraciones incorporadas](../integrations.md) explica configuración, selección de cuenta, capabilities, operaciones workflow, sincronización de conocimiento y cursores persistentes.
+
+### Áreas de negocio Odoo { #odoo-business-areas }
+
+`odoo_contacts`, `odoo_crm`, `odoo_sales`, `odoo_accounting`, `odoo_inventory` y `odoo_projects` comparten los ajustes de cuenta de las integraciones. Búsqueda, lectura y metadatos de campos son de solo lectura; crear/editar siempre requiere aprobación. Las existencias son de solo lectura. [Odoo](../integrations.md#odoo) describe JSON-2, módulos necesarios, límites de cambios y campos de conocimiento seleccionados. Vincular una cuenta de organización exige acceso a la conexión; la ejecución vuelve a comprobar los permisos actuales del autor de la versión publicada.
+
 ## Aplicaciones de chat conectadas (`channel_actions`) { #connected-chat-apps-channel_actions }
 
 Permisos explícitos del bot para encontrar canales, buscar mensajes y entregar informes solicitados desde cualquier ejecución.
@@ -3579,3 +4129,48 @@ Permisos explícitos del bot para encontrar canales, buscar mensajes y entregar 
 | `send_chat_message` | Mensaje o informe solicitado en una publicación nueva o un hilo existente |
 
 Cada operación vuelve a comprobar la pertenencia a la organización, acceso al agente, vinculación y bot activos, además de pertenencia al canal y correspondencia del hilo. No se une a canales ni utiliza bots de otros agentes. La búsqueda y el historial devuelven páginas limitadas con cursores; una página sin coincidencias no es el final si hay cursor. Los fallos del proveedor son rechazos, no resultados vacíos. Los envíos siguen la política de aprobación; una entrega no confirmada debe comprobarse antes de reintentarse. Las demás plataformas conservan sus herramientas de conversación; las acciones entre canales solo se ofrecen donde el adaptador verifica la pertenencia.
+
+## Agente ACP externo { #external-acp }
+
+`external_acp` ofrece `run_acp_agent` para delegar tareas completas a un programa
+ACP v1 instalado en el equipo de quien inicia la tarea. Utiliza el ciclo de tareas
+Desktop existente; no crea un endpoint A2A, una tarea en segundo plano ni un
+entorno que dirija la conversación principal.
+
+En **Ajustes → Aplicación Desktop → Agentes ACP externos** (también en las cuentas
+de programación del perfil), registra un ID estable, nombre, ruta absoluta del
+ejecutable y matriz JSON de argumentos, como `["acp"]`. Inicia sesión primero con
+el comando del programa. No incluyas credenciales en los argumentos. La confirmación
+nativa muestra el comando. Activa **Agente ACP externo** en el Builder con ese ID.
+La especificación guarda el ID, un límite de 1–60 minutos (15 por defecto), selección opcional de autenticación/modelo, referencia opcional de proveedor/clave Pi y la opción de reenvío. Ejecutable, argumentos y credenciales sin cifrar quedan fuera de la especificación.
+
+En el chat, elige trabajar en este equipo con una carpeta de acceso completo
+aprobado. El inicio requiere consentimiento nativo para la conexión, carpeta y
+registro. El programa se ejecuta con tu cuenta local sin aislamiento del sistema
+y gestiona sus herramientas, modelo y sesión. No se garantiza el aislamiento de
+solo lectura. La aprobación humana puede solicitar confirmación para cada tarea.
+Las herramientas de plataforma están desactivadas de forma predeterminada. Activa expresamente el [puente limitado a esta ejecución](../desktop.md#runtime-platform-tools).
+
+Los pasos y la respuesta aparecen en el panel de delegación existente. Las sesiones
+con nombre solo continúan si el programa anuncia `loadSession`; de lo contrario,
+inicia una sesión nueva expresamente. Detener, agotar el tiempo o revocar la carpeta
+termina el proceso. Eliminar o volver a registrar el ID detiene sus tareas y borra
+los permisos e IDs de sesión guardados. Regístralo de nuevo tras cambiar de cuenta.
+Cambiar la conexión Desktop también borra los registros.
+
+El uso se registra sin precio. La elegibilidad de la suscripción, las cuotas y los
+cargos de API dependen de la cuenta del programa. Un ejecutable ausente, un inicio
+de sesión requerido, un protocolo incompatible o una continuación no admitida
+producen errores explícitos. El registro no certifica derechos de suscripción.
+
+`inspect_acp_agent` lee las opciones de modelo y razonamiento de la cuenta/sesión sin prompt de inferencia. `auth_method` usa `configured` por defecto; `oauth-personal` solicita la cuenta personal de Google en Antigravity. El registro Desktop de Antigravity exige ese modo. `model_id` opcional selecciona un ID exacto del entorno. [Configurar Antigravity](../desktop.md#antigravity-acp) describe la facturación y las pruebas de cuenta pendientes.
+
+Las inscripciones OpenCode leen actualizaciones tardías del catálogo. La plantilla Go filtra los modelos y limita el modelo principal a `opencode-go/`; los modelos auxiliares y Extra Usage dependen del CLI y la cuenta. Consulta la [configuración de OpenCode y Go](../desktop.md#opencode-acp).
+
+La plantilla Cursor usa la cuenta CLI con `cursor_login`, elimina credenciales API heredadas y cancela solicitudes humanas sin respuesta. El registro de claves API espera verificar su aislamiento. Consulta la [configuración Cursor](../desktop.md#cursor-acp).
+
+Cline ofrece plantillas separadas para cuenta y clave API heredada, ambas fijadas al provider Cline y `--acp` directo. La [configuración Cline](../desktop.md#cline-acp) explica credenciales, créditos y aceptación.
+
+Mistral Vibe usa su configuración de navegador y claves; catálogo e informes indican el origen saneado. La [configuración Vibe](../desktop.md#mistral-vibe-acp) explica facturación y verificación de cuenta.
+
+Mistral Vibe indica `configuration_policy=cli`: deja vacío ID del modelo externo y elige el modelo en Vibe. AgenticOS rechaza cambios antes de iniciar el protocolo porque el runtime puede guardarlos como valores predeterminados del usuario.

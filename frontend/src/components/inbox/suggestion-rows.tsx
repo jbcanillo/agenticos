@@ -1,7 +1,8 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
-import { Check, ExternalLink, MessageSquare } from "lucide-react";
+import { Check, Clock, ExternalLink, MessageSquare, MoreHorizontal } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 
 import {
@@ -10,8 +11,17 @@ import {
   useSuggestionActions,
   useSuggestionSource,
 } from "@/components/chat/suggestion-actions";
+import { SuggestionPriority } from "@/components/chat/suggestion-priority";
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
 import { Badge, Button, Skeleton } from "@/components/ui";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import type { Suggestion } from "@/lib/suggestions-api";
+import styles from "./inbox-row.module.css";
 import { cn, timeAgo } from "@/lib/utils";
 
 /**
@@ -19,27 +29,41 @@ import { cn, timeAgo } from "@/lib/utils";
  * the source's mark, the title with what it is about under it, where it came
  * from and when on the right, and the actions in the row. Urgent ones first.
  *
- * `dense` is the dashboard's briefing: one line of detail, tighter rows.
+ * `dense` is the dashboard's briefing: one line of detail, tighter rows. In the
+ * inbox the detail is one line too, and pressing it unfolds the rest: a row
+ * reads at a glance, the way a mail client shows a message's first line.
  */
+/** A chat with AgenticOS about one suggestion. */
+function discussUrl(id: string): string {
+  return `/chat?new=inbox-${id}&discuss=${id}&answerer=agenticos`;
+}
+
 export function SuggestionRows({
   items,
   dense = false,
-  expandedDetails = false,
   showDetails = true,
   className,
 }: {
   items: Suggestion[];
   dense?: boolean;
-  expandedDetails?: boolean;
   showDetails?: boolean;
   className?: string;
 }) {
+  const phone = usePhoneLayout();
   const t = useTranslations("chat.suggestions");
   const tInbox = useTranslations("inbox");
   const tTime = useTranslations("time");
   const locale = useLocale();
   const { sourceOf, isLoading: sourceLoading } = useSuggestionSource();
   const { take, notNow, dialog } = useSuggestionActions(null);
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
+  const unfold = (id: string) =>
+    setUnfolded((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
 
   return (
     <>
@@ -52,6 +76,13 @@ export function SuggestionRows({
               : null;
           const url =
             tableUrl ?? (suggestion.kind === "finding" ? findingUrl(suggestion.payload.url) : null);
+          const workingChat = suggestion.payload.conversation_id;
+          const workingChatUrl =
+            suggestion.kind === "finding" &&
+            typeof workingChat === "string" &&
+            /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(workingChat)
+              ? `/chat?id=${encodeURIComponent(workingChat)}`
+              : null;
           const server = sourceOf(suggestion);
           const source = server?.name ?? tInbox(`source.${suggestion.kind}`);
           const waitingSource =
@@ -65,18 +96,21 @@ export function SuggestionRows({
               id={`suggestion-${suggestion.id}`}
               aria-label={suggestion.title}
               className={cn(
-                "hover:bg-muted/40 grid grid-cols-[2rem_minmax(0,1fr)] items-start gap-x-3 gap-y-2 transition-colors",
                 dense
-                  ? "items-center px-1 py-2.5 @[48rem]/widget:grid-cols-[2rem_minmax(0,1fr)_auto]"
-                  : "px-4 py-5 sm:px-5 md:grid-cols-[2rem_minmax(0,1fr)_auto]",
+                  ? "hover:bg-muted/40 grid grid-cols-[2rem_minmax(0,1fr)] items-center gap-x-3 gap-y-2 px-1 py-2.5 transition-colors @[48rem]/widget:grid-cols-[2rem_minmax(0,1fr)_auto]"
+                  : styles.row,
               )}
             >
-              <SuggestionMark suggestion={suggestion} className="bg-muted shadow-none" />
+              <SuggestionMark
+                suggestion={suggestion}
+                className={cn("bg-muted shadow-none", !dense && styles.mark)}
+              />
               <div className="min-w-0 flex-1">
-                <div className="flex min-w-0 items-baseline gap-2">
+                <div className="flex min-w-0 flex-wrap items-baseline gap-2">
                   <p
                     className={cn(
-                      "min-w-0 text-sm font-semibold",
+                      "min-w-0",
+                      dense ? "text-sm font-medium" : styles.title,
                       dense ? "truncate" : "text-pretty",
                     )}
                   >
@@ -88,10 +122,13 @@ export function SuggestionRows({
                         className="underline-offset-4 hover:underline"
                       >
                         {suggestion.title}
-                        <ExternalLink
-                          className="text-muted-foreground ml-1.5 inline size-3"
-                          aria-hidden
-                        />
+                        {/* The arrow says the link leaves the console; a table row does not. */}
+                        {tableUrl ? null : (
+                          <ExternalLink
+                            className="text-muted-foreground ml-1.5 inline size-3"
+                            aria-hidden
+                          />
+                        )}
                       </Link>
                     ) : (
                       suggestion.title
@@ -102,13 +139,11 @@ export function SuggestionRows({
                       {t("acknowledged")}
                     </Badge>
                   )}
-                  {suggestion.urgent && (
-                    <Badge variant="destructive" className="shrink-0 px-2.5 text-xs">
-                      {t("urgent")}
-                    </Badge>
-                  )}
+                  {suggestion.urgent && <SuggestionPriority />}
                 </div>
-                <span className={cn("text-muted-foreground mt-1 block text-xs")}>
+                <span
+                  className={dense ? "text-muted-foreground mt-1 block text-xs" : styles.metadata}
+                >
                   {waitingSource ? (
                     <Skeleton aria-hidden className="h-4 w-32" />
                   ) : (
@@ -118,60 +153,116 @@ export function SuggestionRows({
                     })
                   )}
                 </span>
-                {showDetails && suggestion.detail && (
-                  <p
-                    className={cn(
-                      "text-muted-foreground mt-1 max-w-3xl text-sm leading-relaxed",
-                      dense
-                        ? "line-clamp-1 @[48rem]/widget:col-span-2"
-                        : !expandedDetails && "line-clamp-2",
-                    )}
-                  >
-                    {suggestion.detail}
-                  </p>
-                )}
+                {showDetails &&
+                  suggestion.detail &&
+                  (dense ? (
+                    <p className="text-muted-foreground mt-1 line-clamp-1 max-w-3xl text-sm leading-relaxed @[48rem]/widget:col-span-2">
+                      {suggestion.detail}
+                    </p>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-expanded={unfolded.has(suggestion.id)}
+                      onClick={() => unfold(suggestion.id)}
+                      className={cn(
+                        styles.detail,
+                        "phone-press hover:text-foreground focus-visible:ring-ring block rounded-sm text-left focus-visible:ring-2 focus-visible:outline-none max-md:rounded-lg",
+                        // A phone has the width for less, so it keeps two lines (#3959 round 3).
+                        !unfolded.has(suggestion.id) && "line-clamp-1 max-sm:line-clamp-2",
+                      )}
+                    >
+                      {suggestion.detail}
+                    </button>
+                  ))}
               </div>
               <div
                 className={cn(
-                  "col-start-2 flex flex-wrap items-center gap-1.5",
+                  styles.controls,
                   dense
-                    ? "mt-0.5 @[48rem]/widget:col-start-3 @[48rem]/widget:row-start-1 @[48rem]/widget:self-center"
-                    : "md:col-start-3 md:row-start-1 md:self-center",
+                    ? "col-start-2 mt-0.5 flex flex-wrap items-center gap-1.5 @[48rem]/widget:col-start-3 @[48rem]/widget:row-start-1 @[48rem]/widget:self-center"
+                    : styles.actions,
                 )}
               >
-                {suggestion.kind === "finding" &&
-                  typeof suggestion.payload.conversation_id === "string" &&
-                  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-                    suggestion.payload.conversation_id,
-                  ) && (
-                    <Button asChild size="sm" variant="secondary" className="h-8">
-                      <Link
-                        href={`/chat?id=${encodeURIComponent(suggestion.payload.conversation_id)}`}
-                      >
+                {dense ? (
+                  <>
+                    {workingChatUrl && (
+                      <Button asChild size="sm" variant="secondary" className="touch-hit h-9">
+                        <Link href={workingChatUrl}>
+                          <MessageSquare className="size-3.5" aria-hidden />
+                          {tInbox("openWorkingChat")}
+                        </Link>
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      className="touch-hit h-9"
+                      onClick={() => take(suggestion)}
+                    >
+                      {suggestion.kind === "finding" && <Check className="size-3.5" aria-hidden />}
+                      {t(`take.${suggestion.kind}`)}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="text-muted-foreground touch-hit h-9"
+                      onClick={() => notNow(suggestion)}
+                    >
+                      <Clock className="size-3.5" aria-hidden />
+                      {t("notNow")}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      asChild
+                      size="sm"
+                      variant={phone ? "secondary" : "ghost"}
+                      className="touch-hit h-9 max-md:min-h-11 max-md:max-w-full max-md:rounded-full"
+                    >
+                      <Link href={(phone && workingChatUrl) || discussUrl(suggestion.id)}>
                         <MessageSquare className="size-3.5" aria-hidden />
-                        {tInbox("openWorkingChat")}
+                        <span className="truncate">
+                          {phone && workingChatUrl ? tInbox("openWorkingChat") : tInbox("discuss")}
+                        </span>
                       </Link>
                     </Button>
-                  )}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  className="h-8"
-                  onClick={() => take(suggestion)}
-                >
-                  {suggestion.kind === "finding" && <Check className="size-3.5" aria-hidden />}
-                  {t(`take.${suggestion.kind}`)}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  className="text-muted-foreground h-8"
-                  onClick={() => notNow(suggestion)}
-                >
-                  {t("notNow")}
-                </Button>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          className="text-muted-foreground touch-hit size-9"
+                          aria-label={tInbox("moreActions", { title: suggestion.title })}
+                        >
+                          <MoreHorizontal className="size-4" aria-hidden />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        {workingChatUrl && (
+                          <DropdownMenuItem asChild>
+                            <Link href={phone ? discussUrl(suggestion.id) : workingChatUrl}>
+                              {phone ? tInbox("discuss") : tInbox("openWorkingChat")}
+                            </Link>
+                          </DropdownMenuItem>
+                        )}
+                        <DropdownMenuItem onSelect={() => take(suggestion)}>
+                          {suggestion.kind === "finding" && (
+                            <Check className="size-4" aria-hidden />
+                          )}
+                          {t(`take.${suggestion.kind}`)}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onSelect={() => notNow(suggestion)}>
+                          <Clock className="size-3.5" aria-hidden />
+                          {t("notNow")}
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </>
+                )}
               </div>
             </li>
           );

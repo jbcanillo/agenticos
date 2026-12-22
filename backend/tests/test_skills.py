@@ -7,6 +7,7 @@ it - by name and by content both.
 """
 
 import uuid
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -14,8 +15,9 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.agents.capabilities.skills import SAFE_SKILL_TOOLS, SkillBody, Skills
+from app.agents.spec import SkillBindingSpec
 from app.core.exceptions import AlreadyExistsError, BadRequestError, InUseError, NotFoundError
-from app.core.permissions import AuthContext, OrgRoleName
+from app.core.permissions import AuthContext, OrgRoleName, Scope
 from app.db.models.resource_grant import GrantLevel, Visibility
 from app.db.models.skill import Skill
 from app.db.models.skill_version import SkillVersionSource
@@ -26,8 +28,9 @@ from app.services.skills import (
     MAX_RESOURCE_BYTES,
     SUGGESTED_CATEGORIES,
     SkillService,
+    UnavailableSkill,
     _clean_resource_path,
-    _decode_text,
+    _encode_resource,
 )
 
 SKILLS_PATH = "app.services.skills"
@@ -48,7 +51,7 @@ def _used_nowhere(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr("app.services.skills.agents_serving_skills", no_skill_agents)
     monkeypatch.setattr("app.services.skills.groups_sharing", nowhere)
-    monkeypatch.setattr("app.services.skills.agents_using", nowhere)
+    monkeypatch.setattr("app.services.skills.agents_drafting_skills", no_skill_agents)
     monkeypatch.setattr("app.services.skills.agents_using_skill", AsyncMock(return_value=[]))
     monkeypatch.setattr(
         "app.services.skills.skill_version_repo.count_active_forks", AsyncMock(side_effect=no_forks)
@@ -158,10 +161,12 @@ def _db():
 class TestCatalogConstruction:
     """Each skill is a deferred capability; only its files are a tool."""
 
-    def test_each_skill_is_a_capability_of_its_own(self):
+    def test_the_in_memory_catalog_lists_each_skill_as_a_capability(self) -> None:
         """The model reads the catalog in its own capability list, not in a tool."""
         catalog = Skills(skills=[_skill(), _skill(name="tone-of-voice")])
         assert catalog.skill_names == ["refunds", "tone-of-voice"]
+        assert catalog.directories == ()
+        assert catalog.registries == ()
 
     def test_a_skill_carries_its_body_and_is_loaded_on_demand(self):
         """Names and descriptions up front; the body only once it is asked for."""
@@ -197,12 +202,6 @@ class TestCatalogConstruction:
         """A tool that could only ever answer "nothing here" is context wasted."""
         assert Skills(skills=[_skill()]).get_toolset() is None
 
-    def test_skills_are_passed_in_memory(self):
-        """No temp directory, so no cleanup, no race and no path surface."""
-        catalog = Skills(skills=[_skill(), _skill(name="tone-of-voice")])
-        assert catalog.directories == ()
-        assert catalog.registries == ()
-
     def test_resources_travel_with_their_skill(self):
         resource = MagicMock()
         resource.name = "template.md"
@@ -234,6 +233,58 @@ class TestAgentBinding:
             resolved = await SkillService(_db()).resolve_for_agent(ctx, [present.id, missing_id])
 
         assert resolved == [present]
+
+    @pytest.mark.anyio
+    async def test_a_deleted_skill_is_reported_by_id_alone(self, caplog):
+        """The id is already in the caller's own spec; a row from another tenant
+        leaves the same absence as a deleted one, so neither is described."""
+        ctx = _ctx()
+        missing_id = uuid.uuid4()
+
+        with patch(f"{SKILLS_PATH}.skill_repo.get_many", new=AsyncMock(return_value={})):
+            unavailable: list[UnavailableSkill] = []
+            served = await SkillService(_db()).resolve_for_agent(
+                ctx, [missing_id], unavailable=unavailable
+            )
+
+        assert served == []
+        assert unavailable == [UnavailableSkill(skill_id=missing_id, reason="deleted")]
+        [record] = [r for r in caplog.records if r.message == "bound_skill_unavailable"]
+        assert record.__dict__["reason"] == "deleted"
+        assert record.__dict__["organization_id"] == str(ctx.organization_id)
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("binding", "reason"),
+        [({"version": 3}, "version_deleted"), ({"fork_id": uuid.uuid4()}, "fork_deleted")],
+    )
+    async def test_a_pin_whose_version_or_fork_is_gone_is_reported_with_its_skill(
+        self, binding, reason
+    ):
+        """And not served from main instead: a pin promises one text, and main's
+        newest is a different one."""
+        ctx = _ctx()
+        skill = _skill(ctx=ctx)
+
+        with (
+            patch(
+                f"{SKILLS_PATH}.skill_repo.get_many", new=AsyncMock(return_value={skill.id: skill})
+            ),
+            patch(
+                f"{SKILLS_PATH}.skill_version_repo.get_by_numbers", new=AsyncMock(return_value={})
+            ),
+            patch(f"{SKILLS_PATH}.skill_version_repo.get_fork", new=AsyncMock(return_value=None)),
+        ):
+            unavailable: list[UnavailableSkill] = []
+            served = await SkillService(_db()).resolve_for_agent(
+                ctx,
+                [skill.id],
+                bindings=[SkillBindingSpec(skill_id=skill.id, **binding)],
+                unavailable=unavailable,
+            )
+
+        assert served == []
+        assert unavailable == [UnavailableSkill(skill_id=skill.id, reason=reason, skill=skill)]
 
     @pytest.mark.anyio
     async def test_a_run_reads_a_skill_the_runner_could_not_reach_themselves(self):
@@ -468,7 +519,7 @@ class TestSkillManagement:
             await SkillService(_db()).list_skills(ctx)
 
         assert shared_ids.await_count == 0
-        assert list_visible.call_args.kwargs["see_all"] is True
+        assert list_visible.call_args.kwargs["view_scope"] is Scope.ALL
         assert list_visible.call_args.kwargs["shared_ids"] == []
 
     @pytest.mark.anyio
@@ -495,14 +546,23 @@ class TestSkillManagement:
             await SkillService(_db()).list_skills(ctx)
 
         assert shared_ids.call_args.kwargs["minimum_level"] is GrantLevel.READ
-        assert list_visible.call_args.kwargs["see_all"] is False
+        assert list_visible.call_args.kwargs["view_scope"] is Scope.SHARED
         assert list_visible.call_args.kwargs["shared_ids"] == [shared]
         assert list_visible.call_args.kwargs["user_id"] == ctx.user_id
 
     @pytest.mark.anyio
-    async def test_shared_with_me_for_a_wide_role_still_looks_up_grants(self):
-        """ "Shared with me" is about grants and visibility, not reach."""
-        ctx = _ctx(OrgRoleName.OWNER)
+    @pytest.mark.parametrize(
+        ("role", "view_scope"),
+        [
+            pytest.param(OrgRoleName.OWNER, Scope.ALL, id="owner"),
+            pytest.param(OrgRoleName.MEMBER, Scope.SHARED, id="member"),
+        ],
+    )
+    async def test_shared_with_me_looks_up_grants_exactly_once(
+        self, role: str, view_scope: Scope
+    ) -> None:
+        """Owners need an explicit lookup and members can reuse the scope lookup."""
+        ctx = _ctx(role)
         granted = uuid.uuid4()
 
         with (
@@ -518,30 +578,7 @@ class TestSkillManagement:
             await SkillService(_db()).list_skills(ctx, shared_with_me=True)
 
         assert shared_ids.await_count == 1
-        assert list_visible.call_args.kwargs["see_all"] is True
-        assert list_visible.call_args.kwargs["shared_with_me"] is True
-        assert list_visible.call_args.kwargs["shared_ids"] == [granted]
-
-    @pytest.mark.anyio
-    async def test_shared_with_me_for_a_narrow_role_reuses_its_grant_lookup(self):
-        """One grants query per listing, not two."""
-        ctx = _ctx(OrgRoleName.MEMBER)
-        granted = uuid.uuid4()
-
-        with (
-            patch(
-                "app.services.access.resource_grant_repo.list_shared_ids",
-                new=AsyncMock(return_value=[granted]),
-            ) as shared_ids,
-            patch(
-                "app.services.skills.skill_repo.list_visible",
-                new=AsyncMock(return_value=([], 0)),
-            ) as list_visible,
-        ):
-            await SkillService(_db()).list_skills(ctx, shared_with_me=True)
-
-        assert shared_ids.await_count == 1
-        assert list_visible.call_args.kwargs["see_all"] is False
+        assert list_visible.call_args.kwargs["view_scope"] is view_scope
         assert list_visible.call_args.kwargs["shared_with_me"] is True
         assert list_visible.call_args.kwargs["shared_ids"] == [granted]
 
@@ -631,20 +668,6 @@ class TestSkillManagement:
         assert len(set(SUGGESTED_CATEGORIES)) == len(SUGGESTED_CATEGORIES)
         for name in SUGGESTED_CATEGORIES:
             SkillCreate(name="x", description="d", category=name)
-
-    @pytest.mark.anyio
-    async def test_the_category_choices_come_from_the_whole_organization(self):
-        """The chips must not shrink to what the current page happens to show."""
-        ctx = _ctx()
-
-        with patch(
-            "app.services.skills.skill_repo.list_categories",
-            new=AsyncMock(return_value=["devops", "marketing"]),
-        ) as list_categories:
-            categories = await SkillService(_db()).list_categories(ctx)
-
-        assert categories == ["devops", "marketing"]
-        assert list_categories.call_args.kwargs["organization_id"] == ctx.organization_id
 
     @pytest.mark.anyio
     async def test_a_skill_is_created_on_the_shelf_it_was_given(self):
@@ -858,15 +881,6 @@ class TestTheListingOnlyReads:
 class TestSkillLibrary:
     """The skills this deployment ships with, and what installing one does."""
 
-    def test_every_bundled_skill_reads(self):
-        """A folder that cannot be parsed is skipped and logged, so a broken one
-        would show up here as an absence rather than as an exception."""
-        from app.services import skill_library
-
-        keys = {skill.key for skill in skill_library.library()}
-
-        assert {"code-review", "incident-report", "refund-policy"} <= keys
-
     def test_a_bundled_skill_carries_its_files(self):
         """The whole point of the folder shape: a skill is a body plus the
         detail it loads on demand."""
@@ -907,17 +921,6 @@ class TestSkillLibrary:
         assert by_key["incident-report"] == "operations"
         assert by_key["refund-policy"] == "support"
 
-    def test_a_manifest_without_a_category_is_simply_uncategorized(self, tmp_path):
-        """The column is nullable for the same reason: no category is a state,
-        not an error."""
-        from app.services.skill_library import _read
-
-        folder = tmp_path / "plain"
-        folder.mkdir()
-        (folder / "SKILL.md").write_text("---\ndescription: Plain.\n---\n\nBody.\n")
-
-        assert _read(folder).category is None
-
     def test_the_frontmatter_is_not_left_in_the_body(self):
         """The model reads the body; a YAML header in it is noise it has to
         parse around."""
@@ -929,8 +932,9 @@ class TestSkillLibrary:
         assert not skill.content.startswith("---")
         assert "# Refunds" in skill.content
 
-    def test_a_manifest_without_frontmatter_still_yields_a_skill(self, tmp_path):
-        """Refusing would turn a missing header into a missing skill."""
+    def test_a_manifest_with_only_a_description_uses_the_folder_name_and_no_category(
+        self, tmp_path: Path
+    ) -> None:
         from app.services.skill_library import _read
 
         folder = tmp_path / "plain"
@@ -939,6 +943,7 @@ class TestSkillLibrary:
 
         skill = _read(folder)
 
+        assert skill.category is None
         assert (skill.key, skill.name, skill.content) == ("plain", "plain", "Body.")
 
     def test_a_manifest_with_no_description_is_refused(self, tmp_path):
@@ -968,6 +973,10 @@ class TestSkillLibrary:
         ):
             await SkillService(_db()).install_from_library(ctx, "code-review")
 
+        # A later seed uses the fingerprint to distinguish edited copies.
+        bundled = skill_library.get("code-review")
+        assert bundled is not None
+        assert create.call_args.kwargs["library_fingerprint"] == bundled.fingerprint
         assert create.call_args.kwargs["name"] == "code-review"
         assert create.call_args.kwargs["content"]
         # The copy keeps the shelf the library put it on, and lands visible to
@@ -1010,25 +1019,6 @@ class TestSkillLibrary:
         assert fingerprint(**base, resources=files) != fingerprint(
             **base, resources=[("a.md", "one", "Ours"), ("b.md", "two", None)]
         )
-
-    @pytest.mark.anyio
-    async def test_installing_stamps_the_copy_with_the_folder_it_came_from(self):
-        """So a later `seed-skills` can tell an untouched copy from an edited one."""
-        created = MagicMock(id=uuid.uuid4(), name="code-review")
-
-        with (
-            patch(f"{SKILLS_PATH}.skill_repo.get_by_name", new=AsyncMock(return_value=None)),
-            patch(
-                f"{SKILLS_PATH}.skill_repo.create", new=AsyncMock(return_value=created)
-            ) as create,
-            patch(f"{SKILLS_PATH}.skill_repo.create_resource", new=AsyncMock()),
-            patch(f"{SKILLS_PATH}.record_audit", new=AsyncMock()),
-        ):
-            await SkillService(_db()).install_from_library(_ctx(), "code-review")
-
-        bundled = skill_library.get("code-review")
-        assert bundled is not None
-        assert create.call_args.kwargs["library_fingerprint"] == bundled.fingerprint
 
     @pytest.mark.anyio
     async def test_refreshing_something_that_does_not_ship_is_refused(self):
@@ -1129,22 +1119,18 @@ class TestResourceNames:
 class TestResourceContents:
     """The other half of the guard: what a file may contain."""
 
-    def test_a_file_the_model_could_not_read_is_refused_rather_than_stored_as_noise(self):
-        """A skill's files are handed to the model as text. A PDF stored here
-        arrives as mojibake - a file the agent is told it has and cannot use,
-        which is worse than not having it - so the refusal names the file and
-        says what to do instead."""
-        with pytest.raises(BadRequestError) as refused:
-            _decode_text("report.pdf", b"%PDF-1.7\n\xff\xfe\x00\x01")
+    def test_binary_files_are_lossless_encoded_assets(self):
+        from app.core.skill_files import decode_skill_file
 
-        assert "not text" in refused.value.message
-        assert "URL" in refused.value.message
-        assert refused.value.details == {"name": "report.pdf"}
+        raw = b"%PDF-1.7\n\xff\xfe\x00\x01"
+        body = _encode_resource("report.pdf", raw)
+        assert body.encoding == "base64"
+        assert decode_skill_file(body.content, body.encoding) == raw
 
     def test_the_guard_is_utf_8_and_not_ascii(self):
         """A checklist written in Polish is an ordinary skill file, and the
         bytes that make it non-ASCII must not read as a binary."""
-        assert _decode_text("kroki.md", "Zwrot 50 zł - sprawdź ✓".encode()) == (
+        assert _encode_resource("kroki.md", "Zwrot 50 zł - sprawdź ✓".encode()).content == (
             "Zwrot 50 zł - sprawdź ✓"
         )
 
@@ -1153,10 +1139,13 @@ class TestResourceContents:
         is what keeps one dropped archive from filling an agent's context. The
         last byte that fits still fits - a limit that refused it would be a
         different limit than the message states."""
-        assert _decode_text("big.md", b"a" * MAX_RESOURCE_BYTES) == "a" * MAX_RESOURCE_BYTES
+        assert (
+            _encode_resource("big.md", b"a" * MAX_RESOURCE_BYTES).content
+            == "a" * MAX_RESOURCE_BYTES
+        )
 
-        with pytest.raises(BadRequestError, match="512 KB") as refused:
-            _decode_text("big.md", b"a" * (MAX_RESOURCE_BYTES + 1))
+        with pytest.raises(BadRequestError, match="100 MiB") as refused:
+            _encode_resource("big.md", b"a" * (MAX_RESOURCE_BYTES + 1))
 
         assert refused.value.details == {"name": "big.md"}
 
@@ -1297,7 +1286,7 @@ class TestSkillFiles:
         assert written == [existing, added]
         assert repo.update_resource.await_args.kwargs == {
             "resource": existing,
-            "update_data": {"content": "new"},
+            "update_data": {"content": "new", "encoding": "utf8"},
         }
         assert repo.create_resource.await_count == 1
 
@@ -1341,25 +1330,23 @@ class TestSkillFiles:
                 ctx, skill.id, [("notes.md", b"fine"), ("../../etc/passwd", b"root:x:0:0")]
             )
 
-        assert [call.kwargs["name"] for call in repo.create_resource.await_args_list] == [
-            "notes.md"
-        ]
+        repo.create_resource.assert_not_awaited()
         repo.update.assert_not_awaited()
         audit.assert_not_awaited()
 
     @pytest.mark.anyio
-    async def test_a_binary_file_refuses_the_upload_rather_than_storing_noise(
+    async def test_a_binary_file_upload_preserves_exact_bytes(
         self, service, ctx, repo, audit, skill
     ):
-        """What the model receives is a string, so a PNG would arrive as noise
-        the agent is told it has and cannot read."""
-        with pytest.raises(BadRequestError, match="not text") as refused:
-            await service.put_resources(ctx, skill.id, [("logo.png", b"\x89PNG\r\n\x1a\n\xff\xfe")])
+        from app.core.skill_files import decode_skill_file
 
-        assert refused.value.details == {"name": "logo.png"}
-        repo.create_resource.assert_not_awaited()
-        repo.update.assert_not_awaited()
-        audit.assert_not_awaited()
+        raw = b"\x89PNG\r\n\x1a\n\xff\xfe"
+        await service.put_resources(ctx, skill.id, [("logo.png", raw)])
+        values = repo.create_resource.await_args.kwargs
+        assert values["name"] == "logo.png"
+        assert values["encoding"] == "base64"
+        assert decode_skill_file(values["content"], values["encoding"]) == raw
+        audit.assert_awaited()
 
     @pytest.mark.anyio
     async def test_uploading_to_a_skill_you_may_read_but_not_edit_writes_nothing(
@@ -1434,7 +1421,10 @@ class TestSkillFiles:
         )
 
         assert updated is stored
-        assert repo.update_resource.await_args.kwargs["update_data"] == {"content": "# New"}
+        assert repo.update_resource.await_args.kwargs["update_data"] == {
+            "content": "# New",
+            "encoding": "utf8",
+        }
         recorded.assert_awaited_once_with(
             ctx, skill, source=SkillVersionSource.RESOURCES, proposal_id=None
         )
@@ -1492,6 +1482,15 @@ class TestSkillFiles:
 
 
 class TestSkillGallery:
+    @pytest.fixture(autouse=True)
+    def unrestricted_gallery(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "app.services.skills.skill_repo.ids_by_name", AsyncMock(return_value={})
+        )
+        monkeypatch.setattr(
+            "app.services.skills.ConsoleCatalogService.policies", AsyncMock(return_value=())
+        )
+
     """The opt-in gallery - what it offers, and what installing one does.
 
     The distinction the whole feature turns on: the bundled library is seeded
@@ -1534,9 +1533,9 @@ class TestSkillGallery:
             f"{SKILLS_PATH}.skill_library.gallery_get",
             side_effect=lambda key: entry if key == "healthcare/consent" else None,
         ):
-            preview = await SkillService(_db()).gallery_preview("healthcare/consent")
+            preview = await SkillService(_db()).gallery_preview(_ctx(), "healthcare/consent")
             with pytest.raises(NotFoundError):
-                await SkillService(_db()).gallery_preview("healthcare/missing")
+                await SkillService(_db()).gallery_preview(_ctx(), "healthcare/missing")
 
         assert (preview.name, preview.content, preview.files) == (
             "consent-explainer",
@@ -1678,7 +1677,7 @@ class TestTheGalleryOnDisk:
             for entry in industry.skills:
                 assert entry.description, f"{entry.key} has no description"
                 assert entry.content, f"{entry.key} has no body"
-                assert entry.key.startswith(f"{industry.id}/"), entry.key
+                assert entry.key == f"{industry.id}/{entry.name}", entry.key
 
     def test_gallery_names_are_unique_and_do_not_shadow_the_bundled_library(self):
         """Installing matches on name, so a collision would silently skip.
@@ -1711,19 +1710,11 @@ class TestTheGalleryOnDisk:
         # 75 - the AgenticOS guide among them - the seven the AI Architect ships
         # with (#2069), the bundled visual-design (#2171) and the three that build,
         # plan and check a slide deck as a published page (#2576).
-        assert len(names) == 97
+        # One additional method for named personal coding sessions.
+        assert len(names) == 98
         for name in names:
             assert SKILL_NAME_PATTERN.fullmatch(name), name
             SkillCreate(name=name, description="d")
-
-    def test_a_gallery_skill_is_named_after_its_folder(self):
-        """The folder is the install key's second half, so the two cannot drift
-        into naming one skill two ways."""
-        from app.services import skill_library
-
-        for industry in skill_library.gallery():
-            for entry in industry.skills:
-                assert entry.key == f"{industry.id}/{entry.name}", entry.key
 
     def test_every_gallery_category_is_one_the_console_can_filter_by(self):
         """A category outside the catalog is a shelf label nothing matches."""

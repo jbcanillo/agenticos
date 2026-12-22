@@ -19,6 +19,10 @@ import type { AgentRun } from "@/types/runs";
  * test reading rows off the page would pass just as happily when it did.
  */
 
+vi.mock("@/hooks/use-agent-card", () => ({
+  useAgentCard: () => ({ data: { can_view_configuration: true } }),
+}));
+
 const useRunsMock = vi.fn();
 // The tab gates its filters on runs:view and the filter bar gates its agent
 // and version selects on agents:view; these tests exercise the sort and
@@ -63,7 +67,6 @@ vi.mock("@/hooks", () => ({
   // Mounted by the version strip when the tab is narrowed to an agent; an
   // empty window collapses the strip, which is all these tests need of it.
   useVersionUsage: () => ({ byVersion: [], isLoading: false, error: null, refetch: vi.fn() }),
-  useAgent: () => ({ agent: undefined, isLoading: false }),
 }));
 vi.mock("@/stores", () => ({
   useOrgStore: (selector: (state: { activeOrgId: string | null }) => unknown) =>
@@ -269,6 +272,19 @@ describe("run history controls", () => {
     });
   });
 
+  it("lists the partial answers alone, and the completions without them", async () => {
+    renderTab();
+
+    await userEvent.click(screen.getByRole("combobox", { name: "Filter by status" }));
+    await userEvent.click(screen.getByRole("option", { name: "Partial answers" }));
+    expect(lastOptions()).toMatchObject({ partial: true });
+    expect(lastOptions().statuses).toBeUndefined();
+
+    await userEvent.click(screen.getByRole("combobox", { name: "Filter by status" }));
+    await userEvent.click(screen.getByRole("option", { name: "Completed in full" }));
+    expect(lastOptions()).toMatchObject({ statuses: ["completed"], partial: false });
+  });
+
   it("names the judge on its grading runs, which other agent lists leave out", () => {
     useRunsMock.mockReturnValue({
       runs: [{ ...aRun(), agent_id: "judge-1", surface: "eval" }],
@@ -395,10 +411,9 @@ describe("run history controls", () => {
     const onFocusRun = vi.fn();
     renderTab({ onFocusRun });
 
-    expect(screen.queryByText("gpt-5")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Columns" }));
-    await userEvent.click(screen.getByRole("menuitemcheckbox", { name: "Model" }));
-    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("columnheader", { name: "Asked by" })).toBeVisible();
+    expect(screen.getByRole("columnheader", { name: "Model" })).toBeVisible();
+    expect(screen.getByText("gpt-5")).toBeVisible();
     await userEvent.click(screen.getByText("gpt-5"));
 
     expect(onFocusRun).toHaveBeenCalledWith("run-1");

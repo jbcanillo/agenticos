@@ -7,9 +7,69 @@
  */
 import { canonicalFacet } from "@/lib/agent-facets";
 import type { LogQuery, RunHistoryQuery } from "@/lib/workflows/types";
+import type { WorkingQuery } from "@/lib/table-views-api";
 import type { SharingResourceType } from "@/types/sharing";
+import type { FillMode } from "@/types/tables";
 
 export const qk = {
+  currencies: {
+    all: () => ["currencies"] as const,
+    current: (org: string | null) => ["currencies", org, "current"] as const,
+    organization: (org: string) => ["currencies", org, "settings"] as const,
+  },
+  conversationEnvironments: {
+    context: (
+      owner: string | null,
+      actor: string | null,
+      org: string | null,
+      conversation: string | null,
+      agent: string | null,
+      target: "agent" | "project" = "agent",
+    ) => ["conversation-environments", owner, actor, org, conversation, agent, target] as const,
+  },
+  portability: {
+    exportPreview: (
+      org: string | null,
+      user: string | null,
+      kind: "agent" | "workflow" | "project",
+      id: string,
+    ) => ["portability", org, user, kind, id, "export-preview"] as const,
+    destinations: (
+      org: string | null,
+      user: string | null,
+      query: { kind: string; parent_id?: string; search: string; skip: number; limit: number },
+    ) => ["portability", org, user, "destinations", query] as const,
+    transfer: (org: string | null, user: string | null, id: string | null) =>
+      ["portability", org, user, id] as const,
+  },
+  eventSources: {
+    all: () => ["event-sources"] as const,
+    list: () => ["event-sources", "list"] as const,
+    detail: (id: string) => ["event-sources", id] as const,
+    usage: (id?: string) =>
+      id === undefined
+        ? (["event-sources", "usage"] as const)
+        : (["event-sources", "usage", id] as const),
+    capture: (id: string, token: string) => ["event-sources", id, "capture", token] as const,
+    deliveries: (id: string) => ["event-sources", id, "deliveries"] as const,
+    delivery: (sourceId: string, deliveryId: string) =>
+      ["event-sources", sourceId, "deliveries", deliveryId] as const,
+  },
+  sidebarPromotions: {
+    all: () => ["sidebar-promotions"] as const,
+    actor: (owner: string | null, actor: string | null) =>
+      ["sidebar-promotions", owner, actor] as const,
+    scope: (
+      owner: string | null,
+      actor: string | null,
+      org: string | null,
+      client: string | null,
+    ) => ["sidebar-promotions", owner, actor, org, client] as const,
+  },
+  consoleExperience: {
+    all: () => ["console-experience"] as const,
+    member: (org: string | null, user: string | null) => ["console-experience", org, user] as const,
+  },
   accountPreferences: (userId: string | null) => ["account-preferences", userId] as const,
   personalModelKeys: {
     all: (scope: string) => ["personal-model-keys", scope] as const,
@@ -30,6 +90,7 @@ export const qk = {
       ["improvements", agentId, runId, "changes", attempt] as const,
   },
   onboarding: {
+    deployment: (user: string) => ["onboarding", "deployment", user] as const,
     preview: (org: string, user: string) => ["onboarding", "preview", org, user] as const,
     all: () => ["onboarding"] as const,
     state: (user: string, org: string) => ["onboarding", user, org] as const,
@@ -37,6 +98,15 @@ export const qk = {
   codingAccounts: {
     all: () => ["coding-accounts"] as const,
     mine: (scope: string) => ["coding-accounts", scope] as const,
+  },
+  subscriptionAccounts: {
+    usage: (scope: string, name: string) =>
+      ["subscription-accounts", scope, "usage", name] as const,
+    mine: (scope: string) => ["subscription-accounts", scope] as const,
+    models: (scope: string, name: string) =>
+      ["subscription-accounts", scope, "models", name] as const,
+    signIn: (scope: string, state: string) =>
+      ["subscription-accounts", scope, "sign-in", state] as const,
   },
   durableTasks: {
     root: () => ["durable-tasks"] as const,
@@ -85,6 +155,23 @@ export const qk = {
     all: (orgId: string) => ["memory", orgId] as const,
     /** One page of what the agents in one organization have written about the caller. */
     mine: (orgId: string, skip: number, q = "") => ["memory", orgId, "mine", skip, q] as const,
+    inboxRule: (orgId: string) => ["memory", orgId, "inbox-rule"] as const,
+    inboxDecisions: (orgId: string, version: number) =>
+      ["memory", orgId, "inbox-decisions", version] as const,
+    inboxModelDecisions: (org: string, version: number) =>
+      ["memory", org, "inbox-model-decisions", version] as const,
+    objectBackfill: (orgId: string) => ["memory", orgId, "object-backfill"] as const,
+    objectAliases: (orgId: string, library: string, id: string, cursor: string | null) =>
+      ["memory", orgId, "aliases", library, id, cursor] as const,
+    objectMergeCandidates: (
+      orgId: string,
+      library: string,
+      id: string,
+      q: string,
+      cursor: string | null,
+    ) => ["memory", orgId, "merge-candidates", library, id, q, cursor] as const,
+    noteRevisions: (orgId: string, noteId: string, skip: number) =>
+      ["memory", orgId, "note-revisions", noteId, skip] as const,
     /** The claims recorded about the caller; history adds what they replaced. */
     claims: (
       orgId: string,
@@ -99,7 +186,10 @@ export const qk = {
     detail: (orgId: string) => ["organizations", orgId, "detail"] as const,
     members: (orgId: string) => ["organizations", orgId, "members"] as const,
     permissions: (orgId: string) => ["organizations", orgId, "permissions"] as const,
-    roleCatalog: () => ["organizations", "role-catalog"] as const,
+    roleCatalog: (orgId?: string) =>
+      orgId === undefined
+        ? (["organizations", "role-catalog"] as const)
+        : (["organizations", "role-catalog", orgId] as const),
     audit: (orgId: string) => ["organizations", orgId, "audit"] as const,
     retention: (orgId: string) => ["organizations", orgId, "retention"] as const,
     // One group's members sit beneath the list, so invalidating the list after a
@@ -120,8 +210,16 @@ export const qk = {
   },
   agents: {
     all: () => ["agents"] as const,
+    card: (id: string, organizationId: string | null, subjectId: string | null) =>
+      ["agents", "card", organizationId, subjectId, id] as const,
     /** Every agent the caller sees, all pages read - the eval start dialog's picker. */
     every: () => ["agents", "every"] as const,
+    /**
+     * What the caller's agents are doing for them - the chat sidebar's Agents.
+     * Per person and organization: it is their runs, and nobody else's.
+     */
+    presence: (organizationId: string | null, subjectId: string | null) =>
+      ["agents", "presence", organizationId, subjectId] as const,
     // What `@` offers in the composer for one agent - under `agents`, so a
     // republish that changes its servers or knowledge refreshes the menu.
     mentionables: (agentId: string, draft: boolean) =>
@@ -152,6 +250,7 @@ export const qk = {
     ceiling: () => ["agents", "ceiling"] as const,
     create: () => ["agents", "create"] as const,
     detail: (id: string) => ["agents", id] as const,
+    shippedUpdate: (id: string) => ["agents", id, "shipped-update"] as const,
     templates: () => ["agents", "templates"] as const,
     // The page is part of the key: a history past its page size is several
     // answers, and caching one as another shows the wrong decade of the timeline.
@@ -162,6 +261,7 @@ export const qk = {
     // caching it as a page would hand a pager the whole history.
     allVersions: (id: string) => ["agents", id, "versions", "all"] as const,
     delegationTree: (id: string) => ["agents", id, "delegation-tree"] as const,
+    callers: (id: string) => ["agents", id, "callers"] as const,
     version: (id: string, versionId: string) => ["agents", id, "versions", versionId] as const,
     capabilityCatalog: () => ["agents", "capability-catalog"] as const,
     // What the virtual terminal can mount here; fixed until the deployment changes.
@@ -200,11 +300,12 @@ export const qk = {
     // A workflow's runs, and one run's state, steps and graph. Under the workflow
     // so starting a run from its page refreshes the list beside it.
     runs: (id: string) => ["workflows", id, "runs"] as const,
+    allRuns: () => ["workflows", "all-runs"] as const,
     // A filtered page of runs: one workflow's, under it, or every workflow's.
     runHistory: (query: RunHistoryQuery) =>
       [
         ...(query.workflowId === undefined
-          ? ["workflows", "all-runs"]
+          ? qk.workflows.allRuns()
           : ["workflows", query.workflowId, "runs"]),
         "history",
         query,
@@ -218,14 +319,17 @@ export const qk = {
     runLogs: (runId: string) => ["workflows", "run", runId, "logs"] as const,
     run: (runId: string) => ["workflows", "run", runId] as const,
     runQuestions: (runId: string) => ["workflows", "run", runId, "questions"] as const,
+    waitingQuestions: () => ["workflows", "waiting-questions"] as const,
     runNodes: (runId: string) => ["workflows", "run", runId, "nodes"] as const,
     runGraph: (runId: string) => ["workflows", "run", runId, "graph"] as const,
     runFiles: (runId: string) => ["workflows", "run", runId, "files"] as const,
     // The decisions workflow steps wait on. Under "workflows" so a decision's
     // invalidation of every run refreshes the queue with them.
-    approvals: () => ["workflows", "approvals"] as const,
+    approvals: (skip = 0) => ["workflows", "approvals", skip] as const,
     // The requests the reader may decide, under the queue's key so a decision refreshes it.
     approvalsWaitingOnMe: () => ["workflows", "approvals", "waiting-on-me"] as const,
+    // One run's waiting steps, for its run page; under the queue's key for the same reason.
+    runApprovals: (runId: string) => ["workflows", "approvals", "run", runId] as const,
     // The record of what was decided over a window: its own question, so its own key.
     approvalHistory: (from: string, to: string) =>
       ["workflows", "approvals", "history", from, to] as const,
@@ -240,11 +344,24 @@ export const qk = {
     // has open too - its "inherit" hint reads the bot's agent.
     detail: (botId: string) => ["channel-bots", botId] as const,
     /** The Teams channels and group chats a trigger can post into (#1985). */
-    teamsConversations: () => ["channel-bots", "teams-conversations"] as const,
+    // Per agent: a routine posts only through its own agent's bot (#3854).
+    teamsConversations: (agentId: string | null = null) =>
+      ["channel-bots", "teams-conversations", agentId] as const,
     // Outside the list's prefix on purpose: the servers are read from Discord on
     // every fetch, and renaming a bot is no reason to ask Discord again (#2569).
-    discordRoleMappings: (botId: string) => ["discord-role-mappings", botId] as const,
+    discordRoleMappings: (botId?: string) =>
+      botId === undefined
+        ? (["discord-role-mappings"] as const)
+        : (["discord-role-mappings", botId] as const),
     discordServers: (botId: string) => ["discord-servers", botId] as const,
+    /** The templates Meta lists for one WhatsApp bot's account (#2076). */
+    whatsappTemplates: (botId: string) => ["channel-bots", botId, "whatsapp-templates"] as const,
+    /** What a public line reaches; under the bot, so a bot update refreshes the warning. */
+    publicLine: (botId: string) => ["channel-bots", botId, "public-line"] as const,
+    /** Requests waiting for somebody with `channels:manage`. */
+    bindingRequests: () => ["channel-bots", "binding-requests"] as const,
+    /** The people who wrote to one WhatsApp bot with no account. */
+    whatsappCustomers: (botId: string) => ["channel-bots", botId, "whatsapp-customers"] as const,
   },
   dictation: {
     // Whether the composer can dictate to one agent, and on which provider. Its
@@ -275,6 +392,8 @@ export const qk = {
     all: () => ["exposures"] as const,
     list: (agentId: string) => ["exposures", agentId] as const,
     targets: (agentId: string) => ["exposures", agentId, "targets"] as const,
+    /** One agent's requests to bind, re-environment or resume a public line. */
+    requests: (agentId: string) => ["exposures", agentId, "requests"] as const,
   },
   triggers: {
     filteredEvent: (agentId: string, triggerId: string) =>
@@ -283,10 +402,15 @@ export const qk = {
       ["triggers", agentId, "activation", triggerId, activationId, jobId] as const,
     attempts: (agentId: string, triggerId: string, page: number) =>
       ["triggers", agentId, "attempts", triggerId, page] as const,
-    sources: (agentId: string, triggerId: string) =>
-      ["triggers", agentId, "sources", triggerId] as const,
-    actionConsents: (agentId: string, triggerId: string) =>
-      ["triggers", agentId, "action-consents", triggerId] as const,
+    // Under `all()`, so a connection check or a trigger write reads it again.
+    // Keyed by who reads it: a review answers its creator alone, so another
+    // session or organization must never be shown this one from the cache.
+    access: (ownerId: string | null, orgId: string | null, agentId: string, triggerId: string) =>
+      ["triggers", agentId, "access", triggerId, ownerId, orgId] as const,
+    // Every routine one screen shows, read together; the prefix is what a run,
+    // an agent or a membership change refreshes without touching the listings.
+    readinessAll: () => ["triggers", "readiness"] as const,
+    readiness: (triggerIds: string[]) => ["triggers", "readiness", ...triggerIds] as const,
     all: () => ["triggers"] as const,
     // One agent's schedules and event triggers, for the Builder's panel.
     list: (agentId: string) => ["triggers", agentId] as const,
@@ -351,6 +475,7 @@ export const qk = {
     // The shapes a secret can take, with the schema each form is generated
     // from. Deployment-wide and immutable at runtime, so no mutation touches it.
     kinds: () => ["secrets", "kinds"] as const,
+    dropboxRedirectUri: () => ["secrets", "dropbox", "redirect-uri"] as const,
     // What a secret can be for. Generated from the provider table server-side,
     // so it changes on redeploy and never on a mutation.
     purposes: () => ["secrets", "purposes"] as const,
@@ -359,6 +484,10 @@ export const qk = {
     consents: (org: string | null, user: string | undefined) =>
       ["runs", "consents", org, user] as const,
     all: () => ["runs"] as const,
+    rag: (org: string | null, user: string | undefined, params: Readonly<Record<string, string>>) =>
+      ["runs", "rag", org, user, "list", params] as const,
+    ragDetail: (org: string | null, user: string | undefined, id: string) =>
+      ["runs", "rag", org, user, "detail", id] as const,
     canStop: (orgId: string | null, accountId: string | null, runId: string) =>
       ["runs", "can-stop", orgId, accountId, runId] as const,
     // The AI Architect's bubble: approvals waiting, no agents yet, the reader's
@@ -379,12 +508,14 @@ export const qk = {
         descending?: boolean;
         rated?: string;
         statuses?: string[];
+        partial?: boolean;
         surface?: string;
         source?: string;
         modality?: string;
         modelLabel?: string;
         userId?: string;
         conversationId?: string;
+        triggerId?: string;
         agentVersionId?: string;
         isTest?: boolean;
         skip?: number;
@@ -400,6 +531,7 @@ export const qk = {
         opts.descending ?? true,
         opts.rated ?? "any-rating",
         opts.statuses?.join(",") ?? "any-status",
+        opts.partial ?? "any-answer",
         opts.surface ?? "any-surface",
         opts.modality ?? "any-modality",
         opts.modelLabel ?? "any-model",
@@ -408,6 +540,7 @@ export const qk = {
         opts.agentVersionId ?? "any-version",
         opts.isTest ?? "tests-included",
         opts.skip ?? 0,
+        ...(opts.triggerId ? ["trigger", opts.triggerId] : []),
       ] as const,
     detail: (id: string) => ["runs", id] as const,
     // One run's transcript, where the run-detail surface reads the answers
@@ -430,6 +563,10 @@ export const qk = {
     approvals: (skip = 0) => ["runs", "approvals", skip] as const,
     // The calls the console may decide, without those a live voice call is deciding.
     approvalsWaitingOnMe: () => ["runs", "approvals", "waiting-on-me"] as const,
+    linkedApproval: (runId: string, id: string) =>
+      ["runs", "approvals", "review", runId, id] as const,
+    // The calls some runs are parked on - a workflow run's agent steps.
+    approvalsOf: (runIds: readonly string[]) => ["runs", "approvals", "of", ...runIds] as const,
     // The decided record over a window - a different question from the queue,
     // so a different key: the queue must refresh on a decision, the record on
     // a window change.
@@ -458,10 +595,19 @@ export const qk = {
     usageByHour: (scope: string, from: string, to: string, filter?: unknown) =>
       ["stats", "usage", "hour", scope, from, to, filter ?? null] as const,
     attention: (from: string, to: string) => ["stats", "attention", from, to] as const,
+    attentionAll: () => ["stats", "attention"] as const,
   },
   ratings: {
     summary: (scope: string, from: string, to: string) =>
       ["ratings", "summary", scope, from, to] as const,
+  },
+  moderation: {
+    /** Keyed on the organization: reports and blocks belong to one. */
+    reports: (org: string | null, status: string) =>
+      ["moderation", org, "reports", status] as const,
+    allReports: (org: string | null) => ["moderation", org, "reports"] as const,
+    blocks: (org: string | null) => ["moderation", org, "blocks"] as const,
+    aiProcessing: (org: string | null) => ["moderation", org, "ai-processing"] as const,
   },
   dashboard: {
     /** One card, one query: the three shared_with_me counts travel together. */
@@ -484,12 +630,20 @@ export const qk = {
     all: () => ["skills"] as const,
     list: (query: {
       search: string;
-      category: string;
+      categories: string[];
       sort: string;
       skip: number;
       limit: number;
       groupId: string;
+      section?: string;
     }) => ["skills", "list", query] as const,
+    sections: (query: {
+      arrange: string;
+      search: string;
+      categories: string[];
+      sort: string;
+      groupId: string;
+    }) => ["skills", "sections", query] as const,
     detail: (id: string) => ["skills", id] as const,
     gallery: () => ["skills", "gallery"] as const,
     galleryPreview: (key: string) => ["skills", "gallery", "preview", key] as const,
@@ -535,6 +689,35 @@ export const qk = {
     recent: (limit: number) => ["visuals", "recent", limit] as const,
   },
   artifacts: {
+    file: (
+      id: string | null,
+      org: string | null,
+      generation: number,
+      src: string,
+      cover: boolean,
+    ) => ["artifacts", id, "file", org, generation, src, cover] as const,
+    publishedSource: (
+      id: string | undefined,
+      org: string | null,
+      generation: number,
+      version: string | undefined,
+    ) => ["artifacts", id, "published-source", org, generation, version] as const,
+    discussion: (id: string, org: string | null, generation: number, version: string | null) =>
+      ["artifacts", id, "discussion", org, generation, version] as const,
+    resumedProposal: (id: string, org: string | null, generation: number, runId: string | null) =>
+      ["artifacts", "resumed-proposal", org, generation, id, runId] as const,
+    proposals: (id: string, org: string | null, generation: number) =>
+      ["artifacts", "proposals", org, generation, id] as const,
+    history: (id: string, org: string | null, generation: number, revision: number) =>
+      ["artifacts", id, "history", org, generation, revision] as const,
+    changes: (
+      id: string,
+      org: string | null,
+      generation: number,
+      open: number | null,
+      previous?: number,
+    ) => ["artifacts", id, "changes", org, generation, open, previous] as const,
+    explore: (scope: string | null) => ["artifacts", "explore", scope] as const,
     all: () => ["artifacts"] as const,
     list: (query: {
       search: string;
@@ -579,7 +762,6 @@ export const qk = {
       skip: number;
       limit: number;
       editable: boolean;
-      judge: string;
       asksRun: string;
       agent: string;
     }) => ["datasets", "list", query] as const,
@@ -589,6 +771,9 @@ export const qk = {
       ["datasets", id, "cases", query] as const,
     case: (id: string, caseId: string) => ["datasets", id, "case", caseId] as const,
     generations: (id: string) => ["datasets", id, "generations"] as const,
+    keyDraft: (id: string, caseId: string) => ["datasets", id, "key-draft", caseId] as const,
+    keyCoverage: (id: string, agentId: string) =>
+      ["datasets", id, "key-coverage", agentId] as const,
     proposals: (id: string, query: { skip: number; limit: number }) =>
       ["datasets", id, "proposals", query] as const,
     allScores: (id: string) => ["datasets", id, "scores"] as const,
@@ -606,7 +791,6 @@ export const qk = {
       },
     ) => ["datasets", id, "scores", query] as const,
     allReviewQueue: () => ["datasets", "review-queue"] as const,
-    judgeAgreement: (judgeId: string) => ["datasets", "judge-agreement", judgeId] as const,
     judgeTemplate: (id: string) => ["datasets", id, "judge-template"] as const,
     reviewQueue: (query: { skip: number; limit: number }) =>
       ["datasets", "review-queue", query] as const,
@@ -674,10 +858,13 @@ export const qk = {
   },
   invitations: {
     received: (user: string) => ["invitations", "received", user] as const,
+    staged: (flow: string) => ["invitations", "staged", flow] as const,
     all: () => ["invitations"] as const,
     list: (orgId: string) => ["invitations", orgId] as const,
   },
   conversations: {
+    search: (term: string) => ["conversations", "search", term] as const,
+    waitingQuestions: () => ["conversations", "waiting-questions"] as const,
     all: () => ["conversations"] as const,
     /**
      * One page of the sidebar, under the filters it was fetched with.
@@ -691,6 +878,12 @@ export const qk = {
      * belongs to, and the ones not on screen are the ones that would otherwise
      * still be holding it when somebody switches tab.
      */
+    widget: (
+      org: string | null,
+      user: string | undefined,
+      generation: number,
+      muted: readonly string[],
+    ) => ["conversations", "list", "widget", org, user, generation, muted] as const,
     list: (params?: string) =>
       params ? (["conversations", "list", params] as const) : (["conversations", "list"] as const),
     /**
@@ -704,6 +897,11 @@ export const qk = {
     inProject: (projectId: string) => ["conversations", "project", projectId] as const,
     /** Which project a conversation is in - fixed once it exists. */
     projectOf: (id: string) => ["conversations", "project-of", id] as const,
+    /** Every column of the chat board; a status change moves a chat between them. */
+    board: () => ["conversations", "board"] as const,
+    /** One column of the chat board: the caller's chats and those shared with them. */
+    boardColumn: (column: string, orgId: string | null) =>
+      ["conversations", "board", column, orgId] as const,
   },
   conversationShares: {
     all: () => ["conversation-shares"] as const,
@@ -727,6 +925,11 @@ export const qk = {
     // three sources feeding it - in one call.
     detail: (id: string) => ["kb", id] as const,
     documents: (id: string) => ["kb", id, "documents"] as const,
+    // One numbered page of the documents list, beside the per-document keys
+    // under the same prefix; `isDocumentsPage` tells the two apart.
+    documentsPage: (id: string, page: number, query = "") =>
+      ["kb", id, "documents", page, ...(query ? [query] : [])] as const,
+    probeEstimate: (id: string) => ["kb", id, "embedding-probe-estimate"] as const,
     // The three sources feeding a collection, each its own key so a failure in
     // one is that section's rather than the page's. They sit behind
     // `connections:manage`, so a member who may read the collection but not the
@@ -734,6 +937,10 @@ export const qk = {
     syncSources: (id: string) => ["kb", id, "sync-sources"] as const,
     orgIntegrations: (id: string) => ["kb", id, "org-integrations"] as const,
     connectors: (id: string) => ["kb", id, "connectors"] as const,
+    // One source's run history, beneath `syncSources` so whatever refreshes the
+    // sources - the page's Refresh, an ingest poll - refreshes an open history too.
+    syncLogs: (id: string, sourceId: string) =>
+      ["kb", id, "sync-sources", sourceId, "logs"] as const,
     // Whether the KB's documents are still indexing, from `/kb/{id}/ingestion`.
     ingestion: (id: string) => ["kb", id, "ingestion"] as const,
     // One document's stored file, as the viewer reads it. Text and bytes keyed
@@ -749,6 +956,19 @@ export const qk = {
     // stored parse does not change, so the second tab must not fetch it again.
     documentParsed: (id: string, documentId: string) =>
       ["kb", id, "documents", documentId, "parsed"] as const,
+    // A PDF original's pages and each page drawn, for the upload preview. A
+    // stored original does not change, so neither do these.
+    documentPages: (id: string, documentId: string) =>
+      ["kb", id, "documents", documentId, "pages"] as const,
+    documentPage: (id: string, documentId: string, pageNum: number) =>
+      ["kb", id, "documents", documentId, "pages", pageNum] as const,
+    // A picture an indexed description names; stored once, so it does not change.
+    documentPicture: (id: string, documentId: string, pictureId: string) =>
+      ["kb", id, "documents", documentId, "pictures", pictureId] as const,
+    // One document's row, polled by the upload preview while its parse runs:
+    // the listing pages, and the file just added may not be on the loaded one.
+    documentRow: (id: string, documentId: string) =>
+      ["kb", id, "documents", documentId, "row"] as const,
     // A document found by the name a citation gave it, under the base's
     // documents so an upload or a delete there refreshes what it resolves to.
     documentNamed: (id: string, filename: string) =>
@@ -788,6 +1008,7 @@ export const qk = {
   },
   // What the platform proposed to the signed-in person overnight (#2301).
   watches: {
+    connections: () => ["watches", "connections"] as const,
     mine: () => ["watches"] as const,
     presets: () => ["watches", "presets"] as const,
   },
@@ -811,6 +1032,7 @@ export const qk = {
     unreadCount: () => ["notifications", "unread-count"] as const,
   },
   connectedAccounts: {
+    setup: (provider: string) => ["connected-accounts", "setup", provider] as const,
     all: () => ["connected-accounts"] as const,
     // A person's own, and the organization's: two owners, two lists.
     mine: () => ["connected-accounts", "mine"] as const,
@@ -835,6 +1057,8 @@ export const qk = {
     detail: (changeId: string) => ["coding-changes", changeId] as const,
   },
   conversationWorkspace: {
+    context: (ownerId: string | null, orgId: string | null, conversationId: string | null) =>
+      ["conversation-workspace", "context", ownerId, orgId, conversationId] as const,
     all: () => ["conversation-workspace"] as const,
     files: (conversationId: string) => ["conversation-workspace", conversationId] as const,
     file: (conversationId: string, path: string) =>
@@ -842,7 +1066,7 @@ export const qk = {
     // The same file's bytes, keyed apart from its text: two different bodies, and
     // a viewer showing a PDF must not read a cached string for it.
     bytes: (conversationId: string, path: string) =>
-      ["conversation-workspace", "bytes", conversationId, path] as const,
+      ["conversation-workspace", conversationId, path, "bytes"] as const,
   },
   sandboxWorkspaces: {
     all: () => ["sandbox-workspaces"] as const,
@@ -870,14 +1094,34 @@ export const qk = {
     // showing every decided proposal must not overwrite it in the cache.
     list: (status: string) => ["skill-changes", "list", status] as const,
   },
-  localServices: {
-    all: () => ["local-services"] as const,
-    list: () => ["local-services", "list"] as const,
+  serviceConnections: {
+    all: () => ["service-connections"] as const,
+    list: () => ["service-connections", "list"] as const,
+    probeEstimate: (id: string) => ["service-connections", id, "probe-estimate"] as const,
   },
   wikiGraph: {
     source: (source: import("./workspace-files").FileSource) => ["wiki-graph", source] as const,
   },
+  appTasks: {
+    all: () => ["app-tasks"] as const,
+    ofApp: (artifactId: string, search: { q: string; limit: number }) =>
+      ["app-tasks", "app", artifactId, search] as const,
+    ofProject: (projectId: string, filters: object) =>
+      ["app-tasks", "project", projectId, filters] as const,
+    projectAll: (projectId: string) => ["app-tasks", "project", projectId] as const,
+    detail: (taskId: string) => ["app-tasks", taskId] as const,
+    files: (taskId: string) => ["app-tasks", taskId, "files"] as const,
+    file: (taskId: string, path: string) => ["app-tasks", taskId, "file", path] as const,
+    bytes: (taskId: string, path: string) => ["app-tasks", taskId, "bytes", path] as const,
+  },
   projects: {
+    executionReadiness: (
+      projectId: string | null,
+      agentId: string | null,
+      conversationId: string | null,
+    ) => ["projects", projectId, "execution-readiness", agentId, conversationId] as const,
+    resources: (id: string, search: string) => ["projects", id, "resources", search] as const,
+    candidates: (kind: string) => ["projects", "candidates", kind] as const,
     tracking: (id: string) => ["projects", id, "tracking"] as const,
     trackingReviews: (id: string) => ["projects", id, "tracking-review"] as const,
     trackingReview: (id: string, agentId: string | null, versionId: string | null) =>
@@ -933,11 +1177,30 @@ export const qk = {
     // Keyed on the query and the page: the list is a request now, so each page
     // of each query is its own resource rather than a filter over one blob.
     lists: () => ["mcp-servers", "list"] as const,
-    listPage: (query: string, category: string, auth: string, page: number, state = "all") =>
-      ["mcp-servers", "list", query, category, auth, page, state] as const,
+    listPage: (
+      query: string,
+      category: string,
+      auth: string,
+      skip: number,
+      limit: number,
+      state = "all",
+    ) => ["mcp-servers", "list", query, category, auth, skip, limit, state] as const,
     // One server by its key, curated or mirrored - what a chat's connection card shows.
     entries: () => ["mcp-servers", "entry"] as const,
     entry: (key: string) => ["mcp-servers", "entry", key] as const,
+  },
+  mfa: (userId: string) => ["mfa", userId] as const,
+  actingCredentials: {
+    // Across every organization the person belongs to, so no organization in it.
+    all: () => ["acting-credentials"] as const,
+  },
+  preConfirmation: {
+    mine: () => ["pre-confirmation"] as const,
+  },
+  accountActivity: {
+    mine: () => ["account-activity", "mine"] as const,
+    members: (organizationId: string, memberId?: string) =>
+      ["account-activity", "members", organizationId, memberId ?? null] as const,
   },
   sessions: {
     // The namespace, for invalidating every page at once: a revocation shifts
@@ -1003,7 +1266,10 @@ export const qk = {
     local: () => ["desktop", "local"] as const,
     services: () => ["desktop", "services"] as const,
     agents: () => ["desktop", "agents"] as const,
+    externalAgents: () => ["desktop", "external-agents"] as const,
     codingOptions: (harness: string | null) => ["desktop", "coding-options", harness] as const,
+    externalOptionsAll: () => ["desktop", "external-options"] as const,
+    externalOptions: (id: string | null) => ["desktop", "external-options", id] as const,
     skills: () => ["desktop", "skills"] as const,
     localFiles: (root: string) => ["desktop", "local", "files", root] as const,
     localFile: (root: string, path: string) => ["desktop", "local", "file", root, path] as const,
@@ -1017,8 +1283,15 @@ export const qk = {
     notice: () => ["branding", "notice"] as const,
   },
   tables: {
+    linkedRecord: (org: string | null, generation: number, table?: string, record?: string) =>
+      ["tables", "app-record", org, generation, table, record] as const,
+    linkedName: (org: string | null, generation: number, table?: string) =>
+      ["tables", "app-name", org, generation, table] as const,
+    linkOptions: (org: string | null, generation: number, table: string, search: string) =>
+      ["tables", "app-link", org, generation, table, search] as const,
     assignees: (id: string) => ["tables", id, "assignees"] as const,
     all: () => ["tables"] as const,
+    pages: (search: string) => ["tables", "pages", search] as const,
     // The whole query object as the key, matching `skills.list`/`context.list`:
     // the server applies `search`/`includeArchived`/paging, so two filters are
     // two cache entries rather than one list narrowed on the client.
@@ -1026,9 +1299,11 @@ export const qk = {
       search: string;
       includeArchived: boolean;
       sort: string;
+      scope: string | null;
       skip: number;
       limit: number;
     }) => ["tables", "list", query] as const,
+    templates: () => ["tables", "templates"] as const,
     // Every `list(...)` page at once: what creating, renaming or archiving a
     // table invalidates, without refetching every cached table's records.
     lists: () => ["tables", "list"] as const,
@@ -1046,14 +1321,60 @@ export const qk = {
     // Every `records(tableId, …)` query at once: what a record write invalidates,
     // without also refetching the table itself, its views and its schema versions.
     recordsAll: (tableId: string) => ["tables", tableId, "records"] as const,
+    // An agent column's latest fill: its own key, polled while it runs.
+    fill: (tableId: string, columnId: string) => ["tables", tableId, "fills", columnId] as const,
+    // Every agent column's fill: a record write can start one, so it reads them again.
+    fills: (tableId: string) => ["tables", tableId, "fills"] as const,
+    // The cells of an agent column waiting on a person: under `recordsAll`, since a
+    // write to a record can take one off the list.
+    cellsToReview: (tableId: string, columnId: string) =>
+      ["tables", tableId, "records", "review", columnId] as const,
+    // The table's background imports: polled while one uploads or runs.
+    imports: (tableId: string) => ["tables", tableId, "imports"] as const,
+    // What filling it would cost now: under `recordsAll`, since it counts the empty cells.
+    fillEstimate: (tableId: string, columnId: string, mode: FillMode) =>
+      ["tables", tableId, "records", "fill-estimate", columnId, mode.refill, mode.rest] as const,
+    // What a type change would rewrite: under `recordsAll`, since it counts their values.
+    schemaPreview: (tableId: string, change: unknown) =>
+      ["tables", tableId, "records", "schema-preview", change] as const,
     // The grid's records loaded page after page, and how many match: both under
     // `recordsAll`, so a record write refreshes them with every other listing.
     recordsInfinite: (tableId: string, query: unknown) =>
       ["tables", tableId, "records", "infinite", query] as const,
     recordCount: (tableId: string, query: unknown) =>
       ["tables", tableId, "records", "count", query] as const,
+    // A calendar view's visible range: under `recordsAll`, so moving a record refreshes it.
+    // The filters and search on screen are part of a read: changing them reads again.
+    calendar: (
+      tableId: string,
+      viewId: string,
+      range: { from: string; to: string },
+      working: WorkingQuery | null = null,
+    ) => ["tables", tableId, "records", "calendar", viewId, range, working] as const,
+    timeline: (
+      tableId: string,
+      viewId: string,
+      range: { from: string; to: string },
+      working: WorkingQuery | null = null,
+    ) => ["tables", tableId, "records", "timeline", viewId, range, working] as const,
+    // A sprint board's summary: under `recordsAll`, so moving a card refreshes its burndown.
+    sprint: (tableId: string, viewId: string, on: string) =>
+      ["tables", tableId, "records", "sprint", viewId, on] as const,
     // One record, as "reload and reapply" refetches it after a conflict.
     record: (tableId: string, recordId: string) => ["tables", tableId, "record", recordId] as const,
+    // What the record page reads beside the record, under it so one invalidation refreshes all.
+    revisions: (tableId: string, recordId: string) =>
+      ["tables", tableId, "record", recordId, "revisions"] as const,
+    comments: (tableId: string, recordId: string) =>
+      ["tables", tableId, "record", recordId, "comments"] as const,
+    // The answers of agents the reader asked in the comments, awaiting them.
+    commentAnswers: (tableId: string, recordId: string) =>
+      ["tables", tableId, "record", recordId, "comment-answers"] as const,
+    linkedFrom: (tableId: string, recordId: string) =>
+      ["tables", tableId, "record", recordId, "linked-from"] as const,
+    // An agent asked to draft into the record or to answer in its comments.
+    agentRun: (tableId: string, recordId: string, requestId: string) =>
+      ["tables", tableId, "record", recordId, "agent-run", requestId] as const,
     views: (tableId: string) => ["tables", tableId, "views"] as const,
     // One kind's views, as the picker for that tab reads them; under `views` so
     // one invalidation refreshes every kind.

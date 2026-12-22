@@ -15,6 +15,7 @@ import type {
 import { Perm } from "@/types/permissions";
 import type { Permission } from "@/types/permissions";
 import { useOnboardingStore } from "@/stores/onboarding-store";
+import { useOrgStore } from "@/stores/org-store";
 
 /** Regression coverage retained for the ordinary Agent Builder after removing helper pages. */
 
@@ -117,6 +118,10 @@ const page = vi.hoisted(() => ({
   skills: [] as unknown[],
 }));
 
+vi.mock("@/components/agents/agent-access-page", () => ({
+  AgentAccessPage: ({ children }: { children: import("react").ReactNode }) => children,
+}));
+
 vi.mock("next/navigation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("next/navigation")>()),
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
@@ -128,6 +133,8 @@ vi.mock("@/hooks", async () => {
   const { useUrlState } =
     await vi.importActual<typeof import("@/hooks/use-url-state")>("@/hooks/use-url-state");
   return {
+    // The attachment reader section lists the document parser connections.
+    useServiceConnections: () => ({ connections: [] }),
     useUrlState,
     useAgent: () => ({
       agent: {
@@ -173,9 +180,12 @@ vi.mock("@/hooks", async () => {
     useCapabilityCatalog: () => ({ capabilities: page.catalog }),
     usePromptVariables: () => ({ variables: [] }),
     useDelegationTree: () => ({ tree: null, isLoading: false, error: null }),
+    useAgentCallers: () => ({ callers: { items: [], hidden: 0 }, failed: false }),
     useExposures: () => ({ exposures: [] }),
     useEmbeds: () => ({ embeds: [] }),
-    useKnowledgeBases: () => ({ kbs: [{ id: "kb1", name: "Handbook", document_count: 1 }] }),
+    useKnowledgeBases: () => ({
+      kbs: [{ id: "kb1", organization_id: "org-1", name: "Handbook", document_count: 1 }],
+    }),
     useMcpCatalog: () => ({ servers: [] }),
     useMembers: () => ({ members: [] }),
     useModelProviders: () => ({
@@ -196,7 +206,10 @@ vi.mock("@/hooks", async () => {
     useProviderModels: () => ({ models: [], source: null, isLoading: false }),
     useRuns: () => ({ runs: [] }),
     useSecretPurposes: () => ({ purposes: [] }),
-    useSecrets: () => ({ secrets: [] }),
+    useSecrets: () => ({
+      secrets: [],
+      create: { error: null, isPending: false, mutate: vi.fn(), reset: vi.fn() },
+    }),
     useSkills: () => ({ skills: page.skills, total: page.skills.length }),
   };
 });
@@ -214,7 +227,8 @@ vi.mock("@/hooks/use-context", () => ({
   useContextFiles: () => ({ files: page.files, total: page.files.length }),
 }));
 
-vi.mock("@/stores", () => ({
+vi.mock("@/stores", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/stores")>()),
   useAgentSelectionStore: (select: (state: { select: () => void }) => unknown) =>
     select({ select: vi.fn() }),
   useConversationStore: (select: (state: { reset: () => void }) => unknown) =>
@@ -226,9 +240,7 @@ vi.mock("@/stores", () => ({
 
 vi.mock("@/components/agents/agent-avatar", () => ({ AgentAvatar: () => null }));
 vi.mock("@/components/agents/model-settings-form", () => ({
-  ModelSettingsForm: ({ verdict }: { verdict?: string }) => (
-    <div data-testid="model-settings" data-verdict={verdict ?? "none"} />
-  ),
+  ModelSettingsForm: () => <div data-testid="model-settings" />,
 }));
 vi.mock("@/components/agents/thinking-setting", () => ({ ThinkingSetting: () => null }));
 vi.mock("@/components/ui/markdown-editor", () => ({
@@ -270,12 +282,6 @@ async function mount() {
   return view as ReturnType<typeof render>;
 }
 
-/** The name field of the name and description card: the page has other fields called "Name". */
-function nameField() {
-  const card = screen.getByText("Name and description").closest("[data-tour='agent-identity']");
-  return within(card as HTMLElement).getByRole("textbox", { name: "Name" });
-}
-
 /** The kind of agent a case renders, the platform's seeded one or an organization's own. */
 function viewing(
   kind: AgentKind,
@@ -287,6 +293,7 @@ function viewing(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useOrgStore.setState({ activeOrgId: "org-1" });
   viewing("judge");
   page.access = { can_edit: true, can_publish: true };
   page.draft = CLEAN_DRAFT;
@@ -298,7 +305,10 @@ beforeEach(() => {
   page.skills = [];
 });
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  useOrgStore.setState({ activeOrgId: null });
+});
 
 describe("the header of a regular agent's page", () => {
   it("is not worn by an ordinary agent", async () => {
@@ -323,6 +333,7 @@ describe("a regular agent's tabs", () => {
       "MCP servers",
       "Limits",
       "Availability",
+      "Background",
       "Evals",
       "Knowledge gaps",
       "History",
@@ -404,7 +415,7 @@ describe("a regular agent's History tab", () => {
     page.params = "tab=history";
     await mount();
 
-    expect(screen.getByText(/A publish mints a version/)).toBeInTheDocument();
+    expect(screen.getByText("Environments")).toBeInTheDocument();
     expect(screen.getByTestId("environments")).toHaveAttribute("data-system", "false");
     expect(screen.getByTestId("versions")).toHaveAttribute("data-promotes", "true");
   });
@@ -416,8 +427,13 @@ describe("saving a regular agent's draft", () => {
     page.draft = LEGACY_DRAFT;
     await mount();
 
+    await userEvent.click(screen.getByRole("button", { name: "More actions" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Details" }));
+    const name = within(screen.getByRole("dialog", { name: "Details" })).getByRole("textbox", {
+      name: "Name",
+    });
     vi.useFakeTimers();
-    fireEvent.change(nameField(), {
+    fireEvent.change(name, {
       target: { value: "Support" },
     });
     await act(async () => {

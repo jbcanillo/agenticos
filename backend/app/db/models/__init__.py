@@ -1,36 +1,47 @@
 """Database models."""
 
 # ruff: noqa: I001, RUF022 - Imports structured for Jinja2 template conditionals
+from app.db.models.portability_operation import PortabilityOperation
 from app.db.models.solution_installation import SolutionInstallation
 from app.db.models.task_board import TaskBoard, TaskLink
 from app.db.models.project_tracking import ProjectTracking
 from app.db.models.routine_delivery import RoutineDelivery
+from app.db.models.personal_context import PersonalContextCache
 from app.db.models.user import User
-from app.db.models.session import Session
+from app.db.models.oidc_username import OidcUsername
+from app.db.models.session import Session, SessionRefreshHistory
 from app.db.models.conversation import Conversation, Message, ToolCall
 from app.db.models.conversation_task import ConversationTask, ConversationTurnClaim
 from app.db.models.coding_task_change import CodingTaskChange
 from app.db.models.chat_file import ChatFile
 from app.db.models.message_rating import MessageRating
+from app.db.models.message_reaction import MessageReaction
+from app.db.models.run_outcome import RunOutcomeReport
 from app.db.models.rag_document import RAGDocument
 from app.db.models.rag_document_claim import RAGDocumentClaim
+from app.db.models.rag_document_picture import RAGDocumentPicture
+from app.db.models.rag_image_description import RAGImageDescription
+from app.db.models.rag_model_call import RagModelCall
 from app.db.models.sync_log import SyncLog
 from app.db.models.sync_source import SyncSource
 from app.db.models.conversation_favourite import ConversationFavourite
 from app.db.models.conversation_last_read import ConversationLastRead
 from app.db.models.browser_sign_in import BrowserSignIn
+from app.db.models.browser_profile import BrowserProfile
 from app.db.models.coding_account import CodingAccount
 from app.db.models.personal_model_key import PersonalModelKey
+from app.db.models.personal_model_generation import PersonalModelGeneration
 from app.db.models.conversation_share import ConversationShare
 from app.db.models.channel_bot import ChannelBot
 from app.db.models.channel_identity import ChannelIdentity
 from app.db.models.channel_link_request import ChannelLinkRequest
 from app.db.models.channel_session import ChannelSession
+from app.db.models.custom_role import CustomRole
 from app.db.models.organization import Invitation, Organization, OrganizationMember
 from app.db.models.audit_log import AppAdminAuditLog
 from app.db.models.audit_checkpoint import AppAdminAuditCheckpoint
 from app.db.models.knowledge_base import KnowledgeBase
-from app.db.models.local_service import LocalService
+from app.db.models.service_connection import ServiceConnection
 from app.db.models.collection_teardown import CollectionTeardown
 from app.db.models.user_slash_command import UserSlashCommand
 from app.db.models.deployment_settings import DeploymentSettings
@@ -52,6 +63,7 @@ from app.db.models.agent_workspace import AgentWorkspace
 from app.db.models.sandbox_connection import SandboxConnection
 from app.db.models.sandbox_operation import SandboxOperation
 from app.db.models.agent_exposure import AgentExposure, ExposureSurface
+from app.db.models.agent_pin import AgentPin
 from app.db.models.channel_observation import ChannelObservation, ChannelObservationReceipt
 from app.db.models.agent_run import AgentRun, ApprovalStatus, RunStatus, RunSurface, ToolApproval
 from app.db.models.agent_trigger import AgentTrigger, ScheduleKind, TriggerAttempt
@@ -75,10 +87,13 @@ from app.db.models.authoring import (
 )
 from app.db.models.improvement import (
     ImprovementIteration,
+    ImprovementMode,
     ImprovementRun,
+    ImprovementSearchVariant,
     ImprovementStage,
     ImprovementStatus,
     ImprovementVerdict,
+    SearchVariantStatus,
     StopReason,
 )
 from app.db.models.eval_run import (
@@ -110,12 +125,26 @@ from app.db.models.credential import ModelProfile
 from app.db.models.organization_secret import OrganizationSecret
 from app.db.models.context import ContextFile, ContextMode
 from app.db.models.context_proposal import ContextProposal
-from app.db.models.memory import AgentMemoryFile
-from app.db.models.memory_claim import MemoryClaim, MemoryScopeState
+from app.db.models.memory import AgentMemoryFile, MemoryNoteRevision
+from app.db.models.memory_claim import (
+    MemoryClaim,
+    MemoryClaimEvidence,
+    MemoryClaimRevision,
+    MemoryInboxDecision,
+    MemoryInboxRule,
+    MemoryMailEvent,
+    MemoryMailSource,
+    MemoryObject,
+    MemoryObjectBackfill,
+    MemoryObjectMerge,
+    MemoryScopeState,
+    SharedMemoryNote,
+)
 from app.db.models.primary_conversation import PrimaryConversation
 from app.db.models.system_agent_profile import SystemAgentProfile
 from app.db.models.virtual_table import (
     VirtualTable,
+    VirtualTableCounter,
     VirtualTableMedia,
     VirtualTableOutbox,
     VirtualTableReceipt,
@@ -123,6 +152,9 @@ from app.db.models.virtual_table import (
     VirtualTableRecordHistory,
     VirtualTableSchemaVersion,
 )
+from app.db.models.table_column_fill import TableColumnFill, TableFillAttempt
+from app.db.models.table_import import TableImport
+from app.db.models.record_comment import RecordComment, RecordCommentAnswer
 from app.db.models.table_view import TableView
 from app.db.models.skill import Skill, SkillResource
 from app.db.models.skill_usage import RunSkillUse
@@ -151,8 +183,10 @@ from app.db.models.organization_assistant import OrganizationAssistant
 from app.db.models.channel_prompt import ChannelPrompt
 from app.db.models.external_agent import ExternalAgent
 from app.db.models.project import Project
+from app.db.models.project_filesystem import ProjectFilesystemBinding, ProjectFilesystemLease
 from app.db.models.suggestion import RoutineFindingRevision, Suggestion
 from app.db.models.watch import Watch
+from app.db.models.whatsapp_customer import WhatsAppCustomer, WhatsAppHeldRun
 from app.db.models.teams_conversation import TeamsConversation
 from app.db.models.oauth import (
     OAuthAuthorizationCode,
@@ -160,6 +194,12 @@ from app.db.models.oauth import (
     OAuthClient,
     OAuthGrant,
     OAuthRefreshToken,
+)
+from app.db.models.artifact_workspace import (
+    ArtifactComment,
+    ArtifactFile,
+    ArtifactPresence,
+    ArtifactRevision,
 )
 from app.db.models.artifact import (
     Artifact,
@@ -170,8 +210,11 @@ from app.db.models.artifact import (
 from app.db.models.case_score import CaseScore
 from app.db.models.dataset import Dataset, DatasetCase, DatasetVersion
 from app.db.models.case_generation import CaseGeneration, CaseProposal
+from app.db.models.case_key_draft import CaseKeyDraft
+from app.db.models.key_coverage_report import KeyCoverageReport
 from app.db.models.knowledge_gap import (
     KnowledgeGapClassification,
+    KnowledgeGapEvalClassification,
     KnowledgeGapMember,
     KnowledgeGapTopic,
     KnowledgeSearch,
@@ -208,6 +251,7 @@ from app.db.models.workflow_exposure import (
 from app.db.models.workflow_approval import WorkflowApproval, WorkflowApprovalStatus
 from app.db.models.workflow_eval import WorkflowEvalRun, WorkflowStepEval
 from app.db.models.workflow_file import WorkflowFile
+from app.db.models.app_task import AppTask, AppTaskEvent, AppTaskFile
 from app.db.models.workflow_log_alert import WorkflowLogAlertFiring, WorkflowLogAlertRule
 from app.db.models.workflow_log_entry import WorkflowLogEntry
 from app.db.models.virtual_table_trigger import (
@@ -218,9 +262,24 @@ from app.db.models.virtual_table_trigger import (
     VirtualTableTriggerRevision,
 )
 from app.db.models.artifact_share_request import ArtifactShareRequest
+from app.db.models.channel_binding_request import ChannelBindingRequest
+from app.db.models.content_report import ContentReport, MemberBlock
 
 __all__ = [
+    "ContentReport",
+    "MemberBlock",
+    "CustomRole",
+    "ConversationEnvironment",
+    "ConversationEnvironmentDriver",
+    "ProjectResource",
+    "EventDelivery",
+    "EventDispatch",
+    "EventSource",
+    "EventSourceCredential",
+    "EventSubscription",
+    "PersonalContextCache",
     "SolutionInstallation",
+    "PortabilityOperation",
     "TaskBoard",
     "TaskLink",
     "PhoneCall",
@@ -232,14 +291,18 @@ __all__ = [
     "Visual",
     "ApiKey",
     "BrowserSignIn",
+    "BrowserProfile",
     "CodingAccount",
     "PersonalModelKey",
+    "PersonalModelGeneration",
     "OrganizationAssistant",
     "ChannelPrompt",
     "ExternalAgent",
     "RoutineFindingRevision",
     "Suggestion",
     "Watch",
+    "WhatsAppCustomer",
+    "WhatsAppHeldRun",
     "TeamsConversation",
     "OAuthAuthorizationCode",
     "OAuthAuthorizationRequest",
@@ -250,19 +313,28 @@ __all__ = [
     "ArtifactFollower",
     "ArtifactMediaType",
     "ArtifactShareRequest",
+    "ChannelBindingRequest",
+    "ArtifactComment",
+    "ArtifactPresence",
+    "ArtifactFile",
+    "ArtifactRevision",
     "ArtifactVersion",
     "CaseGeneration",
+    "CaseKeyDraft",
+    "KeyCoverageReport",
     "CaseProposal",
     "CaseScore",
     "Dataset",
     "DatasetCase",
     "DatasetVersion",
     "KnowledgeGapClassification",
+    "KnowledgeGapEvalClassification",
     "KnowledgeGapMember",
     "KnowledgeGapTopic",
     "KnowledgeSearch",
     "User",
     "Session",
+    "SessionRefreshHistory",
     "Conversation",
     "CodingTaskChange",
     "ConversationTask",
@@ -271,10 +343,16 @@ __all__ = [
     "ToolCall",
     "ChatFile",
     "MessageRating",
+    "MessageReaction",
+    "RunOutcomeReport",
     "RAGDocument",
     "RAGDocumentClaim",
+    "RAGDocumentPicture",
+    "RAGImageDescription",
+    "RagModelCall",
     "SyncLog",
     "SyncSource",
+    "AgentPin",
     "ConversationFavourite",
     "ConversationLastRead",
     "ConversationShare",
@@ -282,6 +360,7 @@ __all__ = [
     "ChannelIdentity",
     "ChannelLinkRequest",
     "ChannelSession",
+    "OidcUsername",
     "Organization",
     "OrganizationMember",
     "Invitation",
@@ -307,7 +386,7 @@ __all__ = [
     "AgentEnvironmentConnection",
     "ConnectionKind",
     "AgentWorkspace",
-    "LocalService",
+    "ServiceConnection",
     "SandboxConnection",
     "SandboxOperation",
     "AgentExposure",
@@ -331,10 +410,13 @@ __all__ = [
     "SpecProposalBatch",
     "SpecProposalHunk",
     "ImprovementIteration",
+    "ImprovementMode",
     "ImprovementRun",
+    "ImprovementSearchVariant",
     "ImprovementStage",
     "ImprovementStatus",
     "ImprovementVerdict",
+    "SearchVariantStatus",
     "StopReason",
     "EvalRun",
     "EvalRunArm",
@@ -368,21 +450,40 @@ __all__ = [
     "BackgroundTaskKind",
     "BackgroundWorker",
     "Project",
+    "ProjectFilesystemBinding",
+    "ProjectFilesystemLease",
     "ContextFile",
     "ContextProposal",
     "ContextMode",
     "AgentMemoryFile",
     "MemoryClaim",
+    "MemoryClaimEvidence",
+    "MemoryClaimRevision",
+    "MemoryInboxDecision",
+    "MemoryInboxRule",
+    "MemoryMailEvent",
+    "MemoryMailSource",
+    "MemoryNoteRevision",
+    "MemoryObject",
+    "MemoryObjectBackfill",
+    "MemoryObjectMerge",
+    "SharedMemoryNote",
     "MemoryScopeState",
     "PrimaryConversation",
     "SystemAgentProfile",
     "VirtualTable",
+    "VirtualTableCounter",
     "VirtualTableMedia",
     "VirtualTableOutbox",
     "VirtualTableReceipt",
     "VirtualTableRecord",
     "VirtualTableRecordHistory",
     "VirtualTableSchemaVersion",
+    "TableColumnFill",
+    "TableFillAttempt",
+    "TableImport",
+    "RecordComment",
+    "RecordCommentAnswer",
     "TableView",
     "RunSkillUse",
     "Skill",
@@ -446,6 +547,9 @@ __all__ = [
     "WorkflowStepEval",
     "WorkflowApprovalStatus",
     "WorkflowFile",
+    "AppTask",
+    "AppTaskEvent",
+    "AppTaskFile",
     "WorkflowLogAlertFiring",
     "WorkflowLogAlertRule",
     "WorkflowLogEntry",
@@ -461,3 +565,19 @@ __all__ = [
 ]
 
 from app.db.models.telephony import PhoneCall, PhoneContact, PhoneEndpoint
+
+from app.db.models.event_source import (
+    EventDelivery,
+    EventDispatch,
+    EventSource,
+    EventSourceCredential,
+    EventSubscription,
+)
+from app.db.models.chatgpt_registration import ChatGPTRegistration as ChatGPTRegistration
+
+from app.db.models.project_resource import ProjectResource
+
+from app.db.models.conversation_environment import (
+    ConversationEnvironment,
+    ConversationEnvironmentDriver,
+)

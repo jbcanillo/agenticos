@@ -1,15 +1,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as layout from "@/hooks/use-phone-layout";
 import { useUnsavedChangesStore } from "@/stores/unsaved-changes-store";
 
 import { ApiError } from "@/lib/api-error";
 import type { LocalTarget } from "@/lib/desktop/commands";
 import type { Project } from "@/types/projects";
+import { qk } from "@/lib/query-keys";
+import { useOrgStore } from "@/stores/org-store";
+import { Perm } from "@/types/permissions";
 import { CreateProjectDialog } from "./create-project-dialog";
 import { ProjectApps } from "./project-apps";
 import { ProjectCard } from "./project-card";
@@ -77,6 +81,8 @@ const projects = {
   list: vi.fn((): Project[] => []),
   loading: false,
   query: vi.fn(),
+  error: null as Error | null,
+  refetch: vi.fn(),
 };
 const project = {
   moveWorkspace: { isPending: false, mutateAsync: vi.fn() },
@@ -102,7 +108,13 @@ vi.mock("@/components/artifacts/artifact-card", () => ({
 vi.mock("@/hooks/use-projects", () => ({
   useProjects: (query: unknown) => {
     projects.query(query);
-    return { projects: projects.list(), isLoading: projects.loading, create: projects.create };
+    return {
+      projects: projects.list(),
+      isLoading: projects.loading,
+      create: projects.create,
+      error: projects.error,
+      refetch: projects.refetch,
+    };
   },
   useProject: () => project,
   useProjectFiles: () => ({
@@ -118,8 +130,21 @@ vi.mock("@/hooks/use-projects", () => ({
   useProjectChats: () => chats(),
 }));
 
-function wrap(node: ReactNode) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function wrap(node: ReactNode, availableSandbox = false) {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, ...(availableSandbox ? { staleTime: Infinity } : {}) },
+    },
+  });
+  if (availableSandbox) {
+    client.setQueryData(
+      qk.organizations.permissions(useOrgStore.getState().activeOrgId ?? "current"),
+      { permissions: [{ permission: Perm.connectionsView, scope: "org" }] },
+    );
+    client.setQueryData(qk.sandboxConnections.list(), [
+      { id: "host", name: "Build host", kind: "docker", is_active: true, is_default: true },
+    ]);
+  }
   return render(node, {
     wrapper: ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
@@ -159,6 +184,7 @@ beforeEach(() => {
   nativeProject.target = null;
   projects.list.mockReturnValue([]);
   projects.loading = false;
+  projects.error = null;
   files.listing.mockReturnValue({
     scope: "project",
     backend: "service",
@@ -173,6 +199,18 @@ beforeEach(() => {
 });
 
 describe("ProjectCard", () => {
+  it("names the departments on a phone link without repeating the chat count", ({
+    onTestFinished,
+  }) => {
+    const phone = vi.spyOn(layout, "usePhoneLayout").mockReturnValue(true);
+    onTestFinished(() => phone.mockRestore());
+    wrap(<ProjectCard project={aProject({ shared_groups: ["HR", "Sales", "Finance"] })} />);
+    const row = screen.getByRole("link", { name: "Launch" });
+    expect(row).toHaveAttribute("href", "/projects/p-1");
+    expect(row).toHaveAccessibleDescription(/HR, Sales \+1/);
+    expect(screen.queryByText("2 chats")).toBeNull();
+  });
+
   it("names the project, its chats, the agent it starts with and who it reaches", () => {
     wrap(
       <ProjectCard
@@ -186,7 +224,7 @@ describe("ProjectCard", () => {
     expect(screen.getByText("L")).toHaveAttribute("aria-hidden", "true");
     expect(screen.getByText("2 chats")).toBeInTheDocument();
     expect(screen.getByText("Starts with Writer")).toBeInTheDocument();
-    expect(screen.getByText(/Active/)).toBeInTheDocument();
+    expect(screen.queryByText(/Active/)).toBeNull();
   });
 
   it("leaves out what a bare project does not have", () => {
@@ -202,7 +240,7 @@ describe("CreateProjectDialog", () => {
     const onOpenChange = vi.fn();
     wrap(<CreateProjectDialog open onOpenChange={onOpenChange} onCreated={vi.fn()} />);
     expect(screen.getByLabelText("Name")).toBeDisabled();
-    expect(screen.getByLabelText("Instructions")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Instructions and defaults" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
     await userEvent.keyboard("{Escape}");
@@ -213,6 +251,7 @@ describe("CreateProjectDialog", () => {
     const onOpenChange = vi.fn();
     wrap(<CreateProjectDialog open onOpenChange={onOpenChange} onCreated={vi.fn()} />);
     await userEvent.type(screen.getByLabelText("Name"), "Mobile workspace");
+    await userEvent.click(screen.getByRole("button", { name: "Instructions and defaults" }));
     await userEvent.type(screen.getByLabelText("Instructions"), "Keep the draft.");
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await act(() => useUnsavedChangesStore.getState().answer("stay"));
@@ -251,6 +290,7 @@ describe("CreateProjectDialog", () => {
     wrap(<CreateProjectDialog open onOpenChange={vi.fn()} onCreated={onCreated} />);
 
     await userEvent.type(screen.getByLabelText("Name"), " Launch ");
+    await userEvent.click(screen.getByRole("button", { name: "Instructions and defaults" }));
     await userEvent.type(screen.getByLabelText("Description"), "Q3");
     await userEvent.type(screen.getByLabelText("Instructions"), "Be brief.");
     await userEvent.click(screen.getByLabelText("Default agent"));
@@ -264,6 +304,7 @@ describe("CreateProjectDialog", () => {
       description: "Q3",
       instructions: "Be brief.",
       default_agent_id: "a-1",
+      backend: "auto",
       visibility: "private",
       group_ids: [],
       user_ids: [],
@@ -284,7 +325,11 @@ describe("CreateProjectDialog", () => {
     wrap(<CreateProjectDialog open onOpenChange={vi.fn()} onCreated={vi.fn()} />);
     await userEvent.type(screen.getByLabelText("Name"), "Launch");
     await userEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(await screen.findByText("You cannot run it")).toBeInTheDocument();
+    expect(await screen.findByText("You cannot run it")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Instructions and defaults" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
 
     projects.create.mutateAsync.mockRejectedValueOnce(new Error("down"));
     await userEvent.click(screen.getByRole("button", { name: "Create" }));
@@ -295,6 +340,7 @@ describe("CreateProjectDialog", () => {
     // Saving it is refused: a chat started with it would get no answer.
     assistant.mockReturnValue({ status: "disabled", agent_id: "a-1" });
     wrap(<CreateProjectDialog open onOpenChange={vi.fn()} onCreated={vi.fn()} />);
+    await userEvent.click(screen.getByRole("button", { name: "Instructions and defaults" }));
     await userEvent.click(screen.getByLabelText("Default agent"));
     expect(screen.queryByRole("option", { name: /Writer/ })).toBeNull();
     assistant.mockReturnValue(null);
@@ -303,6 +349,7 @@ describe("CreateProjectDialog", () => {
   it("closes on cancel, and choosing no default agent sends none", async () => {
     const onOpenChange = vi.fn();
     wrap(<CreateProjectDialog open onOpenChange={onOpenChange} onCreated={vi.fn()} />);
+    await userEvent.click(screen.getByRole("button", { name: "Instructions and defaults" }));
     await userEvent.click(screen.getByLabelText("Default agent"));
     await userEvent.click(screen.getByRole("option", { name: /Writer/ }));
     await userEvent.click(screen.getByLabelText("Default agent"));
@@ -315,7 +362,7 @@ describe("CreateProjectDialog", () => {
 const KACPER = { user_id: "u-1", name: "Kacper", has_avatar: false, avatar_color: null };
 
 describe("ProjectChats", () => {
-  it("lists everybody's chats with whose each is, and starts a new one", () => {
+  it("lists everybody's chats without duplicating the page header's new-chat action", () => {
     chats.mockReturnValue({
       chats: [
         {
@@ -349,15 +396,19 @@ describe("ProjectChats", () => {
       "href",
       "/chat?id=c-1",
     );
-    // A table: whose each chat is has a column of its own.
-    expect(screen.getByRole("columnheader", { name: "Started by" })).toBeInTheDocument();
+    // As the users list: who started it sits under the title, and a chevron opens it.
     const row = screen.getByRole("row", { name: /Press release/ });
     expect(row).toHaveTextContent("Kacper");
+    expect(within(row).getByRole("button", { name: "Open Press release" })).toBeInTheDocument();
     expect(screen.getByText("Untitled chat")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /New chat/ })).toHaveAttribute(
-      "href",
-      "/chat?project=p-1",
-    );
+    expect(screen.queryByText("2 chats")).not.toBeInTheDocument();
+    const table = screen.getByRole("table");
+    const frame = table.closest('[data-list-layout="panel"]');
+    // Fills the page from md up; a phone scrolls the page, not the card.
+    expect(frame?.parentElement).toHaveClass("md:flex-1", "md:min-h-0");
+    expect(table.parentElement).not.toHaveClass("flex-1");
+
+    expect(screen.queryByRole("link", { name: /New chat/ })).not.toBeInTheDocument();
   });
 
   it("opens a chat from its row, sorts by any column and marks one unread", async () => {
@@ -396,13 +447,37 @@ describe("ProjectChats", () => {
     await userEvent.click(screen.getByRole("row", { name: /Budget/ }));
     expect(push).toHaveBeenCalledWith("/chat?id=c-1");
 
-    for (const column of ["Chat", "Started by", "Last activity"]) {
+    for (const column of ["Chat", "Last activity"]) {
       await userEvent.click(screen.getByRole("button", { name: column }));
       const once = order();
       await userEvent.click(screen.getByRole("button", { name: column }));
-      // Turned around - a chat with no starter stays last either way.
       expect(order()).not.toEqual(once);
     }
+  });
+
+  it("opens a chat from its row's arrow once, an untitled one by its fallback name", async () => {
+    chats.mockReturnValue({
+      chats: [
+        {
+          id: "c-2",
+          title: "",
+          created_at: "2026-10-03T00:00:00Z",
+          updated_at: null,
+          owner: null,
+          seen_by: [],
+          working: null,
+          here: [],
+        },
+      ],
+      total: 1,
+      isLoading: false,
+      error: null,
+    });
+    wrap(<ProjectChats project={aProject()} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Open Untitled chat" }));
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith("/chat?id=c-2");
   });
 
   it("offers the next page while there is one", async () => {
@@ -600,6 +675,81 @@ describe("ProjectFiles", () => {
     expect(files.remove.mutateAsync).toHaveBeenCalledTimes(1);
   });
 
+  it("accepts a folder on an empty project and preserves all batches of nested entries", async () => {
+    files.listing.mockReturnValue({ ...files.listing(), items: [], total: 0 });
+    wrap(<ProjectFiles project={aProject()} />);
+    const first = new File(["a"], "first.txt");
+    const last = new File(["b"], "last.txt");
+    const loose = new File(["c"], "loose.txt");
+    const entry = (file: File) => ({
+      isFile: true,
+      isDirectory: false,
+      name: file.name,
+      file: (done: (value: File) => void) => done(file),
+    });
+    function directory(name: string, ...batches: object[][]) {
+      return {
+        isDirectory: true,
+        name,
+        createReader: () => ({
+          readEntries: (done: (batch: object[]) => void) => done(batches.shift() ?? []),
+        }),
+      };
+    }
+    const root = directory("example", [entry(first)], [directory("nested", [entry(last)])]);
+    const target = screen.getByText("Nothing in this project yet");
+    const drop = (folder: object) =>
+      fireEvent.drop(target, {
+        dataTransfer: {
+          types: ["Files"],
+          files: [],
+          items: [
+            { kind: "file", webkitGetAsEntry: () => folder },
+            { kind: "file", getAsFile: () => loose },
+          ],
+        },
+      });
+    drop(root);
+    await waitFor(() =>
+      expect(files.upload.mutate).toHaveBeenCalledExactlyOnceWith({
+        folder: "",
+        files: [
+          { file: first, relativePath: "example/first.txt" },
+          { file: last, relativePath: "example/nested/last.txt" },
+          loose,
+        ],
+      }),
+    );
+    drop({
+      isDirectory: true,
+      createReader: () => ({
+        readEntries: () => {
+          throw new Error("unreadable");
+        },
+      }),
+    });
+    drop(directory("unsupported", [{ name: "unreadable", isDirectory: false, isFile: false }]));
+    fireEvent.drop(target, {
+      dataTransfer: {
+        types: ["Files"],
+        files: [],
+        items: [
+          { kind: "file", webkitGetAsEntry: () => directory("empty") },
+          { kind: "file", getAsFile: () => null },
+        ],
+      },
+    });
+    fireEvent.drop(target, {
+      dataTransfer: {
+        types: ["Files"],
+        files: [],
+        items: [{ kind: "file", webkitGetAsEntry: () => directory("empty") }],
+      },
+    });
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(4));
+    expect(files.upload.mutate).toHaveBeenCalledTimes(1);
+  });
+
   it("opens an empty project on a place to drop its first files", async () => {
     files.listing.mockReturnValue({ ...files.listing(), items: [], total: 0 });
     wrap(<ProjectFiles project={aProject()} />);
@@ -666,6 +816,31 @@ describe("ProjectApps", () => {
 });
 
 describe("ProjectSettings", () => {
+  it("groups instructions, details and one Save above the shared workspace", () => {
+    wrap(<ProjectSettings project={aProject()} />);
+    const group = screen.getByRole("group", { name: "Details" });
+    expect(group).toContainElement(screen.getByLabelText("Instructions"));
+    expect(group).toContainElement(screen.getByLabelText("Name"));
+    expect(group).toContainElement(screen.getByRole("button", { name: "Save" }));
+    const workspace = screen.getByText("Shared project workspace");
+    expect(group).not.toContainElement(workspace);
+    expect(
+      group.compareDocumentPosition(workspace) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("marks project deletion and its confirmation red while keeping Cancel neutral", async () => {
+    wrap(<ProjectSettings project={aProject()} />);
+    const remove = screen.getByRole("button", { name: "Delete" });
+    expect(remove).toHaveClass("bg-destructive", "text-destructive-foreground");
+    await userEvent.click(remove);
+    const buttons = screen.getAllByRole("button", { name: "Delete" });
+    expect(buttons[buttons.length - 1]).toHaveClass("bg-destructive");
+    expect(buttons[buttons.length - 1]).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).not.toHaveClass("bg-destructive");
+    expect(project.remove.mutateAsync).not.toHaveBeenCalled();
+  });
+
   it("saves what changed, trimmed", async () => {
     wrap(<ProjectSettings project={aProject()} />);
     const save = screen.getByRole("button", { name: "Save" });
@@ -740,7 +915,9 @@ describe("ProjectSettings", () => {
     wrap(<ProjectSettings project={aProject({ can_edit: false })} />);
     // Opened on the preview, as somebody who may only read them reads them.
     expect(screen.getByRole("button", { name: "Source" })).toBeInTheDocument();
-    expect(await screen.findByText(/Be brief/)).toBeInTheDocument();
+    // Looked up and asserted in one step: the markdown renderer replaces its
+    // loading fallback's paragraph, so an element found earlier can be detached.
+    await waitFor(() => expect(screen.getByText(/Be brief/)).toBeInTheDocument());
     expect(screen.queryByRole("textbox", { name: "Instructions" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Delete" })).not.toBeInTheDocument();
@@ -766,7 +943,8 @@ describe("ProjectPickerDialog", () => {
     await userEvent.click(screen.getByRole("button", { name: /No project/ }));
     expect(onPick).toHaveBeenLastCalledWith(null);
     expect(onOpenChange).toHaveBeenCalledWith(false);
-    await userEvent.type(screen.getByPlaceholderText("Search projects"), "treasury");
+    // Three rows need no search field, and on a phone it would raise the keyboard.
+    expect(screen.queryByPlaceholderText("Search projects")).toBeNull();
   });
 
   it("asks for the projects only once it is open", () => {
@@ -796,6 +974,37 @@ describe("ProjectPickerDialog", () => {
       "true",
     );
   });
+  it("explains the project choice when no usable projects exist", () => {
+    wrap(<ProjectPickerDialog open onOpenChange={vi.fn()} selectedId={null} onPick={vi.fn()} />);
+    expect(screen.getByText(/Keep related chats, files and instructions/)).toBeVisible();
+  });
+  it("shows a failed read as an error with retry, not an empty project list", async () => {
+    projects.error = new Error("Service unavailable");
+    wrap(<ProjectPickerDialog open onOpenChange={vi.fn()} selectedId={null} onPick={vi.fn()} />);
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.queryByText(/Keep related chats, files and instructions/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(projects.refetch).toHaveBeenCalled();
+  });
+  it("explains a search with no results and closes when opening project management", async () => {
+    const onOpenChange = vi.fn();
+    const many = Array.from({ length: 8 }, (_, index) =>
+      aProject({ id: `p-${index}`, name: `Project ${index}` }),
+    );
+    projects.list.mockImplementation(() => {
+      const [query] = projects.query.mock.lastCall ?? [];
+      return (query as { search?: string } | undefined)?.search ? [] : many;
+    });
+    wrap(
+      <ProjectPickerDialog open onOpenChange={onOpenChange} selectedId={null} onPick={vi.fn()} />,
+    );
+    await userEvent.type(screen.getByPlaceholderText("Search projects"), "missing");
+    expect(await screen.findByText(/No available project matches this search/)).toBeVisible();
+    const link = screen.getByRole("link", { name: "New or all projects" });
+    expect(link).toHaveAttribute("href", "/projects");
+    await userEvent.click(link);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
 });
 
 describe("native project folders", () => {
@@ -805,8 +1014,7 @@ describe("native project folders", () => {
     const created = vi.fn();
     wrap(<CreateProjectDialog open onOpenChange={vi.fn()} onCreated={created} />);
     await userEvent.type(screen.getByLabelText("Name"), "Local project");
-    await userEvent.click(screen.getByRole("combobox", { name: "Project sandbox" }));
-    await userEvent.click(screen.getByRole("option", { name: "Computer · your files" }));
+    await userEvent.click(screen.getByRole("button", { name: "Computer" }));
     expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Approve folder" }));
     expect(nativeProject.bind).not.toHaveBeenCalled();
@@ -856,15 +1064,16 @@ it("offers the project editor and wires a rename to the project's mutation", asy
   );
 });
 
-it("can create a files-only project instead of silently choosing a container", async () => {
+it("defaults new projects to automatic selection, with a files-only fallback", async () => {
   projects.create.mutateAsync.mockResolvedValue(aProject({ backend: "state" }));
-  wrap(<CreateProjectDialog open onOpenChange={vi.fn()} onCreated={vi.fn()} />);
+  wrap(<CreateProjectDialog open onOpenChange={vi.fn()} onCreated={vi.fn()} />, true);
+  expect(screen.getByRole("combobox", { name: "Sandbox connection" })).toHaveTextContent(
+    "Automatic",
+  );
   await userEvent.type(screen.getByLabelText("Name"), "Notes");
-  await userEvent.click(screen.getByRole("combobox", { name: "Project sandbox" }));
-  await userEvent.click(screen.getByRole("option", { name: "Stored files only" }));
   await userEvent.click(screen.getByRole("button", { name: "Create" }));
   expect(projects.create.mutateAsync).toHaveBeenCalledWith(
-    expect.objectContaining({ backend: "state", name: "Notes" }),
+    expect.objectContaining({ backend: "auto", name: "Notes" }),
   );
 });
 
@@ -953,4 +1162,37 @@ it("does not submit a project twice when navigation also asks to save", async ()
   await act(() => useUnsavedChangesStore.getState().answer("save"));
   expect(projects.create.mutateAsync).not.toHaveBeenCalled();
   expect(proceed).not.toHaveBeenCalled();
+});
+
+it("creates a project without asking for instructions, while keeping optional setup available", async () => {
+  projects.create.mutateAsync.mockResolvedValue(aProject());
+  wrap(<CreateProjectDialog open onOpenChange={vi.fn()} onCreated={vi.fn()} />);
+  expect(screen.queryByLabelText("Instructions")).toBeNull();
+  const settings = screen.getByRole("button", { name: "Instructions and defaults" });
+  expect(settings).toHaveAttribute("aria-expanded", "false");
+  await userEvent.type(screen.getByLabelText("Name"), "A small project");
+  await userEvent.click(screen.getByRole("button", { name: "Create" }));
+  expect(projects.create.mutateAsync).toHaveBeenCalledWith(
+    expect.objectContaining({ name: "A small project", instructions: "", visibility: "private" }),
+  );
+});
+
+it.each(["auto", "service"])("retains an explicit %s project sandbox selection", async (choice) => {
+  wrap(<CreateProjectDialog open onOpenChange={vi.fn()} onCreated={vi.fn()} />, true);
+  await userEvent.type(screen.getByLabelText("Name"), "Build");
+  await userEvent.click(screen.getByRole("combobox", { name: "Sandbox connection" }));
+  await userEvent.click(
+    screen.getByRole("option", { name: choice === "auto" ? /Automatic/ : /^Build host/ }),
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Create" }));
+  expect(projects.create.mutateAsync).toHaveBeenCalledWith(
+    expect.objectContaining(
+      choice === "auto"
+        ? { backend: "auto" }
+        : { backend: "service", sandbox_connection_id: "host" },
+    ),
+  );
+  expect(screen.getByRole("combobox", { name: "Sandbox connection" })).toHaveTextContent(
+    "Automatic",
+  );
 });

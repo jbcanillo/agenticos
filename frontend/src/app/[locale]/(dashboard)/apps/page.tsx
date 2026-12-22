@@ -1,11 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useConsoleRouter as useRouter } from "@/hooks/use-console-router";
 import { Lock } from "lucide-react";
 import { AppIcon as PanelsTopLeft } from "@/components/icons/product-icons";
 import { useTranslations } from "next-intl";
 
+import { CreateApp } from "@/components/artifacts/create-app";
 import { AgentFilter } from "@/components/artifacts/agent-filter";
 import {
   ArchiveArtifactDialog,
@@ -29,6 +30,7 @@ import {
   useDebounced,
 } from "@/components/ui";
 import { GroupFilter, NothingSharedWithGroup } from "@/components/groups/group-filter";
+import { ListFilters } from "@/components/ui/list-filters";
 import { usePermissions, useUrlState } from "@/hooks";
 import { useArtifactAgents, useArtifactListActions, useArtifacts } from "@/hooks/use-artifacts";
 import { getErrorMessage } from "@/lib/api-error";
@@ -86,7 +88,13 @@ export default function ArtifactsPage() {
         : undefined;
   const isFiltering =
     search.trim() !== "" || agentId !== null || groupId !== null || shown === "all";
-  const header = <PageHeader title={t("title")} description={t("description")} />;
+  const header = (
+    <PageHeader
+      title={t("title")}
+      description={t("description")}
+      actions={can(Perm.artifactsCreate) ? <CreateApp /> : undefined}
+    />
+  );
 
   if (!isLoadingPermissions && !can(Perm.artifactsView)) {
     return (
@@ -110,54 +118,67 @@ export default function ArtifactsPage() {
         // Which pages to show is always offered: when every page is archived the
         // live list is empty, and this is the one way to reach them.
         controls={
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <div
+            data-phone-search={isFiltering || total > 0 || undefined}
+            className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
+          >
             {(isFiltering || total > 0) && (
-              <>
-                <SearchInput
-                  value={query}
-                  onChange={(next) => {
-                    setQuery(next);
-                    setPage(0);
-                  }}
-                  placeholder={t("search")}
-                  className="sm:w-56"
-                />
-                <GroupFilter
-                  value={groupId}
-                  onChange={(next) => {
-                    setGroupId(next);
-                    setPage(0);
-                  }}
-                />
-                <AgentFilter
-                  agents={agents}
-                  loading={agentsLoading}
-                  value={agentId}
-                  onChange={(next) => {
-                    setAgentId(next);
-                    setPage(0);
-                  }}
-                />
-              </>
+              <SearchInput
+                value={query}
+                onChange={(next) => {
+                  setQuery(next);
+                  setPage(0);
+                }}
+                placeholder={t("search")}
+                className="min-w-0 flex-1 md:w-56 md:flex-none max-md:[&_input]:h-11"
+              />
             )}
-            <Select
-              value={shown}
-              onValueChange={(value) => {
-                setShownParam(value === "all" ? "all" : null);
-                setPage(0);
-              }}
+            {/* Group, agent and archived behind one control, as on the other
+                catalogs: three selects in a row wrapped to three lines on a phone. */}
+            <ListFilters
+              compact={isFiltering || total > 0}
+              mobilePopover
+              active={Number(groupId !== null) + Number(agentId !== null) + Number(shown === "all")}
             >
-              <SelectTrigger size="sm" className="w-full sm:w-44" aria-label={t("shownFilter")}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {SHOWN.map((value) => (
-                  <SelectItem key={value} value={value}>
-                    {t(`shown.${value}`)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              {(isFiltering || total > 0) && (
+                <>
+                  <GroupFilter
+                    value={groupId}
+                    onChange={(next) => {
+                      setGroupId(next);
+                      setPage(0);
+                    }}
+                  />
+                  <AgentFilter
+                    agents={agents}
+                    loading={agentsLoading}
+                    value={agentId}
+                    onChange={(next) => {
+                      setAgentId(next);
+                      setPage(0);
+                    }}
+                  />
+                </>
+              )}
+              <Select
+                value={shown}
+                onValueChange={(value) => {
+                  setShownParam(value === "all" ? "all" : null);
+                  setPage(0);
+                }}
+              >
+                <SelectTrigger size="sm" className="w-44" aria-label={t("shownFilter")}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {SHOWN.map((value) => (
+                    <SelectItem key={value} value={value}>
+                      {t(`shown.${value}`)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </ListFilters>
           </div>
         }
       >
@@ -198,7 +219,7 @@ export default function ArtifactsPage() {
           />
         ) : (
           <div className="space-y-4">
-            <div className="rise-in grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <div className="phone-catalog rise-in grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
               {artifacts.map((artifact) => (
                 <ArtifactCard
                   key={artifact.id}

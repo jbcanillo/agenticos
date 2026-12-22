@@ -415,7 +415,7 @@ Install the template inside the `http` context, for example as
 `/etc/nginx/conf.d/agenticos.conf`, then run `nginx -t` before reloading.
 
 The API host and the console's listed multipart upload routes set
-`client_max_body_size 55m;`: the largest of
+`client_max_body_size 105m;`: the largest of
 `MAX_UPLOAD_SIZE_MB`, `CHAT_MAX_UPLOAD_SIZE_MB`, `EMBED_MAX_UPLOAD_SIZE_MB` and
 `ML_MAX_UPLOAD_SIZE_MB`, plus 5 MiB for multipart framing. Raise **both** proxy
 limits when raising that largest setting. Nginx otherwise defaults to 1 MiB,
@@ -543,6 +543,9 @@ needed: the backend reaches the daemon through a sandbox *connection* somebody
 creates in the console, and `http://sandboxd:8080` is recognised as this
 deployment's own.
 
+To keep heavy builds off this host, run the sandbox on a machine of its own
+instead, or beside it: [Run sandboxes on their own machine](howto/remote-sandbox.md).
+
 !!! warning "A profile compose is not told about is a service compose stops"
 
     `up -d` on the same project without `--profile sandbox` does not leave the
@@ -625,6 +628,8 @@ or not. It takes a
 **commit** rather than a branch, so what is deployed is what was reviewed, not
 whatever `main` has moved to since - and what runs is byte-for-byte what CI
 built, on a host that never needs the toolchain.
+
+After pulling images and preparing runtimes, the script stops the current Compose stack's API and background worker before applying migrations. This keeps old writers from using outdated privacy rules. A failed stop aborts deployment before migration. The script verifies service health before reporting success. For multiple hosts, drain the other API and worker replicas separately.
 
 !!! warning "Copy it to the host, then run it — do not pipe it into `bash -s`"
 
@@ -789,6 +794,7 @@ otherwise get an empty file and an error nobody reads on the way past.
 | **Code** | Deploy the previous commit: `workflow_dispatch` with its sha, or `scripts/deploy.sh`. The images are still in the registry, so this is a pull, not a build. A commit with no `sha-<short>` images - older than `images.yml`, or its run lost - is published first with `gh workflow run images.yml --ref main -f sha=<commit>`; the deploy names that command when it gives up waiting |
 | **Schema** | `agenticos db downgrade --revision=-1`, then deploy the code that matches |
 | **Data** | `pg_restore` the dump, then check the migration the code expects |
+| **Sandbox service** | Comes back with the code: the previous release's compose files name its `sandboxd`, so deploy from that tag, as `scripts/deploy.sh` does. Retained workspaces and Browser profiles stay in `SANDBOX_WORKSPACE_ROOT`. A host using the updater follows its [operator guide](https://github.com/vstorm-co/agenticos/tree/main/deploy/updater#returning-to-the-previous-sandboxd) |
 
 Rolling code back **across a migration is a decision, not a command**. The old
 code meets a schema it has never seen; whether that works depends on the

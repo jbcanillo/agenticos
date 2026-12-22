@@ -39,6 +39,13 @@ const SETTINGS = {
   announcement_level: "info",
   max_organizations_per_user: null,
   max_agents_per_organization: null,
+  max_single_file_mb: 100,
+  upload_ceiling_mb: 100,
+  chat_upload_ceiling_mb: 100,
+  stored_workspace_bytes: 160 * 1024 * 1024,
+  max_project_files_mb: 3072,
+  max_chat_files_mb: null,
+  max_knowledge_base_files_mb: 3072,
   notify_impersonated_users: false,
   dictation_compressed_audio: false,
   updated_at: null,
@@ -54,7 +61,7 @@ function wrapper({ children }: { children: ReactNode }) {
 async function page(overrides: Partial<typeof SETTINGS> = {}) {
   vi.mocked(apiClient.get).mockResolvedValue({ ...SETTINGS, ...overrides });
   render(<DeploymentSettingsPage />, { wrapper });
-  await userEvent.click(await screen.findByRole("button", { name: "Voice & mobile" }));
+  await userEvent.click(await screen.findByRole("tab", { name: "Services & costs" }));
   return screen.findByRole("switch", { name: "Accept compressed recordings (WebM, Ogg, MP4)" });
 }
 
@@ -118,7 +125,8 @@ describe("accepting compressed dictation audio", () => {
 
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(toggle).toHaveAttribute("aria-checked", "false");
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    // Nothing changed, so there is nothing to save.
+    expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
 
     // Opened again, the acknowledgement is not remembered from last time.
     await userEvent.click(toggle);

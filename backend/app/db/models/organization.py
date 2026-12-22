@@ -6,6 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 
+from pydantic import JsonValue
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
@@ -23,8 +24,9 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func, text
 
-from app.core.permissions import OrgRoleName
+from app.core.permissions import CUSTOM_ROLE, OrgRoleName, RoleGrants, parse_role_perms
 from app.db.base import Base, TimestampMixin
+from app.db.models.custom_role import CustomRole
 
 # Roles live in the permission catalog, which is what actually decides what a
 # role can do; re-declaring them here would let the two lists drift.
@@ -48,6 +50,37 @@ class MembershipSource(enum.StrEnum):
 
 
 MembershipSourceLiteral = Literal["manual", "directory", "discord"]
+
+OnboardingStep = Literal[
+    "preferences.language",
+    "preferences.appearance",
+    "admin.workspace",
+    "admin.identity",
+    "admin.profile",
+    "admin.context",
+    "admin.subscriptions",
+    "admin.models",
+    "admin.tools",
+    "admin.team",
+    "admin.deployment",
+    "admin.organization",
+    "admin.task",
+    "member.welcome",
+    "member.profile",
+    "member.context",
+    "member.subscriptions",
+    "member.models",
+    "member.tools",
+    "member.task",
+]
+OrganizationOnboardingStep = Literal[
+    "admin.workspace",
+    "admin.identity",
+    "admin.models",
+    "admin.tools",
+    "admin.team",
+    "admin.organization",
+]
 # When the nightly look runs: at a fixed hour, or before the person's working hours (#2301).
 ProactiveTiming = Literal["fixed", "before_work"]
 """The stored sources, as a type a schema can be written in.
@@ -70,6 +103,18 @@ class Organization(Base, TimestampMixin):
     """Organization - the primary multi-tenant unit. Every user gets a Personal org on signup."""
 
     __tablename__ = "organizations"
+
+    require_mfa: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+
+    onboarding_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    onboarding_current_step: Mapped[OrganizationOnboardingStep | None] = mapped_column(String(64))
+    onboarding_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    monetary_terms: Mapped[dict[str, JsonValue]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'")
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -94,7 +139,14 @@ class Organization(Base, TimestampMixin):
     # Numeric to the same scale as `agent_runs.cost_usd`: the cap is compared
     # against a sum of those, and a float would drift against the total the
     # Activity page shows.
-    monthly_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    reporting_quote: Mapped[dict[str, JsonValue]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=lambda: {"currency": "USD", "units_per_usd": "1"},
+        server_default=text('\'{"currency":"USD","units_per_usd":"1"}\''),
+    )
+    monthly_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(38, 6), nullable=True)
 
     # What the platform may spend on each person in a calendar month on work it
     # does on its own initiative - noticing a repeated request, writing their
@@ -102,16 +154,17 @@ class Organization(Base, TimestampMixin):
     # everybody's. Zero switches that work off; it is inside `monthly_budget_usd`,
     # never beside it.
     proactive_limit_usd: Mapped[Decimal] = mapped_column(
-        Numeric(12, 6), nullable=False, default=Decimal("1"), server_default=text("1")
+        Numeric(38, 6), nullable=False, default=Decimal("1"), server_default=text("1")
     )
-    # Whether that work happens at all. Off until an organization turns it on:
-    # it spends money nobody asked for in the moment, so it is a decision, made
-    # with the model it runs on and when it runs beside it.
+    # Whether that work happens at all. On for a new organization (#3959): the
+    # morning briefing is counts and spends nothing, and the work that does
+    # spend - suggestions from conversations - waits for a model somebody
+    # chooses, the briefing telling whoever may choose it once a day.
     proactive_enabled: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, server_default=text("false")
+        Boolean, nullable=False, default=True, server_default=text("true")
     )
-    # The model it runs on - chosen, never defaulted: turning it on without one
-    # is refused, and a profile deleted later switches it off in effect.
+    # The model it runs on - chosen, never defaulted: until there is one nothing
+    # that calls a model runs, and a profile deleted later switches it off.
     proactive_model_profile_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("model_profiles.id", ondelete="SET NULL"),
@@ -133,7 +186,7 @@ class Organization(Base, TimestampMixin):
     # how often a watch may be read at most. It runs on the same model and limit as
     # the nightly look.
     proactive_watches_enabled: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, server_default=text("false")
+        Boolean, nullable=False, default=True, server_default=text("true")
     )
     proactive_watch_min_minutes: Mapped[int] = mapped_column(
         Integer, nullable=False, default=60, server_default=text("60")
@@ -148,6 +201,35 @@ class Organization(Base, TimestampMixin):
     # Whether a permitted chat user may choose standing consent for gated tools.
     # New organizations allow the choice; the conversation must still opt in.
     chat_may_waive_approvals: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    # What reads the text out of a document attached to a chat here: `builtin`
+    # (PyMuPDF and the format readers), `connection` (the document parser named
+    # below - a Docling Serve, a vision model or a Markdown server) or `none` (the
+    # file only: an agent with a workspace reads it itself). An agent may choose
+    # otherwise in its spec (`attachment_reader`). Not a CHECK pairing it with the
+    # connection: deleting the connection nulls the id, and the reader then refuses
+    # by name rather than the delete failing.
+    attachment_reader: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="builtin", server_default="builtin"
+    )
+    attachment_reader_connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("service_connections.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # How many agents may take part in one console chat: the one it started with
+    # and every one brought in with `@` since.
+    max_agents_per_chat: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=6, server_default="6"
+    )
+
+    # Whether a routine's creator may let it follow its agent's future access
+    # without a new review (`docs/design/routine-access.md`). On by default: a
+    # routine that stops for review whenever its agent gains a tool is one people
+    # abandon. Choosing it per routine still takes `approvals:decide`, and an
+    # organization that wants every change seen turns it off.
+    routines_may_trust_agent: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="true"
     )
 
@@ -210,6 +292,32 @@ class Organization(Base, TimestampMixin):
     # The number here is what the organization *asked for*. What actually sweeps
     # is `app/core/retention.py`'s resolution of it against the deployment's
     # defaults, its ceiling and the audit floor, and no other place resolves it.
+    onboarding_reminders: Mapped[dict[str, bool | int | None] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
+    member_setup: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
+    mcp_field_templates: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
+    console_role_defaults: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    console_notices: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
+    chat_cost_visibility: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    """Null inherits everyone; affects disclosure in chat, never the spend ledger."""
+
+    chat_home_defaults: Mapped[dict[str, bool | None] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
     retention_days: Mapped[dict[str, int | None] | None] = mapped_column(JSONB, nullable=True)
 
     members: Mapped[list[OrganizationMember]] = relationship(
@@ -224,6 +332,18 @@ class Organization(Base, TimestampMixin):
     )
 
     __table_args__ = (
+        CheckConstraint(
+            "onboarding_current_step IS NULL OR onboarding_current_step IN ('admin.workspace', 'admin.identity', 'admin.models', 'admin.tools', 'admin.team', 'admin.organization')",
+            name="onboarding_step",
+        ),
+        CheckConstraint(
+            "chat_cost_visibility IS NULL OR chat_cost_visibility IN ('everyone', 'spend_privileged', 'nobody')",
+            name="ck_organization_chat_cost_visibility",
+        ),
+        CheckConstraint(
+            "attachment_reader IN ('builtin', 'connection', 'none')",
+            name="attachment_reader",
+        ),
         # Zero is not a tighter cap, it is an organization whose agents can never
         # answer - and it is one keystroke away from the number somebody meant to
         # type. The same constraint guards `agent_exposures`.
@@ -279,6 +399,17 @@ class OrganizationMember(Base):
         index=True,
     )
     role: Mapped[str] = mapped_column(String(20), nullable=False, default=OrgRole.MEMBER.value)
+    # Set exactly when `role` is `custom`. RESTRICT: a custom role cannot be
+    # deleted while somebody holds it.
+    custom_role_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("custom_roles.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    # Joined, so the role's permissions arrive with every membership read: an
+    # edit to the role reaches the member's next request, with no second query.
+    custom_role: Mapped[CustomRole | None] = relationship(CustomRole, lazy="joined")
     # SET NULL, not the default NO ACTION: who invited a member is audit context
     # that should outlive the inviter, and a NO-ACTION reference blocked deleting
     # anyone who had ever invited another member (#1110). Matches how the
@@ -303,13 +434,36 @@ class OrganizationMember(Base):
     onboarding_dismissed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    briefed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    """When the person's last morning briefing went out here; the next one covers what came after."""
     onboarding_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    onboarding_current_step: Mapped[OnboardingStep | None] = mapped_column(
+        String(64), nullable=True
+    )
+    onboarding_updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     # The first messages an empty chat with the starter agent offers this person
     # here, written in the background from what they did in this organization -
     # so on the membership, never the account, which every organization reads.
     # Null until the first look, which the agent's own starters stand in for.
+    onboarding_reminders: Mapped[dict[str, bool | int | None] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
+    console_preferences: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
+    chat_costs_visible: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    """Personal display preference, bounded by the organization and deployment."""
+
+    chat_home_preferences: Mapped[dict[str, bool | None] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+
     personal_starters: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
     personal_starters_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -323,11 +477,26 @@ class OrganizationMember(Base):
             "onboarding_goal IS NULL OR onboarding_goal IN ('meeting', 'document', 'compare')",
             name="ck_org_member_onboarding_goal",
         ),
+        CheckConstraint(
+            "onboarding_current_step IS NULL OR onboarding_current_step IN ('preferences.language', 'preferences.appearance', 'admin.workspace', 'admin.identity', 'admin.profile', 'admin.context', 'admin.subscriptions', 'admin.models', 'admin.tools', 'admin.team', 'admin.deployment', 'admin.organization', 'admin.task', 'member.welcome', 'member.profile', 'member.context', 'member.subscriptions', 'member.models', 'member.tools', 'member.task')",
+            name="ck_org_member_onboarding_step",
+        ),
         Index("ix_org_member_org_role", "organization_id", "role"),
         CheckConstraint(
             "source IN ('manual', 'directory', 'discord')", name="ck_org_member_source"
         ),
+        CheckConstraint(
+            "(role = 'custom') = (custom_role_id IS NOT NULL)",
+            name="ck_org_member_custom_role",
+        ),
     )
+
+    @property
+    def role_perms(self) -> RoleGrants | None:
+        """The custom role's permissions for :class:`AuthContext`, or None for a built-in role."""
+        if self.role != CUSTOM_ROLE:
+            return None
+        return custom_role_grants(self.role, self.custom_role)
 
     def __repr__(self) -> str:
         return f"<OrganizationMember(org={self.organization_id}, user={self.user_id}, role={self.role})>"
@@ -352,6 +521,14 @@ class Invitation(Base):
     # is exactly why it is the same table and not a second one.
     email: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     role: Mapped[str] = mapped_column(String(20), nullable=False, default=OrgRole.MEMBER.value)
+    # Set exactly when `role` is `custom`; RESTRICT keeps a role being handed out.
+    custom_role_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("custom_roles.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    custom_role: Mapped[CustomRole | None] = relationship(CustomRole, lazy="joined")
     # How many people a link admits. Null is unlimited; an email invitation
     # ignores it, because an address is its own limit of one.
     max_uses: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -418,7 +595,24 @@ class Invitation(Base):
             "email IS NOT NULL OR max_uses IS NULL OR max_uses > 0",
             name="ck_invitation_max_uses_positive",
         ),
+        CheckConstraint(
+            "(role = 'custom') = (custom_role_id IS NOT NULL)",
+            name="ck_invitation_custom_role",
+        ),
     )
 
     def __repr__(self) -> str:
         return f"<Invitation(org={self.organization_id}, email={self.email}, status={self.status})>"
+
+
+def custom_role_grants(role: str, custom_role: CustomRole | None) -> RoleGrants | None:
+    """A custom role's permissions as :class:`AuthContext` carries them.
+
+    None for a built-in role. A `custom` role whose row did not load yields no
+    grants at all, so a context built from it holds nothing.
+    """
+    if role != CUSTOM_ROLE:
+        return None
+    if custom_role is None:
+        return ()
+    return tuple(sorted(parse_role_perms(custom_role.permissions).items()))

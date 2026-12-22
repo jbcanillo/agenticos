@@ -59,6 +59,7 @@ export interface DraftState {
  * and drilling a setter each into the dialog.
  */
 export interface ConnectionFormValues {
+  personal?: { auth_fields: Record<string, string>; field_revision: string };
   /** What a person reads. Empty means the connection shows its slug instead. */
   label: string;
   name: string;
@@ -68,6 +69,10 @@ export interface ConnectionFormValues {
   clearToken: boolean;
   /** Whether the server's own instructions join the agent's. Read only when editing. */
   includeInstructions: boolean;
+  /** Whether a tool's MCP Apps page shows in web chat. Read only when editing. */
+  mcpApps: boolean;
+  /** The explicit origin allowlist; an empty list keeps pages self-contained. */
+  mcpAppDomains: string[];
   scope: Scope;
   /**
    * A client registered at the provider by hand, read only when `auth` is

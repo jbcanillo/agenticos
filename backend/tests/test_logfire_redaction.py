@@ -29,12 +29,36 @@ from fastapi import APIRouter, FastAPI, Query, Request, WebSocket, WebSocketDisc
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from logfire.testing import TestExporter
+from opentelemetry import baggage, propagate
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from pydantic_ai import Agent
+from pydantic_ai.models.test import TestModel
 
-from app.core.logfire_setup import instrument_app, setup_logfire
+from app.core.logfire_setup import instrument_app, setup_logfire, tracing_person
 from app.core.security import create_artifact_view_token
+from app.schemas.mfa import MfaVerify
 
 pytestmark = pytest.mark.anyio
+
+
+def test_personal_mcp_fields_and_validation_inputs_are_redacted():
+    from app.core.logfire_setup import redact_secret_arguments
+    from app.schemas.mcp_connection import McpConnectionUpdate
+
+    request = Request(
+        {"type": "http", "path": "/api/v1/me/mcp-connections", "query_string": b"", "headers": []}
+    )
+    values = McpConnectionUpdate.model_validate(
+        {"auth_fields": {"KEY": "private-value"}, "auth_token": "private-value"}
+    )
+    attributes = {
+        "values": {"data": values},
+        "errors": [
+            {"loc": ("body", "auth_fields", "KEY"), "input": "private-value"},
+            {"loc": ("body", "url"), "input": {"auth_fields": {"KEY": "private-value"}}},
+        ],
+    }
+    assert "private-value" not in repr(redact_secret_arguments(request, attributes))
 
 
 @dataclass
@@ -78,6 +102,46 @@ def configured(
     finally:
         # The console stays on otherwise, and prints every later test's spans.
         configure(send_to_logfire=False, console=False)
+
+
+async def test_run_identity_is_local_to_the_person_and_never_comes_from_headers(
+    configured: Captured,
+) -> None:
+    agent = Agent(TestModel(), name="Support")
+    logfire.instrument_pydantic_ai(agent)
+    person = uuid4()
+    headers: dict[str, str] = {}
+
+    @agent.tool_plain
+    def answer() -> str:
+        propagate.inject(headers)
+        return "ok"
+
+    incoming = propagate.extract({"baggage": "user.id=external"})
+    assert baggage.get_baggage("user.id", context=incoming) is None
+    with tracing_person(person, include_content=True):
+        await agent.run("Check")
+        with tracing_person(None, include_content=True), logfire.span("anonymous"):
+            pass
+        with tracing_person(person, include_content=False), logfire.span("private"):
+            pass
+        with logfire.span("delegate"):
+            pass
+    with logfire.span("outside"):
+        pass
+    spans = {s.name: s.attributes or {} for s in configured.exporter.exported_spans}
+    run = next(name for name in spans if name.startswith("invoke_agent"))
+    assert spans[run]["gen_ai.agent.name"] == "Support"
+    assert "baggage" not in headers
+    for name in (
+        run,
+        "delegate",
+        next(n for n in spans if "answer" in n),
+        next(n for n in spans if n.startswith("chat")),
+    ):
+        assert spans[name]["user.id"] == str(person)
+    for name in ("outside", "anonymous", "private"):
+        assert "user.id" not in spans[name]
 
 
 def _instrumented_app() -> FastAPI:
@@ -141,6 +205,10 @@ def _instrumented_app() -> FastAPI:
         desktop_nonce: str | None = None,
     ) -> dict[str, str]:
         return {"provider": provider}
+
+    @router.post("/auth/mfa/verify")
+    async def verify_factor(body: MfaVerify) -> dict[str, bool]:
+        return {"verified": bool(body.challenge)}
 
     @router.get("/agents")
     async def search(q: str = "", skip: int = 0, limit: int = 50) -> dict[str, str]:
@@ -377,3 +445,24 @@ async def test_ordinary_query_parameters_keep_their_values(configured: Captured)
     assert "/api/v1/agents?q=support&skip=50&limit=25" in exported
     assert "[REDACTED]" not in exported
     assert _arguments(configured) == [{"q": "support", "skip": 50, "limit": 25}]
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("valid", [True, False])
+async def test_mfa_request_body_stays_out_of_the_request_trace(configured, valid: bool) -> None:
+    challenge = secrets.token_urlsafe(32)
+    recovery_code = "e72b0ef84f9457abb8daa890c0775266"
+    refused_value = recovery_code * 2
+    async with AsyncClient(
+        transport=ASGITransport(app=_instrumented_app()), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/v1/auth/mfa/verify",
+            json={"challenge": challenge, "code": recovery_code if valid else refused_value},
+        )
+    assert response.status_code == (200 if valid else 422)
+    exported = configured.exported()
+    assert "/api/v1/auth/mfa/verify" in exported
+    assert challenge not in exported
+    assert recovery_code not in exported
+    assert challenge not in configured.console()

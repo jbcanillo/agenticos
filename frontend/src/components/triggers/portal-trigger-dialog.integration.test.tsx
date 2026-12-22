@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import { PortalTriggerDialog } from "./portal-trigger-dialog";
 import { apiClient } from "@/lib/api-client";
 import type { PortalCatalogEntry } from "@/types/portals";
 import { useAgentSelectionStore } from "@/stores";
+import { useAuthStore } from "@/stores/auth-store";
 
 vi.mock("@/lib/api-client", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api-client")>("@/lib/api-client");
@@ -39,6 +40,7 @@ const GITHUB: PortalCatalogEntry = {
   connection_id: null,
   connection_state: null,
   connection_covers_webhook_scopes: false,
+  connection_covers_write_scopes: false,
   poll_interval_minutes: null,
   connect_blocked_by: null,
   oauth_app_kind: "github_oauth_app",
@@ -61,12 +63,23 @@ const GMAIL: PortalCatalogEntry = {
   connection_id: null,
   connection_state: null,
   connection_covers_webhook_scopes: false,
+  connection_covers_write_scopes: false,
   poll_interval_minutes: null,
   connect_blocked_by: null,
   oauth_app_kind: "google_oauth_app",
   presets: [
     { key: "any_message", label: "Any new message", description: "…", target_required: false },
   ],
+};
+
+const FILES: PortalCatalogEntry = {
+  ...GMAIL,
+  key: "microsoft_files",
+  name: "OneDrive & SharePoint",
+  icon: "sharepoint",
+  event_source: "microsoft_files",
+  oauth_app_kind: "microsoft_oauth_app",
+  presets: [{ key: "new_files", label: "New files", description: "…", target_required: false }],
 };
 
 const TRACKER: PortalCatalogEntry = {
@@ -83,6 +96,7 @@ const TRACKER: PortalCatalogEntry = {
   connection_id: null,
   connection_state: null,
   connection_covers_webhook_scopes: false,
+  connection_covers_write_scopes: false,
   poll_interval_minutes: null,
   connect_blocked_by: null,
   oauth_app_kind: null,
@@ -101,10 +115,9 @@ function agent(id: string, name: string, status = "published", can_run = true) {
   };
 }
 
-function serve(targets: { id: string; label: string }[] = []) {
+function serve(targets: { id: string; label: string }[] = [], scope: "own" | "shared" = "shared") {
   vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
-    if (path === "/me/permissions")
-      return { permissions: [{ permission: "mcp:manage", scope: "all" }] };
+    if (path === "/me/permissions") return { permissions: [{ permission: "mcp:manage", scope }] };
     if (path === "/agents") return { items: [agent("a1", "Analyst")], total: 1 };
     if (path.includes("/targets")) return { items: targets, total: targets.length };
     // Any agent's environments and triggers.
@@ -118,6 +131,38 @@ beforeEach(() => {
 });
 
 describe("PortalTriggerDialog", () => {
+  it("inserts a sample field into the message for an existing provider preset", async () => {
+    const user = userEvent.setup();
+    serve();
+    vi.mocked(apiClient.post).mockResolvedValue({});
+    render(<PortalTriggerDialog portal={GMAIL} connectionId="mail" open onOpenChange={vi.fn()} />, {
+      wrapper,
+    });
+
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.click(dialog.getByRole("button", { name: /Any new message/ }));
+    await user.click(dialog.getByRole("button", { name: "Continue" }));
+    await user.type(dialog.getByLabelText("Message"), "Summarize ");
+    await user.click(dialog.getByText("Event fields"));
+    await user.click(dialog.getByText("Or paste example JSON"));
+    fireEvent.change(dialog.getByLabelText("Example JSON object"), {
+      target: { value: JSON.stringify({ subject: "Review tomorrow", sender: "example" }) },
+    });
+    await user.click(dialog.getByRole("button", { name: "Use example" }));
+    await user.click(dialog.getByRole("button", { name: "Insert subject" }));
+    await user.click(dialog.getByRole("button", { name: "Create" }));
+
+    expect(apiClient.post).toHaveBeenCalledWith(
+      "/agents/a1/triggers",
+      expect.objectContaining({
+        portal_key: "google",
+        preset_key: "any_message",
+        prompt: "Summarize {{ subject }}",
+        event_prompt_template: true,
+      }),
+    );
+  });
+
   it.each([null, "contributors", "anyone"])(
     "creates from a preset with the chosen author policy %s",
     async (authors) => {
@@ -206,6 +251,18 @@ describe("PortalTriggerDialog", () => {
     });
   });
 
+  it("keeps the OneDrive folder available without offering a SharePoint site at own scope", async () => {
+    const user = userEvent.setup();
+    serve([], "own");
+    render(<PortalTriggerDialog portal={FILES} connectionId={null} open onOpenChange={vi.fn()} />, {
+      wrapper,
+    });
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: /New files/ }));
+    expect(within(dialog).getByLabelText("Folder")).toBeEnabled();
+    expect(within(dialog).queryByLabelText("SharePoint site")).not.toBeInTheDocument();
+  });
+
   it("asks a OneDrive/SharePoint trigger where to look, blank meaning the own drive", async () => {
     const user = userEvent.setup();
     serve();
@@ -216,16 +273,7 @@ describe("PortalTriggerDialog", () => {
       webhook_url: null,
       reveal_secret: null,
     });
-    const files: PortalCatalogEntry = {
-      ...GMAIL,
-      key: "microsoft_files",
-      name: "OneDrive & SharePoint",
-      icon: "sharepoint",
-      event_source: "microsoft_files",
-      oauth_app_kind: "microsoft_oauth_app",
-      presets: [{ key: "new_files", label: "New files", description: "…", target_required: false }],
-    };
-    render(<PortalTriggerDialog portal={files} connectionId={null} open onOpenChange={vi.fn()} />, {
+    render(<PortalTriggerDialog portal={FILES} connectionId={null} open onOpenChange={vi.fn()} />, {
       wrapper,
     });
 
@@ -471,4 +519,41 @@ it("blocks closing and stepping back while a portal write is pending", async () 
   await waitFor(() => expect(dialog.getByLabelText("Message")).toBeEnabled());
   expect(dialog.getByLabelText("Message")).toHaveValue("Triage it");
   expect(onOpenChange).not.toHaveBeenCalled();
+});
+
+it("does not borrow creator identity during administrator impersonation", async () => {
+  const previous = useAuthStore.getState().user;
+  useAuthStore.setState({
+    user: {
+      id: "person",
+      email: "person@example.com",
+      is_active: true,
+      created_at: "2026-11-23T00:00:00Z",
+      impersonation: {
+        session_id: "session",
+        impersonator: { id: "admin", email: "admin@example.com" },
+        expires_at: "2026-11-24T00:00:00Z",
+      },
+    },
+  });
+  try {
+    serve();
+    vi.mocked(apiClient.post).mockResolvedValue({});
+    render(<PortalTriggerDialog portal={GMAIL} connectionId={null} open onOpenChange={vi.fn()} />, {
+      wrapper,
+    });
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.click(dialog.getByRole("button", { name: /Any new message/ }));
+    await userEvent.click(dialog.getByRole("button", { name: "Continue" }));
+    await userEvent.type(dialog.getByLabelText("Message"), "Check incoming messages");
+    await userEvent.click(dialog.getByRole("button", { name: "Create" }));
+    await waitFor(() =>
+      expect(apiClient.post).toHaveBeenCalledWith(
+        "/agents/a1/triggers",
+        expect.objectContaining({ runs_as_creator: false }),
+      ),
+    );
+  } finally {
+    useAuthStore.setState({ user: previous });
+  }
 });

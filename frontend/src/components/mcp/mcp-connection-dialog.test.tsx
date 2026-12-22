@@ -14,7 +14,10 @@ vi.mock("@/hooks", () => ({
   useMembers: () => ({ members: [] }),
 }));
 
-beforeEach(() => vi.clearAllMocks());
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(probeMcpSignIn).mockResolvedValue({ sign_in: false, registers_clients: false });
+});
 
 const NOTION = { key: "notion", name: "Notion", auth: "oauth", url: "https://mcp.notion.com/mcp" };
 
@@ -56,6 +59,72 @@ async function typeAddress(url: string) {
   await userEvent.type(screen.getByLabelText("Server URL"), url);
   await userEvent.tab();
 }
+
+describe("Personal credential fields", () => {
+  it("binds the form to the displayed destination and submits the reviewed mapping", async () => {
+    const row = rowForEntry({
+      key: "org-helpdesk-" + "a".repeat(32),
+      name: "Helpdesk",
+      auth: "token",
+      category: "support",
+      description: "",
+      docs_url: null,
+      icon: null,
+      token_hint: null,
+      url: "https://helpdesk.example.com/mcp",
+      field_revision: "a".repeat(64),
+      personal_fields: [
+        {
+          name: "ACCOUNT",
+          label: "Account ID",
+          type: "text",
+          required: true,
+          sensitive: false,
+          description: "Find this ID in your account settings.",
+          header: "X-Service-Account",
+        },
+        {
+          name: "KEY",
+          label: "API key",
+          type: "text",
+          required: true,
+          sensitive: true,
+          description: "Use your personal Helpdesk key.",
+          header: "X-Service-Key",
+        },
+        {
+          name: "TEAM",
+          label: "Team",
+          type: "text",
+          required: false,
+          sensitive: false,
+          description: "",
+          header: "X-Service-Team",
+        },
+      ],
+    });
+    const submit = open({ scope: "organization", row, existing: null });
+    expect(screen.getByLabelText("Server URL")).toHaveAttribute("readonly");
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+    const save = screen.getByRole("button", { name: "Connect & check" });
+    expect(save).toBeDisabled();
+    await userEvent.type(screen.getByLabelText(/Account ID/), "team-42");
+    const secret = screen.getByLabelText(/API key/);
+    expect(secret).toHaveAttribute("type", "password");
+    await userEvent.type(secret, "example");
+    await userEvent.click(save);
+    expect(submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "personal",
+        name: "helpdesk",
+        personal: {
+          auth_fields: { ACCOUNT: "team-42", KEY: "example" },
+          field_revision: "a".repeat(64),
+        },
+      }),
+    );
+  });
+});
 
 describe("OAuth setup guidance", () => {
   it("shows the catalog prerequisites for OAuth instead of hiding them with the token input", () => {
@@ -203,6 +272,79 @@ describe("the server's own instructions", () => {
   });
 });
 
+describe("the server's own pages (MCP Apps)", () => {
+  function editing(mcpApps: boolean): DraftState {
+    return {
+      ...custom(),
+      existing: {
+        id: "c1",
+        name: "charts",
+        url: "https://mcp.example.com/mcp",
+        label: null,
+        has_auth_token: false,
+        include_instructions: false,
+        mcp_apps: mcpApps,
+      },
+    } as unknown as DraftState;
+  }
+
+  it("is off unless it was opted in, and saving sends the choice", async () => {
+    const onSubmit = open(editing(false));
+
+    const toggle = screen.getByRole("switch", { name: /server's own pages/ });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    await userEvent.click(toggle);
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ mcpApps: true }));
+  });
+
+  it("blocks external origins by default and submits an explicit allowlist", async () => {
+    const onSubmit = open(editing(true));
+    const origins = screen.getByRole("textbox", { name: "Allowed page origins" });
+    expect(origins).toHaveValue("");
+    await userEvent.type(origins, "https://viewer.diagrams.net{Enter}https://icons.diagrams.net");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mcpAppDomains: ["https://viewer.diagrams.net", "https://icons.diagrams.net"],
+      }),
+    );
+  });
+
+  it("keeps the approved origins when pages are temporarily switched off", async () => {
+    const draft = editing(true);
+    draft.existing!.mcp_app_domains = ["https://viewer.diagrams.net"];
+    const onSubmit = open(draft);
+    await userEvent.click(screen.getByRole("switch", { name: /server's own pages/ }));
+    expect(screen.queryByRole("textbox", { name: "Allowed page origins" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mcpApps: false,
+        mcpAppDomains: ["https://viewer.diagrams.net"],
+      }),
+    );
+  });
+
+  it("shows a connection that has it on as on", () => {
+    open(editing(true));
+
+    expect(screen.getByRole("switch", { name: /server's own pages/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  });
+
+  it("is not offered while connecting a new server", () => {
+    open(custom());
+
+    expect(screen.queryByRole("switch", { name: /server's own pages/ })).toBeNull();
+  });
+});
+
 describe("a second account on one service", () => {
   it("asks for its name up front and will not submit without one", async () => {
     const onSubmit = open({ ...custom(), needsLabel: true } as DraftState);
@@ -258,4 +400,27 @@ describe("pending connection writes", () => {
     expect(screen.getByLabelText("Name", { exact: true })).toHaveValue("Company workspace");
     expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
   });
+});
+
+it("lets a member sign in using the organization app without entering its secret", async () => {
+  vi.mocked(probeMcpSignIn).mockResolvedValue({
+    sign_in: true,
+    registers_clients: false,
+    organization_client_available: true,
+  });
+  const onSubmit = open(custom());
+  await typeAddress("https://mcp.example.com/mcp");
+  expect(await screen.findByText(/supports sign-in. Connect opens it/)).toBeInTheDocument();
+  expect(screen.queryByText(/does not register apps itself/)).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: /Connect/ }));
+  expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ auth: "oauth", clientId: "" }));
+});
+
+it("keeps catalog consent available if the optional organization-client probe fails", async () => {
+  vi.mocked(probeMcpSignIn).mockRejectedValue(new Error("metadata unavailable"));
+  const row = rowForEntry(NOTION as unknown as McpCatalogEntry);
+  open({ scope: "personal", row, existing: null });
+  await waitFor(() => expect(probeMcpSignIn).toHaveBeenCalledWith(NOTION.url));
+  expect(screen.getByRole("button", { name: /Connect/ })).toBeEnabled();
+  expect(screen.queryByText("metadata unavailable")).not.toBeInTheDocument();
 });

@@ -19,6 +19,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.failures import recorded_failure
 from app.core.audit import record_audit
 from app.core.exceptions import NotFoundError
 from app.core.field_errors import refused_field
@@ -32,6 +33,7 @@ from app.repositories import (
     organization_repo,
     system_agent_repo,
 )
+from app.repositories.monetary import set_terms as set_monetary_terms
 from app.schemas.system_agent import (
     SystemAgentList,
     SystemAgentRead,
@@ -39,6 +41,7 @@ from app.schemas.system_agent import (
     SystemAgentUpdate,
 )
 from app.services.model_outputs import model_outputs, not_chat_refusal
+from app.services.monetary import MonetaryService
 from app.services.proactive._thinker import ProactiveThinker
 from app.services.spend import month_start
 
@@ -54,7 +57,7 @@ def _run(row: AgentRun) -> SystemAgentRunRead:
         status=row.status,
         model_label=row.model_label,
         cost_usd=row.cost_usd or Decimal(0),
-        error=row.error,
+        error=recorded_failure(row.status, row.error),
     )
 
 
@@ -71,9 +74,9 @@ class SystemAgentService:
     async def update(self, ctx: AuthContext, role: str, data: SystemAgentUpdate) -> SystemAgentRead:
         """Replace memory maintenance's switch, model and budget.
 
-        Refused for a model that is not this organization's or cannot chat, and for
-        switching it on with no model chosen: the role spends money nobody asked
-        for in the moment, so it never runs on a default.
+        Refused for a model that is not this organization's or cannot chat. On with
+        no model chosen is allowed (#3959): the role spends money nobody asked for
+        in the moment, so it never runs on a default - it waits for a model.
 
         Raises:
             NotFoundError: `role` is not one with a profile of its own. The daily
@@ -84,12 +87,19 @@ class SystemAgentService:
         await hold_subject_shared(self.db, LockScope.MODEL_PROFILE_REFERENCES, ctx.organization_id)
         if data.model_profile_id is not None:
             await self._check_model(ctx, data.model_profile_id)
-        if data.enabled and data.model_profile_id is None:
-            raise refused_field(
-                "model_profile_id", "Choose the model this role runs on before turning it on"
-            )
         profile = await system_agent_repo.provision(
             self.db, organization_id=ctx.organization_id, role=role
+        )
+        terms = await MonetaryService(self.db).terms(
+            ctx.organization_id,
+            values={"monthly_budget_usd": data.monthly_budget_usd}
+            if data.monthly_budget_usd != profile.monthly_budget_usd or data.monetary_inputs
+            else {},
+            inputs=data.monetary_inputs,
+            previous=profile.monetary_terms,
+        )
+        await set_monetary_terms(
+            self.db, profile, terms=terms, fields=frozenset({"monthly_budget_usd"})
         )
         await system_agent_repo.update(
             self.db,
@@ -158,10 +168,11 @@ class SystemAgentService:
         return SystemAgentRead(
             role=MEMORY_MAINTENANCE,
             unavailable=None,
-            enabled=profile is not None and profile.enabled and label is not None,
+            enabled=profile is not None and profile.enabled,
             model_profile_id=profile.model_profile_id if profile is not None else None,
             model_label=label,
             monthly_budget_usd=profile.monthly_budget_usd if profile is not None else None,
+            monetary_terms=profile.monetary_terms if profile is not None else {},
             spent_this_month=await self._spent(ctx, MEMORY_MAINTENANCE),
             runs=await self._runs(ctx, MEMORY_MAINTENANCE),
         )
@@ -173,7 +184,7 @@ class SystemAgentService:
         return SystemAgentRead(
             role=DAILY_BRIEFING,
             unavailable=await self._unavailable(ctx),
-            enabled=organization.proactive_enabled and label is not None,
+            enabled=organization.proactive_enabled,
             model_profile_id=profile_id,
             model_label=label,
             monthly_budget_usd=None,

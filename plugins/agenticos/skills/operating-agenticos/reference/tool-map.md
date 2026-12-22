@@ -56,6 +56,7 @@ The connected server is the authority: if a tool here is missing from the connec
 | Tool | Needs | Changes something |
 |---|---|---|
 | `list_runs`, `get_run`, `read_run_transcript`, `read_run_tool_call`, `get_spend` | `runs:view` | no |
+| `report_run_outcome` | `runs:view` | yes |
 | `list_conversations`, `read_conversation`, `read_conversation_tool_call` | `runs:view`; the caller's own chats only | no |
 | `create_conversation` | `agents:run` | yes |
 | `get_eval_run` | `runs:view` | no |
@@ -80,7 +81,10 @@ The connected server is the authority: if a tool here is missing from the connec
 | `list_task_boards`, `list_tasks`, `get_task` | `tables:view` | no |
 | `ensure_task_board` | `tables:create` on first use | yes, when the board is missing |
 | `create_task`, `update_task` | `tables:edit` on the scope | yes |
+| `publish_inbox_finding` | a live routine or monitor run credential; only its own owner, no arbitrary recipient | yes; automatically available with no general platform scopes when unbound |
+| `list_inbox_items` | the signed-in person in an unshared private chat or console session; refused for an external MCP client | no, at most 30 summaries; use `item_id` for one card |
 | `list_inbox_cases`, `settle_inbox_case` | the person's own chat or console session; refused for an external MCP client | no / yes |
+| `list_inbox_items` | the person's own chat or console session | no |
 
 ## Knowledge and context
 
@@ -193,6 +197,8 @@ new body windows support up to 2000 chars.
 | `get_solution_installation` | `agents:edit`; only the caller's receipt in this organization | no |
 | `get_my_preferences` | the caller's own account, `agents:run` for keys | no |
 | `set_my_preferences` | the caller's own account, `agents:run` for keys | yes, theme/style/language only |
+| `get_my_console_experience` | active personal membership, `agents:run` for keys | no, reads presentation availability, defaults and effective preferences |
+| `set_my_console_experience` | active personal membership, `agents:run` for keys | yes, own chat-home and setup-reminder overrides only; omitted fields stay, null inherits |
 
 Use `get_authoring_schema` for solution, agent, workflow or workflow-preparation
 contracts rather than loading those schemas into every tool definition. The API
@@ -227,6 +233,7 @@ ordinary organization API key is refused on those routes.
 | `list_agent_versions`, `get_agent_version` | read access to the agent | no |
 | `list_agent_environments`, `get_promotion_gate` | read access to the agent | no |
 | `create_agent_environment`, `update_agent_environment` | publish access; stronger checks for guards and overrides | yes |
+| `estimate_promotion_gate` | the same authority as `run_promotion_gate` | no |
 | `run_promotion_gate` | publication/run authority and guarding suite admission | yes, may spend |
 | `list_eval_suites`, `estimate_eval_suite` | agent and dataset access | no |
 | `create_eval_suite`, `update_eval_suite` | agent/dataset access and standing personal authority | yes |

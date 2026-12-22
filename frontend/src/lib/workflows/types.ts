@@ -63,6 +63,10 @@ export interface NodeDefinition {
   effect_kind: "pure" | "read" | "write";
   retry_guarantee: "none" | "idempotent" | "at_least_once";
   scopes: string[];
+  /** Whether this version can be bound as a function in a Python actions step. */
+  python_callable?: boolean;
+  /** Its default function name when all workflow tools are enabled. */
+  python_name?: string | null;
   /** Whether the node exists only inside a `control.foreach` body (`loop.item`, `loop.yield`). */
   loop_body_only?: boolean;
   /** Whether the node leaves by exactly one output port per run, so a merge may rejoin its branches. */
@@ -101,6 +105,7 @@ export interface TableIORef {
  * `NodeOutputRef`. `field_path` empty means "the whole port value".
  */
 export interface NodeOutputRef {
+  expression?: string | null;
   kind: "node_output";
   node_id: Uuid;
   port: string;
@@ -204,6 +209,8 @@ export interface NodeInstance {
   disabled?: boolean;
   /** Data a test run hands on as this step's output instead of running it. */
   pinned_output?: Record<string, unknown> | null;
+  /** A digest of the step's settings when its data was pinned; absent for an older pin. */
+  pin_digest?: string | null;
   /** A line written to the workflow's log each time the step settles; null for none. */
   quick_log?: QuickLog | null;
 }
@@ -212,7 +219,7 @@ export interface NodeInstance {
 export const QUICK_LOG_MESSAGE_MAX = 500;
 
 /** What a quick log says unless the builder writes something else. */
-export const QUICK_LOG_DEFAULT_MESSAGE = "{{step}} → {{outcome}}";
+export const QUICK_LOG_DEFAULT_MESSAGE = "{{step}} → {{outcome}}: {{output}}{{error}}";
 
 /** Mirrors `QuickLog`: a message template and the outputs that log, null for every one. */
 export interface QuickLog {
@@ -393,9 +400,9 @@ export interface WorkflowSettings {
   /** How many of its runs may be under way at once; no limit when null. */
   max_concurrent_runs: number | null;
   /** The most one run may spend, in US dollars; no limit when null. */
-  run_budget_usd: number | null;
+  run_budget_usd: string | number | null;
   /** The most its runs may spend in a calendar month, UTC; no limit when null. */
-  monthly_budget_usd: number | null;
+  monthly_budget_usd: string | number | null;
 }
 
 /** The settings as the workflow holds them. Mirrors `StoredWorkflowSettings`. */
@@ -464,7 +471,11 @@ export interface ReplyMailboxSelection {
 export interface WorkflowCreate {
   template_id?: "publicApi" | "markdownNotes" | "awaitReply";
   reply_mailbox?: ReplyMailboxSelection;
-  reply_draft?: { model_profile_id: string; max_cost_usd: number };
+  reply_draft?: {
+    model_profile_id: string;
+    max_cost_usd: string | number;
+    monetary_inputs?: Record<string, import("@/lib/money").CurrencyAmount>;
+  };
   name: string;
   description?: string | null;
   visibility?: "org" | "private" | "team";
@@ -588,6 +599,13 @@ type NodeAttemptStatus = "in_flight" | "completed" | "failed" | "uncertain";
 /** What a person decides for a step that needs attention. Mirrors `StepChoice`. */
 export type StepChoice = "run_again" | "use_error_route" | "fail_run" | "use_late_result";
 
+/** An originating run the viewer can open. */
+export interface WorkflowRunReference {
+  run_id: Uuid;
+  workflow_id: Uuid;
+  workflow_name: string;
+}
+
 /** One run of a workflow. Mirrors `WorkflowRunRead`. */
 export interface WorkflowRunRead {
   id: Uuid;
@@ -607,6 +625,8 @@ export interface WorkflowRunRead {
   output: Record<string, unknown> | null;
   root_run_id: Uuid;
   causation_run_id: Uuid | null;
+  /** Null when unavailable to the viewer. Older APIs omit this summary. */
+  causing_run?: WorkflowRunReference | null;
   /** The run this one retries; its succeeded steps were not run again. */
   retry_of_run_id: Uuid | null;
   depth: number;
@@ -624,6 +644,8 @@ export interface WorkflowTestedStep {
   node_id: Uuid;
   label: string | null;
   definition_id: string | null;
+  /** The run went on past the step: a failed test run continued from it, not a step test. */
+  continued?: boolean;
 }
 
 export interface WorkflowRunList {
@@ -663,7 +685,7 @@ export interface WorkflowNodeRunRead {
   reply_expectation?: ReplyExpectation | null;
   id: Uuid;
   node_instance_id: Uuid;
-  scope_path: { loop_node_id: Uuid; index: number }[];
+  scope_path: ({ loop_node_id: Uuid; index: number } | { action: string; index: number })[];
   status: NodeRunStatus;
   waiting_reason: string | null;
   attempts: number;
@@ -679,6 +701,14 @@ export interface WorkflowNodeRunRead {
   ended_at: string | null;
   /** The decision an approval step asked for; null for every other step. */
   approval?: WorkflowStepDecision | null;
+  /** The agent run a parked agent step waits on; null otherwise and once it moved on. */
+  waiting_agent_run_id?: Uuid | null;
+  /** How the step stood in for a real try: `reused` from the run it retries, `pinned` from test data. Absent on older rows. */
+  stand_in?: "reused" | "pinned" | null;
+  /** The agent run the step's latest try started, for an agent step. */
+  agent_run_id?: Uuid | null;
+  /** The version of the agent that run used. */
+  agent_version_number?: number | null;
 }
 
 /** Questions the reading caller may answer for one suspended agent step. */
@@ -688,6 +718,16 @@ export interface WorkflowQuestionRead {
   node_run_id: Uuid;
   agent_run_id: Uuid;
   questions: ParkedQuestion[];
+}
+
+/** Personal Inbox summary for a workflow step waiting for the reader's answer. */
+export interface WaitingWorkflowQuestion {
+  workflow_id: Uuid;
+  workflow_run_id: Uuid;
+  node_run_id: Uuid;
+  workflow_name: string;
+  node_name: string | null;
+  asked_at: string;
 }
 
 export type WorkflowQuestionResponses = Record<string, AskUserAnswer[]>;
@@ -770,15 +810,18 @@ export interface WorkflowRunStart {
   workflow_id: Uuid;
   mode?: "real" | "test";
   input?: Record<string, unknown>;
-  /** Test only this step of the draft, with what earlier steps are known to hand on. */
-  step?: { node_id: Uuid; outputs: Record<Uuid, Record<string, unknown>> };
+  /**
+   * Test only this step of the draft, with what earlier steps are known to hand on;
+   * `onward` also runs every step after it.
+   */
+  step?: { node_id: Uuid; outputs: Record<Uuid, Record<string, unknown>>; onward?: boolean };
 }
 
 /** What a run history is narrowed to, and which page of it. */
 export interface RunHistoryQuery {
   /** One workflow's runs; every workflow the caller may see when unset. */
   workflowId?: Uuid;
-  status?: WorkflowRunStatus;
+  status?: WorkflowRunStatus | readonly WorkflowRunStatus[];
   mode?: "real" | "test";
   /** Only step tests when true; leaves them out when false. */
   stepTest?: boolean;
@@ -820,6 +863,8 @@ export interface WorkflowExposureRead {
   adapter: ExposureAdapter;
   is_active: boolean;
   execution_principal_user_id: Uuid | null;
+  /** The reusable source whose credentials authenticate this webhook. */
+  source_id: Uuid | null;
   run_input: Record<string, unknown>;
   schedule_kind: ExposureScheduleKind | null;
   interval_seconds: number | null;

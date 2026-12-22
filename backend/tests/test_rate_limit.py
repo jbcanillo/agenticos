@@ -15,6 +15,7 @@ rather than to no service.
 import asyncio
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
 
@@ -27,9 +28,10 @@ pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture(autouse=True)
-def _unconfigured():
+def _unconfigured(monkeypatch: pytest.MonkeyPatch):
     """Every test says for itself whether a limiter exists."""
     rate_limit.configure(None)
+    monkeypatch.setattr(rate_limit, "_mcp_page_floor", rate_limit.LocalWindows())
     yield
     rate_limit.configure(None)
 
@@ -473,6 +475,40 @@ class TestTheHostedPageIsCountedPerPage:
         assert client.count_in_window.await_args.args[0] == "ratelimit:hosted_logo:key:abc123"
 
 
+class TestMcpAppPages:
+    """An MCP Apps page is read from its server on every load, with a credential,
+    and its calls go there too (#3450)."""
+
+    async def test_a_page_is_counted_by_its_member_and_saved_call(self):
+        client = _redis([1, 1])
+        rate_limit.configure(client)
+
+        organization, member, call = uuid4(), uuid4(), uuid4()
+        assert (await rate_limit.mcp_app_page_allowed(organization, member, call)).allowed is True
+        keys = [entry.args[0] for entry in client.count_in_window.await_args_list]
+        assert keys == [
+            f"ratelimit:mcp_app_page:org:{organization}:user:{member}",
+            f"ratelimit:mcp_app_page:org:{organization}:user:{member}:call:{call}",
+        ]
+
+    @pytest.mark.security
+    async def test_a_page_loaded_past_its_allowance_is_refused(self):
+        rate_limit.configure(_redis([1, rate_limit.MCP_APP_PAGE_LOADS_PER_MINUTE + 1]))
+
+        assert (await rate_limit.mcp_app_page_allowed(uuid4(), uuid4(), uuid4())).allowed is False
+
+    async def test_relays_are_counted_per_person_in_their_organization(self):
+        client = _redis([1])
+        rate_limit.configure(client)
+        organization, person = uuid4(), uuid4()
+
+        assert (await rate_limit.mcp_app_relay_allowed(organization, person)).allowed is True
+        assert (
+            client.count_in_window.await_args.args[0]
+            == f"ratelimit:mcp_app_relay:org:{organization}:user:{person}"
+        )
+
+
 class TestAnArtifactAddressIsCountedPerAddress:
     """One signed content address, however it was obtained, is one frame's load
     and a reload or two - not a way to pull a page out of storage on a loop."""
@@ -485,6 +521,18 @@ class TestAnArtifactAddressIsCountedPerAddress:
         key = client.count_in_window.await_args.args[0]
         assert key.startswith("ratelimit:artifact_content:token:")
         assert "eyJ.token.sig" not in key
+
+    @pytest.mark.security
+    async def test_images_and_video_ranges_do_not_spend_the_page_budget(self) -> None:
+        token = "eyJ.attachment.sig"
+        client = _redis([1, 11, rate_limit.ARTIFACT_FILE_LOADS_PER_MINUTE + 1])
+        rate_limit.configure(client)
+        assert (await rate_limit.artifact_content_allowed(token)).allowed
+        assert (await rate_limit.artifact_file_allowed(token)).allowed
+        assert not (await rate_limit.artifact_file_allowed(token)).allowed
+        page, file, seek = (call.args[0] for call in client.count_in_window.await_args_list)
+        assert file == seek and file != page
+        assert token not in file
 
     async def test_two_addresses_do_not_share_one_allowance(self):
         client = _redis([1, 1])
