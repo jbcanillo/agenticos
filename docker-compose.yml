@@ -91,9 +91,9 @@ services:
       - BROWSER_EGRESS_PROXY=${BROWSER_EGRESS_PROXY-http://browser-egress:3128}
       - SUBSCRIPTION_GATEWAY_URL=${SUBSCRIPTION_GATEWAY_URL-http://subscription-gateway:8400}
       - SUBSCRIPTION_GATEWAY_TOKEN=${SUBSCRIPTION_GATEWAY_TOKEN:-agenticos-local-subscription-gateway-token}
-      - PUBLIC_BASE_URL=http://10.10.0.21:8989
-      - FRONTEND_URL=http://10.10.0.21:3939
-      - CORS_ORIGINS=["http://10.10.0.21:3939"]
+      - PUBLIC_API_URL=${PUBLIC_API_URL:-http://localhost:8000}
+      - PUBLIC_WS_URL=${PUBLIC_WS_URL:-ws://localhost:8000}
+      - PUBLIC_SITE_URL=${PUBLIC_SITE_URL:-http://localhost:3000}
       # Empty outside compose, so a bare `uvicorn` run degrades to "no container
       # workspace available" rather than erroring. Note what is absent here:
       # no docker.sock, which is the whole point of the sandbox service below.
@@ -233,9 +233,9 @@ services:
       - BROWSER_EGRESS_PROXY=${BROWSER_EGRESS_PROXY-http://browser-egress:3128}
       - SUBSCRIPTION_GATEWAY_URL=${SUBSCRIPTION_GATEWAY_URL-http://subscription-gateway:8400}
       - SUBSCRIPTION_GATEWAY_TOKEN=${SUBSCRIPTION_GATEWAY_TOKEN:-agenticos-local-subscription-gateway-token}
-      - PUBLIC_BASE_URL=http://10.10.0.21:8989
-      - FRONTEND_URL=http://10.10.0.21:3939
-      - CORS_ORIGINS=["http://10.10.0.21:3939"]
+      - PUBLIC_API_URL=${PUBLIC_API_URL:-http://localhost:8000}
+      - PUBLIC_WS_URL=${PUBLIC_WS_URL:-ws://localhost:8000}
+      - PUBLIC_SITE_URL=${PUBLIC_SITE_URL:-http://localhost:3000}
     networks:
       - backend
       - render
@@ -277,9 +277,9 @@ services:
     environment:
       - NODE_ENV=production
       - BACKEND_URL=http://app:8000
-      - PUBLIC_BASE_URL=http://10.10.0.21:8989
-      - FRONTEND_URL=http://10.10.0.21:3939
-      - CORS_ORIGINS=["http://10.10.0.21:3939"]
+      - PUBLIC_API_URL=${PUBLIC_API_URL:-http://localhost:8000}
+      - PUBLIC_WS_URL=${PUBLIC_WS_URL:-ws://localhost:8000}
+      - PUBLIC_SITE_URL=${PUBLIC_SITE_URL:-http://localhost:3000}
       # Where artifact pages are framed from, when not the API origin above.
       - ARTIFACT_ORIGIN=${ARTIFACT_ORIGIN:-}
       # The composer refuses a file above this before uploading it; the backend's
